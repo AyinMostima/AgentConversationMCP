@@ -1,6 +1,6 @@
 // Presentation helpers: localized time and identifiers, provider marks, icons,
 // interactive controls, and a safe Markdown renderer.
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { createContext, memo, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { Conversation, ReceiptStatus, SessionStatus } from './api';
 import { useI18n, type Messages } from './i18n';
 
@@ -329,7 +329,7 @@ function inline(text: string, keyBase: string): ReactNode[] {
 }
 
 /** Renders fenced code blocks, lists, inline code, bold text, and links safely as React elements. */
-export function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const blocks: ReactNode[] = [];
   const parts = text.split(/```/);
   parts.forEach((part, partIndex) => {
@@ -383,4 +383,4 @@ export function Markdown({ text }: { text: string }) {
     flush(`${partIndex}-end`);
   });
   return <div className="md">{blocks}</div>;
-}
+});

@@ -1,6 +1,6 @@
 // Workspace view: project/conversation sidebar, message timeline, task board
 // toggle, operator composer, and member permissions inspector.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Compaction, Conversation, DigestEntry, Member, Message, SenderHistory, Session } from './api';
 import { Dialog, useConsole } from './App';
 import { BoardView, GoalLine, useTasks } from './Board';
@@ -10,7 +10,14 @@ import type { ListFilter } from './Tidy';
 import { ActionButton, CopyButton, Icon, Markdown, MoreButton, Pill, ProviderMark, RECEIPT_TONE, RUN_TONE, Segmented, SubmitButton, Switch, conversationName, formatBytes, formatFullTime, formatTime, providerInfo, shortId, useBusy } from './format';
 import { useI18n, type Messages } from './i18n';
 
-const WINDOW = 200;
+// How much of a conversation the timeline holds. A long conversation is opened at its end;
+// what came before is fetched when it is asked for, and an old part is let go of again.
+const FIRST = 60;
+const EARLIER = 80;
+const KEEP = 400;
+// How far back from the end an update looks: new messages, and the receipts of the last ones.
+const TAIL = 15;
+const PAGE = 200;
 const SELECTED_KEY = 'acm.selectedConversation';
 
 type Filter = 'all' | 'talk' | 'handoff' | 'progress' | 'artifact';
@@ -26,7 +33,25 @@ function matches(filter: Filter, message: Message): boolean {
   }
 }
 
-/** Loads the recent window of messages and refreshes on committed conversation events. */
+/**
+ * `fresh` (everything after sequence `from`, as the service has it now) laid over `current`.
+ * A message that did not change stays the object it was, so that it is not drawn again.
+ */
+function laidOver(current: Message[], fresh: Message[], from: number): Message[] {
+  const known = new Map(current.map((message) => [message.message_id, message]));
+  const next = current.filter((message) => message.sequence <= from);
+  for (const message of fresh) {
+    const old = known.get(message.message_id);
+    next.push(old !== undefined && JSON.stringify(old) === JSON.stringify(message) ? old : message);
+  }
+  return next.length === current.length && next.every((message, index) => message === current[index]) ? current : next;
+}
+
+/**
+ * The end of a conversation, kept up to date. An event of the conversation brings the last
+ * messages up to date (new ones, and the receipts of recent ones), a few times a second at
+ * most; only an event that can change any message (compacting, clearing) reads all of it again.
+ */
 function useMessages(conversation: Conversation | undefined) {
   const { api, events, notify } = useConsole();
   const { t } = useI18n();
@@ -34,19 +59,23 @@ function useMessages(conversation: Conversation | undefined) {
   tRef.current = t;
   const id = conversation?.conversation_id;
   const [messages, setMessages] = useState<Message[]>([]);
+  // The sequence before the first message held: 0 when the timeline reaches the beginning.
   const [start, setStart] = useState(0);
   const [loading, setLoading] = useState(false);
   const lastSeq = useRef(0);
   lastSeq.current = conversation?.last_seq ?? 0;
+  const held = useRef<{ id: string | undefined; start: number; messages: Message[] }>({ id: undefined, start: 0, messages: [] });
+  held.current = { id, start, messages };
 
+  /** Everything after `from`, at most `most` messages. */
   const load = useCallback(
-    async (conversationId: string, from: number): Promise<Message[]> => {
+    async (conversationId: string, from: number, most = 10 * PAGE): Promise<Message[]> => {
       const collected: Message[] = [];
       let cursor = from;
-      for (let page = 0; page < 10; page += 1) {
-        const result = await api.messages(conversationId, cursor, WINDOW);
+      while (collected.length < most) {
+        const result = await api.messages(conversationId, cursor, Math.min(PAGE, most - collected.length));
         collected.push(...result.messages);
-        if (!result.has_more) {
+        if (!result.has_more || result.messages.length === 0) {
           break;
         }
         cursor = result.next_cursor;
@@ -62,8 +91,9 @@ function useMessages(conversation: Conversation | undefined) {
       return;
     }
     let cancelled = false;
-    const from = Math.max(0, lastSeq.current - WINDOW);
+    const from = Math.max(0, lastSeq.current - FIRST);
     setStart(from);
+    setMessages([]);
     setLoading(true);
     load(id, from)
       .then((loaded) => !cancelled && setMessages(loaded))
@@ -74,34 +104,98 @@ function useMessages(conversation: Conversation | undefined) {
     };
   }, [id, load, notify]);
 
-  const relevant = useMemo(() => {
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-      if (events[index].conversation_id === id) {
-        return events[index].event_id;
-      }
-    }
-    return 0;
-  }, [events, id]);
-  useEffect(() => {
-    if (id === undefined || relevant === 0) {
+  // What the events since the last update ask for: the end only, or all that is held.
+  const seenEvent = useRef(0);
+  const wanted = useRef<'none' | 'tail' | 'all'>('none');
+  const timer = useRef<number | undefined>(undefined);
+  const busy = useRef(false);
+  const update = useCallback(async () => {
+    timer.current = undefined;
+    const now = held.current;
+    if (now.id === undefined || wanted.current === 'none') {
       return;
     }
-    let cancelled = false;
-    void load(id, start).then((loaded) => !cancelled && setMessages(loaded));
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [relevant, id, load]);
+    if (busy.current) {
+      // One at a time; what arrived meanwhile is taken up when this one is done.
+      timer.current = window.setTimeout(() => void update(), 300);
+      return;
+    }
+    const all = wanted.current === 'all';
+    wanted.current = 'none';
+    busy.current = true;
+    try {
+      const last = now.messages.length === 0 ? now.start : now.messages[now.messages.length - 1].sequence;
+      const from = all ? now.start : Math.max(now.start, last - TAIL);
+      const fresh = await load(now.id, from);
+      if (held.current.id !== now.id) {
+        return;
+      }
+      setMessages((current) => {
+        const next = laidOver(current, fresh, from);
+        // A timeline that was open for long lets go of its oldest part.
+        if (next.length > KEEP + 100) {
+          const trimmed = next.slice(next.length - KEEP);
+          setStart(trimmed[0].sequence - 1);
+          return trimmed;
+        }
+        return next;
+      });
+    } catch {
+      // The next event tries again; a lost connection is reported by the console itself.
+    } finally {
+      busy.current = false;
+    }
+  }, [load]);
+  useEffect(() => {
+    let found: 'none' | 'tail' | 'all' = 'none';
+    let newest = seenEvent.current;
+    for (let index = events.length - 1; index >= 0 && events[index].event_id > seenEvent.current; index -= 1) {
+      const event = events[index];
+      newest = Math.max(newest, event.event_id);
+      if (event.conversation_id !== id) {
+        continue;
+      }
+      const light = event.event_type === 'message.created' || event.event_type === 'message.read' || event.event_type === 'message.acknowledged';
+      if (!light) {
+        found = 'all';
+        break;
+      }
+      found = 'tail';
+    }
+    seenEvent.current = newest;
+    if (id === undefined || found === 'none') {
+      return;
+    }
+    if (found === 'all' || wanted.current === 'none') {
+      wanted.current = found;
+    }
+    if (timer.current === undefined) {
+      timer.current = window.setTimeout(() => void update(), 450);
+    }
+  }, [events, id, update]);
+  useEffect(
+    () => () => {
+      window.clearTimeout(timer.current);
+      timer.current = undefined;
+      wanted.current = 'none';
+    },
+    [id],
+  );
 
   const loadEarlier = useCallback(async () => {
     if (id === undefined || start === 0) {
       return;
     }
-    const from = Math.max(0, start - WINDOW);
-    const loaded = await load(id, from);
+    const from = Math.max(0, start - EARLIER);
+    const earlier = await load(id, from, start - from);
+    if (held.current.id !== id) {
+      return;
+    }
     setStart(from);
-    setMessages(loaded);
+    setMessages((current) => {
+      const have = new Set(current.map((message) => message.message_id));
+      return [...earlier.filter((message) => !have.has(message.message_id) && message.sequence <= start), ...current];
+    });
   }, [id, start, load]);
 
   return { messages, loading, hasEarlier: start > 0, loadEarlier };
@@ -445,7 +539,9 @@ function HistoryPanel({ sender, onOpen, onClose }: { sender: Sender; onOpen: (co
   );
 }
 
-function MessageItem({ message, members, parent, onSender }: { message: Message; members: Map<string, Member>; parent: Message | undefined; onSender: (sender: Sender) => void }) {
+// Drawn again only when what it shows changed: a busy conversation changes one message at a
+// time, and the rest of a long timeline stays as it is.
+const MessageItem = memo(function MessageItem({ message, members, parent, onSender }: { message: Message; members: Map<string, Member>; parent: Message | undefined; onSender: (sender: Sender) => void }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const nameOf = (sessionId: string) => {
@@ -515,7 +611,7 @@ function MessageItem({ message, members, parent, onSender }: { message: Message;
       </div>
     </article>
   );
-}
+});
 
 function Composer({ conversation }: { conversation: Conversation }) {
   const { api, data, run } = useConsole();
@@ -918,9 +1014,19 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
   const { tasks, reload: reloadTasks } = useTasks(conversation);
   const [view, setView] = useState<'talk' | 'board'>('talk');
   const openTasks = tasks.filter((task) => task.status !== 'done' && task.status !== 'cancelled').length;
-  const members = useMemo(() => new Map((conversation?.members ?? []).map((member) => [member.session_id, member])), [conversation]);
+  // The same map as long as the members are the same: every snapshot brings new objects, and
+  // a new map would have every message of the timeline drawn again.
+  const memberList = conversation?.members;
+  const memberKey = JSON.stringify(memberList ?? []);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const members = useMemo(() => new Map((memberList ?? []).map((member) => [member.session_id, member])), [memberKey]);
   const byId = useMemo(() => new Map(messages.map((message) => [message.message_id, message])), [messages]);
-  const visible = messages.filter((message) => matches(filter, message));
+  const visible = useMemo(() => messages.filter((message) => matches(filter, message)), [messages, filter]);
+  const openSender = useCallback((sender: Sender) => {
+    setPanelOpen(false);
+    setDigestOpen(false);
+    setHistoryOf(sender);
+  }, []);
 
   useEffect(() => {
     if (conversation !== undefined) {
@@ -970,6 +1076,26 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
     if (element !== null) {
       element.scrollTop = element.scrollHeight;
     }
+  };
+
+  // Earlier messages are added above what is on the page; the page stays on what it showed.
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const showEarlier = async () => {
+    const element = scroller.current;
+    const fromEnd = element === null ? 0 : element.scrollHeight - element.scrollTop;
+    setLoadingEarlier(true);
+    try {
+      await loadEarlier();
+    } finally {
+      setLoadingEarlier(false);
+    }
+    window.requestAnimationFrame(() =>
+      window.requestAnimationFrame(() => {
+        if (element !== null && scroller.current === element) {
+          element.scrollTop = element.scrollHeight - fromEnd;
+        }
+      }),
+    );
   };
 
   if (data.projects.length === 0) {
@@ -1172,7 +1298,7 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
               >
                 <div className="timeline-inner">
                   {hasEarlier && (
-                    <button type="button" className="btn btn-quiet btn-sm load-earlier" onClick={() => void loadEarlier()}>
+                    <button type="button" className={`btn btn-quiet btn-sm load-earlier ${loadingEarlier ? 'is-busy' : ''}`} disabled={loadingEarlier} aria-busy={loadingEarlier} onClick={() => void showEarlier()}>
                       {t.workspace.loadEarlier}
                     </button>
                   )}
@@ -1190,11 +1316,7 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
                       message={message}
                       members={members}
                       parent={message.reply_to_message_id === null ? undefined : byId.get(message.reply_to_message_id)}
-                      onSender={(sender) => {
-                        setPanelOpen(false);
-                        setDigestOpen(false);
-                        setHistoryOf(sender);
-                      }}
+                      onSender={openSender}
                     />
                   ))}
                 </div>

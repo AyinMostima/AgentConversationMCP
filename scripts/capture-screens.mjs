@@ -159,10 +159,13 @@ await shot('pairing-form-light', 'light', desktop, async (page) => {
 });
 await shot('events-light-1440', 'light', desktop, toEvents);
 await shot('events-dark-1440', 'dark', desktop, toEvents);
+// What the sign-in page is headed: the offer to make the account on a fresh demo store, or
+// the sign-in itself when an earlier run of this script made the account already.
+const signInHeading = /^(Create your account|Sign in to AGORA)$/;
 await shot('signin-light', 'light', desktop, async (page) => {
   // No account yet, on this machine: the sign-in page offers to make one.
   await page.getByRole('button', { name: 'Sign out' }).click();
-  await page.getByRole('heading', { name: 'Create your account' }).waitFor({ timeout: 3000 });
+  await page.getByRole('heading', { name: signInHeading }).waitFor({ timeout: 3000 });
 });
 
 // ---- language switcher verification (topbar + Settings + Sign-in) ----------
@@ -182,11 +185,11 @@ await shot('flow-language-switch', 'light', desktop, async (page) => {
   }
   // Verify sign-in page also supports language switching.
   await page.getByRole('button', { name: 'Sign out' }).click();
-  await page.getByRole('heading', { name: 'Create your account' }).waitFor({ timeout: 3000 });
+  await page.getByRole('heading', { name: signInHeading }).waitFor({ timeout: 3000 });
   await page.getByRole('button', { name: /Switch language/ }).click();
-  await page.getByRole('heading', { name: '创建账号' }).waitFor({ timeout: 3000 });
+  await page.getByRole('heading', { name: /^(创建账号|登录 AGORA)$/ }).waitFor({ timeout: 3000 });
   await page.getByRole('button', { name: /切换界面语言/ }).click();
-  await page.getByRole('heading', { name: 'Create your account' }).waitFor({ timeout: 3000 });
+  await page.getByRole('heading', { name: signInHeading }).waitFor({ timeout: 3000 });
 });
 
 // ---- signing in with an account -----------------------------------------------
@@ -194,8 +197,12 @@ await shot('flow-language-switch', 'light', desktop, async (page) => {
 const demoAccount = { name: 'operator', password: 'screens-demo-only-pw' };
 await shot('flow-account-setup', 'light', desktop, async (page) => {
   await page.getByRole('button', { name: 'Sign out' }).click();
-  await page.getByRole('heading', { name: 'Create your account' }).waitFor({ timeout: 3000 });
+  await page.getByRole('heading', { name: signInHeading }).waitFor({ timeout: 3000 });
   const create = page.getByRole('button', { name: 'Create and sign in' });
+  if ((await create.count()) === 0) {
+    // An earlier run on this store made the account: nothing to set up.
+    return;
+  }
   await page.getByLabel('Account').fill(demoAccount.name);
   await page.locator('.signin-card input[type="password"]').first().fill(demoAccount.password);
   // The second entry has to be the same before anything is sent.
@@ -677,6 +684,72 @@ await shot('wake-hook-light', 'light', desktop, async (page) => {
   await row.getByRole('button', { name: /^Details for/ }).click();
   await page.locator('details.closed > summary', { hasText: 'Webhook' }).click();
   await page.getByPlaceholder('https://…').fill('https://example.invalid/routines/demo');
+});
+await shot('flow-long-timeline', 'light', desktop, async (page) => {
+  // A long conversation is opened at its end and holds only that end; what came before is
+  // added a step at a time, on request, without moving the reader.
+  const call = async (method, path, body) => {
+    const response = await fetch(`${base}${path}`, { method, headers: { 'content-type': 'application/json', 'x-acm-admin-token': token }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const envelope = await response.json();
+    if (!envelope.ok) {
+      throw new Error(`${method} ${path}: ${envelope.error.code}`);
+    }
+    return envelope.result;
+  };
+  // Named apart from any earlier run on the same store.
+  const code = `LONG-${Date.now() % 100000}`;
+  const made = await call('POST', '/api/v1/conversations', { project_id: 'prj_sensors', task_code: code, title: `Long Timeline ${code}`, purpose: 'A long history' });
+  for (let index = 1; index <= 190; index += 1) {
+    await call('POST', `/api/v1/conversations/${made.conversation_id}/messages`, { body: `Entry ${index}. ${'Some text for this entry. '.repeat(index % 7)}` });
+  }
+  await openConversation(page, `Long Timeline ${code}`);
+  await page.locator('.timeline .msg', { hasText: 'Entry 190.' }).waitFor({ timeout: 10000 });
+  await page.waitForTimeout(400);
+  const count = () => page.locator('.timeline .msg').count();
+  const first = await count();
+  if (first > 70) {
+    throw new Error(`a long timeline should open with its newest part only, not with ${first} messages`);
+  }
+  const gap = await page.evaluate(() => {
+    const timeline = document.querySelector('.timeline');
+    return timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop;
+  });
+  if (gap > 4) {
+    throw new Error(`the long timeline is ${gap}px above its newest message`);
+  }
+  // One step back: more messages above, and the one that was on top is still in view.
+  await page.evaluate(() => { document.querySelector('.timeline').scrollTop = 0; });
+  const onTop = await page.evaluate(() => document.querySelector('.timeline .msg').id);
+  await page.getByRole('button', { name: 'Load earlier messages' }).click();
+  await page.waitForFunction((before) => document.querySelectorAll('.timeline .msg').length > before, first, { timeout: 10000 });
+  await page.waitForTimeout(500);
+  const second = await count();
+  if (second - first < 40 || second - first > 100) {
+    throw new Error(`one step back should add a batch of earlier messages, not ${second - first}`);
+  }
+  const kept = await page.evaluate((id) => {
+    const box = document.getElementById(id).getBoundingClientRect();
+    const frame = document.querySelector('.timeline').getBoundingClientRect();
+    return box.bottom > frame.top && box.top < frame.bottom;
+  }, onTop);
+  if (!kept) {
+    throw new Error('loading earlier messages moved the reader away from where they were');
+  }
+  // A new message arrives while the reader is up there: it is added, nothing else is fetched again.
+  let fetched = 0;
+  page.on('response', (response) => {
+    if (response.url().includes('/messages?')) {
+      fetched += Number(response.headers()['content-length'] ?? 0);
+    }
+  });
+  await call('POST', `/api/v1/conversations/${made.conversation_id}/messages`, { body: 'Entry 191, written while reading.' });
+  await page.locator('.timeline .msg', { hasText: 'Entry 191,' }).waitFor({ state: 'attached', timeout: 10000 });
+  if ((await count()) !== second + 1) {
+    throw new Error('a new message should add one entry to the timeline');
+  }
+  if (fetched > 40000) {
+    throw new Error(`one new message made the page fetch ${fetched} bytes of messages again`);
+  }
 });
 await shot('flow-restart', 'light', desktop, async (page) => {
   await page.getByRole('button', { name: 'Restart', exact: true }).click();

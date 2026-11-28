@@ -286,6 +286,11 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
   useEffect(() => {
     setOperatorName(operatorName);
   }, [operatorName, setOperatorName]);
+  // The same object as long as the faces are the same: every snapshot brings new objects,
+  // and a new one here would have every avatar on the page drawn again.
+  const avatarKey = JSON.stringify([data?.settings.avatars_enabled ?? true, data?.avatars ?? {}]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const avatars = useMemo(() => ({ enabled: data?.settings.avatars_enabled ?? true, custom: data?.avatars ?? {} }), [avatarKey]);
   const [events, setEvents] = useState<EventRecord[]>([]);
   const [connection, setConnection] = useState<Connection>('connecting');
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -303,7 +308,9 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
 
   const refresh = useCallback(async () => {
     try {
-      setData(await api.bootstrap());
+      const snapshot = await api.bootstrap();
+      // The same object when nothing changed: nothing that shows it has to be drawn again.
+      setData((current) => (current !== null && JSON.stringify(current) === JSON.stringify(snapshot) ? current : snapshot));
     } catch (failure) {
       if (failure instanceof ApiError && failure.status === 401) {
         onSignOut(tRef.current.console.sessionExpired);
@@ -338,11 +345,33 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
     const controller = new AbortController();
     let cursor = 0;
     let stopped = false;
+    // Events come in bursts (one check-in of a session reads fifteen messages at once). They
+    // are shown in batches, and the snapshot of everything is fetched once for a burst, and
+    // about once a second while they keep coming, not once for each.
+    let waiting: EventRecord[] = [];
+    let flushTimer: number | undefined;
+    let lastRefresh = 0;
     const onEvent = (event: EventRecord) => {
       cursor = event.event_id;
-      setEvents((current) => [...current.slice(-(MAX_EVENTS - 1)), event]);
-      window.clearTimeout(refreshTimer.current);
-      refreshTimer.current = window.setTimeout(() => void refresh(), 250);
+      waiting.push(event);
+      if (flushTimer === undefined) {
+        flushTimer = window.setTimeout(() => {
+          flushTimer = undefined;
+          const batch = waiting;
+          waiting = [];
+          setEvents((current) => [...current, ...batch].slice(-MAX_EVENTS));
+        }, 150);
+      }
+      if (refreshTimer.current === undefined) {
+        refreshTimer.current = window.setTimeout(
+          () => {
+            refreshTimer.current = undefined;
+            lastRefresh = Date.now();
+            void refresh();
+          },
+          Math.max(250, 1000 - (Date.now() - lastRefresh)),
+        );
+      }
     };
     const loop = async () => {
       try {
@@ -389,6 +418,8 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
       stopped = true;
       controller.abort();
       window.clearTimeout(refreshTimer.current);
+      refreshTimer.current = undefined;
+      window.clearTimeout(flushTimer);
     };
   }, [api, token, refresh, onSignOut, notify]);
 
@@ -423,7 +454,6 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
     data.proposals.filter((proposal) => proposal.status === 'pending').length +
     data.bot_requests.filter((entry) => entry.status === 'held').length;
   const state: ConsoleState = { api, data, events, connection, refresh, notify, run, requestRestart: () => setConfirmRestart(true), adoptLogin: onLogin };
-  const avatars = { enabled: data.settings.avatars_enabled, custom: data.avatars ?? {} };
   const tabs: { id: View; label: string; icon: string; badge?: number }[] = [
     { id: 'workspace', label: t.nav.workspace, icon: 'chat' },
     { id: 'overview', label: t.nav.overview, icon: 'chart' },

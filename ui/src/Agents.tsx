@@ -318,6 +318,8 @@ function SessionRow({ session, agent, showLink }: { session: Session; agent: Age
       {open && (
         <tr className="row-detail">
           <td colSpan={showLink ? 5 : 4}>
+            {/* Takes the width the table has, whatever is in it: a long path is cut or wrapped here and never widens the table. */}
+            <div className="detail-body">
             <dl className="facts facts-stack">
               <div><dt>{t.agents.claimedClient}</dt><dd>{session.claimed_client_kind ?? t.agents.notConnected}</dd></div>
               {session.claimed_cwd !== null && <div><dt>{t.agents.cwdLabel}</dt><dd className="mono wrap">{session.claimed_cwd}</dd></div>}
@@ -342,6 +344,7 @@ function SessionRow({ session, agent, showLink }: { session: Session; agent: Age
                 </ul>
               </div>
             )}
+            <div className="switch-rows">
             {session.status === 'active' && (
               <div className="switch-row" title={t.agents.rateExemptTitle}>
                 <span>{t.agents.rateExemptLabel}</span>
@@ -354,12 +357,14 @@ function SessionRow({ session, agent, showLink }: { session: Session; agent: Age
                 <Switch checked={session.urgent_dispatch} label={t.agents.urgentAria(session.label)} onChange={(next) => run(() => api.setUrgentDispatch(session.session_id, next), next ? t.agents.urgentOn(session.label) : t.agents.urgentOff(session.label))} />
               </div>
             )}
+            </div>
             {session.status === 'active' && (
               <details className="closed">
                 <summary>{t.agents.wakeSummary}</summary>
                 <WakeHookForm session={session} />
               </details>
             )}
+            </div>
             {revoking && (
               <ConfirmDialog
                 title={t.agents.revokeDialogTitle}

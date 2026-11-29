@@ -153,6 +153,42 @@ await shot('board-narrow-light', 'light', { width: 420, height: 860 }, toBoard);
 await shot('agents-light-1440', 'light', desktop, toAgents);
 await shot('agents-dark-1440', 'dark', desktop, toAgents);
 await shot('agents-narrow-light', 'light', { width: 420, height: 860 }, toAgents);
+await shot('flow-session-details-fit', 'light', { width: 1100, height: 900 }, async (page) => {
+  // The details of a session stay within the table whatever they hold: a long working
+  // directory wraps, a long folder of a window is cut, and neither pushes the switch and
+  // the button at the end of the row out of sight.
+  await toAgents(page);
+  const row = page.locator('.table tbody tr', { has: page.locator('.more-btn') }).first();
+  await row.locator('.more-btn').click();
+  await page.locator('.row-detail .detail-body').waitFor();
+  const fit = await page.evaluate(() => {
+    const long = `C:\\Users\\someone\\AppData\\Local\\Temp\\${'a-rather-long-folder-name\\'.repeat(12)}project`;
+    const body = document.querySelector('.row-detail .detail-body');
+    for (const entry of body.querySelectorAll('dd.mono')) {
+      entry.textContent = long;
+    }
+    let list = body.querySelector('.windows ul');
+    if (list === null) {
+      const windows = document.createElement('div');
+      windows.className = 'windows';
+      list = document.createElement('ul');
+      windows.append(list);
+      body.append(windows);
+    }
+    const line = document.createElement('li');
+    line.className = 'window-line';
+    line.innerHTML = '<span class="window-name mono">window-0000</span><span class="muted small mono window-cwd"></span>';
+    line.querySelector('.window-cwd').textContent = long;
+    list.append(line);
+    const table = body.closest('table');
+    const frame = table.parentElement;
+    const last = table.querySelector('tbody tr .more-btn').getBoundingClientRect();
+    return { table: Math.round(table.getBoundingClientRect().width), frame: frame.clientWidth, end: Math.round(last.right), edge: Math.round(frame.getBoundingClientRect().right) };
+  });
+  if (fit.table > fit.frame + 1 || fit.end > fit.edge) {
+    throw new Error(`the details of a session widen the table: ${JSON.stringify(fit)}`);
+  }
+});
 await shot('pairing-form-light', 'light', desktop, async (page) => {
   await toAgents(page);
   await page.getByRole('button', { name: 'Issue pairing' }).click();

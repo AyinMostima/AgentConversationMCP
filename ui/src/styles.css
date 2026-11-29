@@ -662,6 +662,10 @@ a.msg-reply:hover { color: var(--ink); text-decoration: none; }
 .cell-agent { display: flex; align-items: center; gap: 8px; min-width: 190px; }
 .row-detail td, .table tbody tr.row-detail:hover td { padding: 4px 12px 16px 40px; border-radius: 0; background: none; }
 .row-detail td > * { animation: reveal 260ms var(--spring) both; }
+/* As wide as the cell and no wider: its content has no say in how wide the table gets. */
+.row-detail .detail-body { width: 0; min-width: 100%; }
+.switch-rows { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 28px; margin-top: 10px; }
+.switch-rows:empty { display: none; }
 .row-actions { display: flex; gap: 8px; margin-top: 12px; }
 .closed > summary { display: inline-flex; align-items: center; gap: 6px; padding: 6px 8px; margin-left: -8px; border-radius: 8px; color: var(--text-2); font-size: 13px; font-weight: 500; list-style: none; cursor: pointer; transition: color 160ms var(--ease), background-color 160ms var(--ease); }
 .closed > summary::-webkit-details-marker { display: none; }

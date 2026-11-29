@@ -33,7 +33,7 @@
 // replaced or removed. A file is backed up next to itself (.bak-acm-<time>)
 // before its content changes.
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,7 +63,7 @@ for (const name of ['--data-dir', '--core-port', '--mcp-port']) {
 const remove = argv.includes('--remove');
 const withHooks = !argv.includes('--no-hooks');
 const hooksOnly = argv.includes('--hooks-only');
-const CLIENTS = ['claude', 'codex', 'antigravity', 'grok'];
+const CLIENTS = ['claude', 'codex', 'antigravity', 'grok', 'grok-build', 'cursor'];
 const named = argv.filter((value) => !['--remove', '--no-hooks', '--hooks-only'].includes(value));
 const unknown = named.filter((value) => !CLIENTS.includes(value));
 if (unknown.length > 0) {
@@ -328,7 +328,110 @@ function grok() {
   ].join('\n');
 }
 
-const steps = { claude, codex, antigravity, grok };
+/** Grok Build keeps its own hooks in <GROK_HOME>/hooks: one file there is ours. */
+function grokBuildHooks(folder) {
+  const file = join(folder, 'hooks', 'acm.json');
+  if (remove) {
+    if (!existsSync(file)) {
+      return 'hooks: none installed';
+    }
+    rmSync(file);
+    return `hooks: ${file} removed`;
+  }
+  // Grok Build starts the program itself (command plus args), so no shell reads the line.
+  const run = (event, timeout = HOOK_TIMEOUT) => ({ type: 'command', command: node, args: hookArgs('grok-build', event), timeout });
+  const hooks = {
+    // Grok Build takes no text from a hook at a prompt: this one only says that the session is at work.
+    UserPromptSubmit: [{ hooks: [run('prompt')] }],
+    // After a tool call: what is unread after the first one of a turn, what is urgent after any.
+    PostToolUse: [{ hooks: [run('tool', 5)] }],
+    // At the end of a turn: what is urgent keeps the session going.
+    Stop: [{ hooks: [run('stop')] }],
+  };
+  mkdirSync(join(folder, 'hooks'), { recursive: true });
+  return `hooks: ${file} ${save(file, `${JSON.stringify({ hooks }, null, 2)}\n`)}`;
+}
+
+function grokBuild() {
+  const folder = process.env.GROK_HOME && process.env.GROK_HOME !== '' ? process.env.GROK_HOME : join(home, '.grok');
+  if (!existsSync(folder)) {
+    return `skipped, ${folder} does not exist (Grok Build has not been run on this account)`;
+  }
+  if (hooksOnly) {
+    return grokBuildHooks(folder);
+  }
+  // The same table as Codex's, in Grok Build's own settings. An entry of this name that
+  // Grok Build finds in Claude Code's settings gives way to it; and a bridge or a hook that
+  // Grok Build starts from another client's settings knows by itself whose it is.
+  const file = join(folder, 'config.toml');
+  const original = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  const eol = original.includes('\r\n') ? '\r\n' : '\n';
+  const lines = withoutAcmTables(original.split(/\r?\n/));
+  while (lines.length > 0 && lines.at(-1).trim() === '') {
+    lines.pop();
+  }
+  if (!remove) {
+    lines.push(...(lines.length > 0 ? [''] : []), '[mcp_servers.acm]', `command = '${node}'`, 'args = [', ...bridgeArgs('grok-build').map((value) => `  '${value}',`), ']');
+  }
+  return andHooks(`${file} ${save(file, `${lines.join(eol)}${eol}`)}`, () => grokBuildHooks(folder));
+}
+
+/** Cursor's own hooks: <home>/.cursor/hooks.json, next to whatever else is there. */
+function cursorHooks(folder) {
+  const file = join(folder, 'hooks.json');
+  if (remove && !existsSync(file)) {
+    return 'hooks: none installed';
+  }
+  const config = readJson(file);
+  const hooks = typeof config.hooks === 'object' && config.hooks !== null ? config.hooks : {};
+  // The desktop app runs the line through PowerShell, the command line through its own shell: a line that needs no quoting.
+  const ours = {
+    // A note for the model when a session starts: what is unread by then.
+    sessionStart: { command: commandLine('cursor', 'start'), timeout: HOOK_TIMEOUT },
+    // Cursor takes no text from a hook at a prompt: this one only says that the conversation is at work.
+    beforeSubmitPrompt: { command: commandLine('cursor', 'prompt'), timeout: HOOK_TIMEOUT },
+    // After a tool call: what is unread after the first one of a turn, what is urgent after any.
+    postToolUse: { command: commandLine('cursor', 'tool'), timeout: 5 },
+    // At the end of a turn: what is urgent is submitted as the next message.
+    stop: { command: commandLine('cursor', 'stop'), timeout: HOOK_TIMEOUT },
+    // The command line reports no end of a turn when it runs one prompt and leaves, only the
+    // end of the session: the conversation is at rest then, and nobody is left to be told.
+    sessionEnd: { command: commandLine('cursor', 'stop'), timeout: HOOK_TIMEOUT },
+  };
+  for (const event of Object.keys(ours)) {
+    const kept = (Array.isArray(hooks[event]) ? hooks[event] : []).filter((entry) => !mentionsOurHook(entry));
+    if (!remove) {
+      kept.push(ours[event]);
+    }
+    if (kept.length > 0) {
+      hooks[event] = kept;
+    } else {
+      delete hooks[event];
+    }
+  }
+  const merged = { ...config, version: config.version ?? 1, hooks };
+  return `hooks: ${file} ${save(file, `${JSON.stringify(merged, null, 2)}\n`)}`;
+}
+
+function cursor() {
+  const folder = join(home, '.cursor');
+  if (!existsSync(folder)) {
+    return `skipped, ${folder} does not exist (Cursor has not been run on this account)`;
+  }
+  if (hooksOnly) {
+    return cursorHooks(folder);
+  }
+  const file = join(folder, 'mcp.json');
+  const config = readJson(file);
+  const servers = typeof config.mcpServers === 'object' && config.mcpServers !== null ? config.mcpServers : {};
+  delete servers.acm;
+  if (!remove) {
+    servers.acm = { command: node, args: bridgeArgs('cursor') };
+  }
+  return andHooks(`${file} ${save(file, `${JSON.stringify({ ...config, mcpServers: servers }, null, 2)}\n`)}`, () => cursorHooks(folder));
+}
+
+const steps = { claude, codex, antigravity, grok, 'grok-build': grokBuild, cursor };
 let failed = false;
 for (const client of targets) {
   try {

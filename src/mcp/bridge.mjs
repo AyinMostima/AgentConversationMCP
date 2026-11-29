@@ -10,7 +10,7 @@
 //     on, the session is usable at once.
 // An operator-issued credential in ACM_SESSION_TOKEN takes precedence; such a
 // caller never registers anything on its own.
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -29,6 +29,49 @@ const TOKEN_SHAPE = /^acm_[0-9a-f]{48}$/;
  *   --client NAME  --label TEXT  --project ID  --identity-file PATH
  *   --data-dir DIR  --mcp-port N  --core-port N  --no-autostart
  */
+/**
+ * Whether this process was started by Grok Build for a client it was not configured as.
+ * Grok Build gives its session's id to what it starts; a command line run somewhere below
+ * a Grok Build session inherits that too, so the parent is looked at: Grok Build itself.
+ */
+/** The name of the program that started this one, or '' when it cannot be told. */
+function parentName() {
+  if (process.platform !== 'win32') {
+    return '';
+  }
+  try {
+    const listed = execFileSync('tasklist', ['/FI', `PID eq ${process.ppid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 4000, windowsHide: true });
+    return /^"([^"]+)"/.exec(listed.trim())?.[1] ?? '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The client this bridge really serves, when the application that started it is not the one
+ * its entry names: 'grok-build', 'cursor', or undefined when the entry is right. Grok Build
+ * and Cursor both start the servers they find in other clients' settings.
+ */
+export function hostClient(configured, env = process.env, parent = parentName) {
+  // A conversation that was named outright is nobody's to reassign.
+  if (env.ACM_CLIENT_SESSION !== undefined) {
+    return undefined;
+  }
+  const name = parent();
+  // Grok Build hands its session's id to what it starts. A command line somewhere below a
+  // Grok Build session inherits that too, so the parent is looked at; when it cannot be
+  // told, the id is what there is to go by.
+  if (configured !== 'grok-build' && (env.GROK_SESSION_ID ?? '') !== '' && (name === '' || /^grok/i.test(name))) {
+    return 'grok-build';
+  }
+  if (configured !== 'cursor' && /^cursor/i.test(name)) {
+    return 'cursor';
+  }
+  return undefined;
+}
+
+export const startedByGrokBuild = (configured, env = process.env, parent = parentName) => hostClient(configured, env, parent) === 'grok-build';
+
 export function takeBridgeOptions(argv) {
   const flag = (name) => {
     const index = argv.indexOf(name);
@@ -51,7 +94,10 @@ export function takeBridgeOptions(argv) {
   };
   const autostart = !flag('--no-autostart');
   const dataDir = resolveDataDir(option('--data-dir'));
-  const client = option('--client', 'mcp-client');
+  // Grok Build also starts the servers it finds in Claude Code's settings. Started by Grok
+  // Build, this bridge is Grok Build's, whatever the entry it was started from says.
+  const configured = option('--client', 'mcp-client');
+  const client = hostClient(configured) ?? configured;
   if (!/^[a-z0-9-]{1,48}$/.test(client)) {
     throw new Error('--client must consist of lowercase letters, digits and dashes');
   }
@@ -118,7 +164,7 @@ export function createBridge(options, say) {
   // Claude starts one bridge per conversation and names the conversation in its
   // environment. Only Claude's own bridge takes that for its conversation: any
   // other entry point started from inside a Claude conversation inherits the variable.
-  const ownConversation = process.env.ACM_CLIENT_SESSION ?? (client === 'claude' ? process.env.CLAUDE_CODE_SESSION_ID : undefined);
+  const ownConversation = process.env.ACM_CLIENT_SESSION ?? (client === 'claude' ? process.env.CLAUDE_CODE_SESSION_ID : client === 'grok-build' ? process.env.GROK_SESSION_ID : undefined);
   // What the client was last given: how many tools, of which contract version.
   let reported = { tools: TOOLS.length, contract: TOOL_CONTRACT };
 

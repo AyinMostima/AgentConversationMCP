@@ -13,6 +13,8 @@ const PRESET_AGENTS = [
   { agent_id: 'agt_codex', provider: 'openai', client_kind: 'codex-desktop', display_name: 'Codex' },
   { agent_id: 'agt_antigravity', provider: 'google', client_kind: 'antigravity', display_name: 'Antigravity' },
   { agent_id: 'agt_grok', provider: 'xai', client_kind: 'grok-bot', display_name: 'Grok Bot' },
+  { agent_id: 'agt_grok_build', provider: 'xai-build', client_kind: 'grok-build', display_name: 'Grok Build' },
+  { agent_id: 'agt_cursor', provider: 'cursor', client_kind: 'cursor', display_name: 'Cursor' },
 ];
 
 const BOT_STATUS_TONE: Record<BotRequest['status'], string> = {
@@ -171,6 +173,8 @@ function NewAgentDialog({ onClose }: { onClose: () => void }) {
               <option value="openai">OpenAI</option>
               <option value="google">Google</option>
               <option value="xai">xAI</option>
+              <option value="xai-build">xAI · Grok Build</option>
+              <option value="cursor">Cursor</option>
               <option value="other">{t.agents.providerOther}</option>
             </select>
           </label>

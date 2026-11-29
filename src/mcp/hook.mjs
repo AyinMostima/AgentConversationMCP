@@ -28,14 +28,33 @@
 // Options: --data-dir DIR  --core-port N  --identity-file PATH
 //          --max-seconds N  (watch: how long to wait, default 14000)
 //          --interval-ms N  (watch: how often to ask, default 3000)
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveDataDir } from './paths.mjs';
-import { recordedModel } from './record.mjs';
+import { recordPath, recordedModel } from './record.mjs';
 
-const CLIENTS = ['claude', 'codex', 'antigravity'];
+const CLIENTS = ['claude', 'codex', 'antigravity', 'grok-build', 'cursor'];
+// Clients that take no text from a hook at a prompt. They are told after a tool call instead:
+// what is unread after the first one of a turn, what is urgent after any, and at the end of a turn.
+const TOLD_AT_TOOLS = ['grok-build', 'cursor'];
+
+/**
+ * The application that runs this hook, where it is one that also runs other clients' hooks
+ * (both read Claude Code's settings for compatibility): 'cursor', 'grok-build' or undefined.
+ * Cursor names its version in every hook's input; Grok Build sets a variable for its hooks.
+ */
+export function hostOf(raw, env = process.env) {
+  if (env.GROK_HOOK_EVENT !== undefined) {
+    return 'grok-build';
+  }
+  try {
+    return typeof JSON.parse(String(raw).replace(/^\uFEFF/, '')).cursor_version === 'string' ? 'cursor' : undefined;
+  } catch {
+    return undefined;
+  }
+}
 const EVENTS = ['start', 'prompt', 'stop', 'watch', 'tool'];
 const HOST = '127.0.0.1';
 const CALL_TIMEOUT_MS = 2500;
@@ -70,13 +89,29 @@ export function readInput(client, raw, event) {
   // every hook, Claude only when a session starts); otherwise its own record of the
   // conversation does, which names the model of every turn. A model object is named by its id.
   const named = text(typeof input.model === 'object' && input.model !== null ? (input.model.id ?? input.model.name) : input.model) ?? text(input.modelId) ?? text(input.modelName);
-  const recorded = recordedModel(input.transcript_path);
+  // Grok Build names a session, not a file: its record is found by the session.
+  const session = client === 'grok-build' ? (text(input.session_id) ?? text(input.sessionId) ?? text(process.env.GROK_SESSION_ID)) : undefined;
+  const recorded = recordedModel(client === 'grok-build' ? recordPath('grok-build', session) : input.transcript_path);
   const model = named ?? recorded.model;
   // Known to have changed within the record: what was written before that is not this model's.
   const modelSince = recorded.model === model ? recorded.since : undefined;
   if (client === 'antigravity') {
     const workspace = Array.isArray(input.workspacePaths) ? input.workspacePaths[0] : undefined;
     return { clientSession: text(input.conversationId), cwd: text(input.cwd) ?? text(workspace), model, modelSince };
+  }
+  if (client === 'grok-build') {
+    // `reason` tells the end of a turn ("end_turn") from the end of the session ("shutdown").
+    return { clientSession: session, cwd: text(input.cwd) ?? text(input.workspaceRoot), model, modelSince, turnEnded: input.reason === undefined || input.reason === 'end_turn' };
+  }
+  if (client === 'cursor') {
+    // Cursor names the conversation and the model in every input. `status` says how a turn
+    // ended. Its command line reports no end of a turn, only the end of the session
+    // (sessionEnd, which is installed on the same event): nobody is left to be told then.
+    // "default" and "auto" are Cursor's own choice, not the name of a model.
+    const roots = Array.isArray(input.workspace_roots) ? input.workspace_roots : [];
+    const chosen = model !== undefined && /^(default|auto)$/i.test(model);
+    const turnEnded = input.hook_event_name !== 'sessionEnd' && (input.status === undefined || input.status === 'completed');
+    return { clientSession: text(input.conversation_id) ?? text(input.session_id), cwd: text(input.cwd) ?? text(roots[0]), model: chosen ? undefined : model, modelSince: chosen ? undefined : modelSince, turnEnded };
   }
   return { clientSession: text(input.session_id), cwd: text(input.cwd), model, modelSince, persistent: client === 'codex' ? keeps(input, event) : undefined };
 }
@@ -107,9 +142,15 @@ function keeps(input, event) {
  * Returns {stdout, stderr, code}. With no text it is each client's "nothing to add".
  */
 export function render(client, event, text) {
-  const nothing = { stdout: client === 'antigravity' ? '{}' : '', stderr: '', code: 0 };
+  // Cursor reads a JSON object from every hook; at a prompt, one that lets the prompt through.
+  const nothing = { stdout: client === 'antigravity' ? '{}' : client === 'cursor' ? (event === 'prompt' ? '{"continue":true}' : '{}') : '', stderr: '', code: 0 };
   if (text === '') {
     return nothing;
+  }
+  if (client === 'cursor') {
+    // A note for the model when a session starts and after a tool call; at the end of a
+    // turn, a message that Cursor submits as the next one, which keeps the turn going.
+    return { stdout: JSON.stringify(event === 'stop' ? { followup_message: text } : { additional_context: text }), stderr: '', code: 0 };
   }
   if (event === 'watch') {
     // Claude's asyncRewake: exit code 2 wakes the model with what is on stderr.
@@ -121,7 +162,8 @@ export function render(client, event, text) {
     }
     return { stdout: JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text } }] }), stderr: '', code: 0 };
   }
-  // Claude and Codex share one contract for these events.
+  // Claude, Codex and Grok Build share one contract for these events. (Grok Build takes no
+  // text at a prompt or at the start of a session: see main for when it is given some.)
   if (event === 'stop') {
     return { stdout: JSON.stringify({ decision: 'block', reason: text }), stderr: '', code: 0 };
   }
@@ -173,6 +215,14 @@ async function main() {
     process.exitCode = 0;
     return;
   }
+  // Grok Build also runs the hooks it finds in Claude Code's and Codex's settings. Those are
+  // for their own clients: run by Grok Build they would make its session a window of the
+  // wrong application (and the watcher, which Grok Build cannot run beside the turn, would
+  // hold the turn up). Grok Build has hooks of its own.
+  if (process.env.GROK_HOOK_EVENT !== undefined && client !== 'grok-build') {
+    process.stdout.write(render(client, event, '').stdout);
+    return;
+  }
   const dataDir = resolveDataDir(option('--data-dir'));
   const coreUrl = `http://${HOST}:${option('--core-port', '8766')}`;
   const identityFile = resolve(option('--identity-file', join(dataDir, 'identities', `${client}.json`)));
@@ -219,7 +269,14 @@ async function main() {
     return;
   }
 
-  const input = readInput(client, await readStdin(), event);
+  const raw = await readStdin();
+  // Cursor, like Grok Build, also runs the hooks it finds in Claude Code's settings. It says
+  // who it is in the input, so this is known only now.
+  if (hostOf(raw) !== undefined && hostOf(raw) !== client) {
+    process.stdout.write(render(client, event, '').stdout);
+    return;
+  }
+  const input = readInput(client, raw, event);
 
   /** One call to the service; resolves to its result, or undefined when it cannot be reached or refuses. */
   async function ask(body) {
@@ -246,6 +303,68 @@ async function main() {
       process.stderr.write(out.stderr);
     }
     process.exitCode = out.code;
+  }
+
+  if (TOLD_AT_TOOLS.includes(client)) {
+    // What these clients honour decides when they can be told something: nothing at a
+    // prompt, a note after a tool call, a reason (or a message) to go on at the end of a
+    // turn. So a prompt only says that the conversation is at work; the first tool call of
+    // the turn brings what is unread, later ones what is urgent; the end of the turn, what
+    // is urgent. Cursor also takes a note when a session starts: what is unread by then.
+    if (input.clientSession === undefined) {
+      note('no conversation id: nothing to do');
+      finish('');
+      return;
+    }
+    const stateFile = join(dataDir, 'hook-state', `${client}-${createHash('sha256').update(input.clientSession).digest('hex').slice(0, 24)}.json`);
+    const briefed = () => {
+      try {
+        return JSON.parse(readFileSync(stateFile, 'utf8')).briefed === true;
+      } catch {
+        // No prompt was seen for this turn (a conversation that began before the hooks): tell it once.
+        return false;
+      }
+    };
+    const remember = (value) => {
+      try {
+        mkdirSync(join(dataDir, 'hook-state'), { recursive: true });
+        writeFileSync(stateFile, JSON.stringify({ briefed: value, at: new Date().toISOString() }));
+      } catch {
+        // Without the note the next tool call lists what is unread again, which is harmless: nothing is listed twice.
+      }
+    };
+    if (event === 'stop' && !input.turnEnded) {
+      // The session itself ends, or the turn was broken off: there is nobody to tell. The
+      // conversation is at rest all the same, and what waits for it keeps waiting.
+      await ask({ event: 'stop', silent: true });
+      note('ended without a turn to continue');
+      finish('');
+      return;
+    }
+    const opening = event === 'start' && client === 'cursor';
+    const asked =
+      opening ? { event: 'start' }
+      : event === 'prompt' || event === 'start' ? { event: 'prompt', silent: true }
+      : event === 'tool' && !briefed() ? { event: 'prompt' }
+      : { event: event === 'tool' ? 'tool' : 'stop' };
+    const result = await ask(asked);
+    if (result.unreachable !== undefined || result.refused !== undefined) {
+      note(result.unreachable !== undefined ? `service not reachable (${result.unreachable})` : `refused (${result.refused})`);
+      finish('');
+      return;
+    }
+    if (asked.silent) {
+      remember(false);
+      note('at work');
+      finish('');
+      return;
+    }
+    if (asked.event === 'prompt') {
+      remember(true);
+    }
+    note(`shown ${result.count}${result.urgent > 0 ? ` (${result.urgent} urgent)` : ''}${result.held ? ' held' : ''}${result.rules ? ' +rules' : ''}`);
+    finish(result.text);
+    return;
   }
 
   if (event !== 'watch') {

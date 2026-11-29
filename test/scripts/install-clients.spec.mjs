@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -139,6 +139,65 @@ describe('client installer', { concurrency: false }, () => {
     assert.ok(codex.includes('[mcp_servers.other]') && codex.includes('[mcp_servers.after]  # keep me'));
     assert.deepEqual(JSON.parse(readFileSync(agyFile, 'utf8')), agyBefore);
     await assert.rejects(promisify(execFile)(process.execPath, [installer, 'notepad', '--home', home]), /unknown client/);
+  });
+
+  it('gives Grok Build and Cursor an entry and hooks of their own, next to what is there', async () => {
+    const grokFolder = join(home, '.grok');
+    const cursorFolder = join(home, '.cursor');
+    mkdirSync(grokFolder, { recursive: true });
+    mkdirSync(cursorFolder, { recursive: true });
+    const grokBefore = ['[models]', 'default = "some-model"', '', '[mcp_servers.other]', "command = 'other.exe'", ''].join('\n');
+    writeFileSync(join(grokFolder, 'config.toml'), grokBefore);
+    const otherServer = { command: 'npx', args: ['some-mcp'] };
+    const otherHook = { command: './hooks/lint.sh' };
+    writeFileSync(join(cursorFolder, 'mcp.json'), JSON.stringify({ mcpServers: { other: otherServer } }, null, 2));
+    writeFileSync(join(cursorFolder, 'hooks.json'), JSON.stringify({ version: 1, hooks: { stop: [otherHook], afterFileEdit: [otherHook] } }, null, 2));
+
+    const out = await install('grok-build', 'cursor');
+    assert.match(out, /\[OK\] grok-build: /);
+    assert.match(out, /\[OK\] cursor: /);
+
+    // Grok Build: a table in its own settings, and one hooks file that is ours.
+    const toml = readFileSync(join(grokFolder, 'config.toml'), 'utf8');
+    assert.ok(toml.startsWith(grokBefore.trimEnd()), 'what was there is kept');
+    assert.match(toml, /\[mcp_servers\.acm\]/);
+    assert.match(toml, /'--client',\s*\n\s*'grok-build',/);
+    const grokHooks = JSON.parse(readFileSync(join(grokFolder, 'hooks', 'acm.json'), 'utf8')).hooks;
+    assert.deepEqual(Object.keys(grokHooks), ['UserPromptSubmit', 'PostToolUse', 'Stop']);
+    const tool = grokHooks.PostToolUse[0].hooks[0];
+    assert.equal(tool.type, 'command');
+    assert.equal(tool.command, process.execPath);
+    assert.deepEqual(tool.args.slice(1, 5), ['--client', 'grok-build', '--event', 'tool']);
+    assert.equal(tool.timeout, 5);
+    // The installed hook really runs, and has nothing to add.
+    assert.equal((await promisify(execFile)(tool.command, tool.args)).stdout, '');
+
+    // Cursor: an entry among its servers, and hooks among its hooks.
+    const servers = JSON.parse(readFileSync(join(cursorFolder, 'mcp.json'), 'utf8')).mcpServers;
+    assert.deepEqual(Object.keys(servers), ['other', 'acm']);
+    assert.deepEqual(servers.other, otherServer);
+    assert.equal(servers.acm.command, process.execPath);
+    assert.deepEqual(servers.acm.args.slice(1, 3), ['--client', 'cursor']);
+    assert.ok(!JSON.stringify(servers.acm).includes('acm_'), 'no credential is written');
+    const cursorHooks = JSON.parse(readFileSync(join(cursorFolder, 'hooks.json'), 'utf8'));
+    assert.equal(cursorHooks.version, 1);
+    assert.deepEqual(Object.keys(cursorHooks.hooks).sort(), ['afterFileEdit', 'beforeSubmitPrompt', 'postToolUse', 'sessionEnd', 'sessionStart', 'stop']);
+    assert.deepEqual(cursorHooks.hooks.stop[0], otherHook);
+    assert.deepEqual(cursorHooks.hooks.afterFileEdit, [otherHook]);
+    const stopLine = cursorHooks.hooks.stop[1].command;
+    assert.match(stopLine, / --client cursor --event stop /);
+    // Cursor runs the line through PowerShell: it needs no quoting there, and ends well.
+    assert.ok(!/[\\"']/.test(stopLine), `no backslash and no quote in: ${stopLine}`);
+    assert.equal((await promisify(execFile)('powershell.exe', ['-NoProfile', '-Command', stopLine])).stdout.trim(), '{}');
+    assert.equal(cursorHooks.hooks.postToolUse[0].timeout, 5);
+
+    // Again: nothing changes. Removing: only what is ours goes.
+    assert.match(await install('grok-build', 'cursor'), /grok-build: .* unchanged[\s\S]*cursor: .* unchanged/);
+    await install('--remove', 'grok-build', 'cursor');
+    assert.equal(readFileSync(join(grokFolder, 'config.toml'), 'utf8').trimEnd(), grokBefore.trimEnd());
+    assert.ok(!existsSync(join(grokFolder, 'hooks', 'acm.json')));
+    assert.deepEqual(JSON.parse(readFileSync(join(cursorFolder, 'mcp.json'), 'utf8')).mcpServers, { other: otherServer });
+    assert.deepEqual(JSON.parse(readFileSync(join(cursorFolder, 'hooks.json'), 'utf8')).hooks, { stop: [otherHook], afterFileEdit: [otherHook] });
   });
 
   it("installs each client's hooks next to the hooks that are already there", async () => {

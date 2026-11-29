@@ -315,10 +315,12 @@ await shot('composer-options-light', 'light', desktop, async (page) => {
 });
 await shot('flow-urgent-message', 'light', desktop, async (page) => {
   await openConversation(page, 'Lobby');
-  const before = await page.locator('.tag-urgent').count();
-  if (before < 1) {
+  // The timeline is filled a moment after the conversation opens: wait for the tag, do not count at once.
+  const tagged = await page.locator('.tag-urgent').first().waitFor({ timeout: 10000 }).then(() => true, () => false);
+  if (!tagged) {
     throw new Error('seeded urgent message carries no tag');
   }
+  const before = await page.locator('.tag-urgent').count();
   await page.getByRole('button', { name: 'Message type and recipients' }).click();
   const toggle = page.getByRole('switch', { name: 'Mark as urgent' });
   await toggle.click();
@@ -394,6 +396,42 @@ await shot('flow-release-bot-request', 'dark', desktop, async (page) => {
   await page.locator('.toast', { hasText: 'Released for execution' }).waitFor({ timeout: 5000 });
 });
 await shot('settings-light', 'light', desktop, toSettings);
+await shot('flow-reference-roles', 'light', desktop, async (page) => {
+  // Each agent has a role to start with; the operator changes one, takes a stand-in away,
+  // and puts the defaults back with one click.
+  await toSettings(page);
+  const section = page.locator('.setting', { hasText: 'Reference Roles' });
+  await section.getByText('Default roles in use').waitFor();
+  await section.getByRole('button', { name: 'Edit reference roles' }).click();
+  const rows = section.locator('.role-row');
+  await rows.first().waitFor();
+  if ((await rows.count()) < 4) {
+    throw new Error(`expected a role row for every agent, found ${await rows.count()}`);
+  }
+  const codex = section.locator('.role-row', { has: page.locator('.role-head strong', { hasText: /^Codex$/ }) });
+  const before = await codex.locator('textarea').inputValue();
+  if (!before.startsWith('Executor')) {
+    throw new Error(`Codex should start as the executor, not: ${before}`);
+  }
+  await codex.locator('textarea').fill('Reviewer: reads every change before it lands.');
+  await codex.locator('.role-chip').first().click();
+  await codex.getByRole('button', { name: 'Save' }).click();
+  await codex.getByText('Customized').waitFor({ timeout: 8000 });
+  await section.getByText('1 role(s) customized').waitFor({ timeout: 8000 });
+  const kept = (await (await fetch(`${base}/api/v1/roles`, { headers: { 'x-acm-admin-token': token } })).json()).result;
+  const stored = kept.agents.find((agent) => agent.agent_id === 'agt_codex');
+  if (stored.role !== 'Reviewer: reads every change before it lands.' || stored.substitutes.length !== stored.default_substitutes.length - 1) {
+    throw new Error(`the change did not reach the service: ${JSON.stringify(stored)}`);
+  }
+  await section.getByRole('button', { name: 'Restore defaults' }).click();
+  await section.getByText('Default roles in use').waitFor({ timeout: 8000 });
+  if ((await codex.locator('textarea').inputValue()) !== before) {
+    throw new Error('restoring the defaults did not bring the role back');
+  }
+  if ((await section.getByRole('button', { name: 'Restore defaults' }).count()) !== 0) {
+    throw new Error('with the defaults in use there is nothing to restore');
+  }
+});
 // Overview charts and the manage page, with something selected.
 const toOverview = async (page) => {
   await page.getByRole('button', { name: 'Overview', exact: true }).click();

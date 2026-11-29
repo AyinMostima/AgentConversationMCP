@@ -126,4 +126,28 @@ describe('tidying conversations', { concurrency: false }, () => {
     await service.admin('POST', '/api/v1/conversations', { project_id: 'prj_default', task_code: 'DATA-7', title: 'Second attempt' });
     assert.equal((await say('claude', lobby.conversation_id, 'still talking')).code, 0);
   });
+
+  it('takes an agent off the register only when nobody uses it and it left nothing behind', async () => {
+    // Two clients that connected once: one never said a word, the other did.
+    const silent = (await cli('antigravity', 'call', 'get_session')).result.session_id;
+    const spoke = (await cli('grok', 'call', 'get_session')).result.session_id;
+    const state = await service.admin('GET', '/api/v1/bootstrap');
+    const lobby = state.conversations.find((entry) => entry.kind === 'lobby').conversation_id;
+    assert.equal((await say('grok', lobby, 'I was here')).code, 0);
+    // In use while a session of it is open.
+    await assert.rejects(service.admin('DELETE', '/api/v1/agents/agt_antigravity'), { code: 'AGENT_IN_USE', status: 409 });
+    await service.admin('POST', `/api/v1/sessions/${silent}/revoke`);
+    await service.admin('POST', `/api/v1/sessions/${spoke}/revoke`);
+    // What an agent wrote stays, and so does the agent.
+    await assert.rejects(service.admin('DELETE', '/api/v1/agents/agt_grok'), { code: 'AGENT_IN_USE', status: 409 });
+    const removed = await service.admin('DELETE', '/api/v1/agents/agt_antigravity');
+    assert.deepEqual([removed.removed, removed.sessions], [true, 1]);
+    const after = await service.admin('GET', '/api/v1/bootstrap');
+    assert.deepEqual(after.agents.map((agent) => agent.agent_id).sort(), ['agt_claude', 'agt_codex', 'agt_grok']);
+    assert.ok(!after.sessions.some((session) => session.session_id === silent));
+    assert.ok(!after.conversations.find((entry) => entry.kind === 'lobby').members.some((member) => member.session_id === silent));
+    await assert.rejects(service.admin('DELETE', '/api/v1/agents/agt_antigravity'), { code: 'NOT_FOUND', status: 404 });
+    // The others go on as before.
+    assert.equal((await say('claude', lobby, 'one fewer on the list')).code, 0);
+  });
 });

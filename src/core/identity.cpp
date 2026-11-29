@@ -27,7 +27,7 @@ struct ClientPreset {
     std::string display_name;
 };
 
-// The four desktop clients map to their logical agents; anything else gets an
+// The known clients map to their logical agents; anything else gets an
 // agent of its own, named after what the bridge was told it is.
 ClientPreset preset_for(const std::string& client) {
     if (client == "claude") {
@@ -41,6 +41,15 @@ ClientPreset preset_for(const std::string& client) {
     }
     if (client == "grok") {
         return {"agt_grok", "xai", "grok-bot", "Grok Bot"};
+    }
+    // xAI's coding agent on this machine: a client with conversations (sessions) of its own,
+    // apart from Grok Bot, which runs elsewhere. Its provider key is its own too: the console
+    // tells applications apart by it (face, name, what can wake them).
+    if (client == "grok-build") {
+        return {"agt_grok_build", "xai-build", "grok-build", "Grok Build"};
+    }
+    if (client == "cursor") {
+        return {"agt_cursor", "cursor", "cursor", "Cursor"};
     }
     return {"agt_" + client, "other", client, client};
 }
@@ -101,6 +110,68 @@ json Identity::update_agent(std::string_view agent_id, const json& args) {
         database_.execute("UPDATE agents SET display_name = ? WHERE agent_id = ?", display_name, agent_id);
         events_.append("agent.updated", {}, agent_id, {{"agent_id", agent_id}, {"display_name", display_name}});
         return agent;
+    });
+}
+
+json Identity::remove_agent(std::string_view agent_id) {
+    return database_.transaction([&] {
+        Statement row = database_.query("SELECT display_name FROM agents WHERE agent_id = ?", agent_id);
+        if (!row.step()) {
+            fail("NOT_FOUND", std::format("agent {} does not exist", agent_id));
+        }
+        const std::string display_name = row.text(0);
+        Statement live = database_.query(
+            "SELECT COUNT(*) FROM agent_sessions WHERE agent_id = ? AND status IN ('pending', 'requested', 'active')",
+            agent_id);
+        live.step();
+        if (live.integer(0) > 0) {
+            fail("AGENT_IN_USE",
+                 std::format("agent {} has {} session(s) that are open; revoke them first", agent_id, live.integer(0)),
+                 {{"agent_id", agent_id}, {"open_sessions", live.integer(0)}});
+        }
+        // What one of its sessions wrote or made stays in the record, and the agent with it.
+        struct Trace {
+            const char* table;
+            const char* column;
+        };
+        static constexpr Trace kTraces[] = {
+            {"messages", "sender_session_id"},        {"artifact_refs", "publisher_session_id"},
+            {"progress_events", "session_id"},
+            {"tasks", "created_by"},                  {"tasks", "updated_by"},
+            {"tasks", "assignee_session_id"},         {"conversation_proposals", "proposer_session_id"},
+            {"bot_requests", "requester_session_id"}, {"bot_requests", "host_session_id"},
+        };
+        static constexpr const char* kOwn = "(SELECT session_id FROM agent_sessions WHERE agent_id = ?)";
+        for (const Trace& trace : kTraces) {
+            const std::string sql =
+                std::format("SELECT COUNT(*) FROM {} WHERE {} IN {}", trace.table, trace.column, kOwn);
+            Statement kept = database_.query(sql, agent_id);
+            kept.step();
+            if (kept.integer(0) > 0) {
+                fail("AGENT_IN_USE",
+                     std::format("agent {} is part of the record ({}); it stays on the register", agent_id, trace.table),
+                     {{"agent_id", agent_id}, {"kept_in", trace.table}});
+            }
+        }
+        // The rest is bookkeeping about sessions that are closed: where they were members, what
+        // reached them and whether they read it, their windows. Anything this list does not
+        // know refers to a session, so the store refuses the removal and nothing is changed.
+        for (const char* table : {"window_cursors", "message_windows"}) {
+            const std::string sql = std::format(
+                "DELETE FROM {} WHERE window_id IN (SELECT window_id FROM windows WHERE session_id IN {})", table, kOwn);
+            database_.execute(sql, agent_id);
+        }
+        for (const char* table :
+             {"windows", "deliveries", "client_hooks", "wake_attempts", "wake_hooks", "message_recipients",
+              "conversation_members"}) {
+            const std::string sql = std::format("DELETE FROM {} WHERE session_id IN {}", table, kOwn);
+            database_.execute(sql, agent_id);
+        }
+        const std::int64_t sessions = database_.execute("DELETE FROM agent_sessions WHERE agent_id = ?", agent_id);
+        database_.execute("DELETE FROM agents WHERE agent_id = ?", agent_id);
+        events_.append("agent.removed", {}, agent_id,
+                       {{"agent_id", agent_id}, {"display_name", display_name}, {"sessions", sessions}});
+        return json{{"agent_id", agent_id}, {"removed", true}, {"sessions", sessions}};
     });
 }
 

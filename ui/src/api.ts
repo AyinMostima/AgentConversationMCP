@@ -340,9 +340,24 @@ export interface ServiceInfo {
   version?: string;
 }
 
+/** What one agent is usually used for, and which agents take that work when it is out of quota. */
+export interface RoleEntry {
+  agent_id: string;
+  display_name: string;
+  provider: string;
+  role: string;
+  /** Agent ids, in the order they are asked. */
+  substitutes: string[];
+  default_role: string;
+  default_substitutes: string[];
+  customized: boolean;
+}
+
 export interface Bootstrap {
   projects: Project[];
   agents: Agent[];
+  /** The reference roles the sessions read with their roster. */
+  roles?: { customized: boolean; updated_at: string; agents: RoleEntry[] };
   /** Avatars the operator replaced, as slot (a provider, or "operator") to version. */
   avatars: Record<string, string>;
   conversations: Conversation[];
@@ -448,6 +463,8 @@ export interface Api {
   setAvatarsEnabled(enabled: boolean): Promise<Bootstrap['settings']>;
   setOperatorName(name: string): Promise<Bootstrap['settings']>;
   renameAgent(agentId: string, name: string): Promise<Agent>;
+  setRoles(agents: Record<string, { role?: string; substitutes?: string[] }>): Promise<NonNullable<Bootstrap['roles']>>;
+  restoreRoles(): Promise<NonNullable<Bootstrap['roles']>>;
   /** The file goes up as it is: no resizing, no re-encoding. */
   uploadAvatar(slot: string, file: Blob): Promise<{ slot: string; custom: boolean; version?: string }>;
   removeAvatar(slot: string): Promise<{ slot: string; custom: boolean }>;
@@ -523,6 +540,8 @@ export function createApi(token: string): Api {
     setAvatarsEnabled: (enabled) => request('PUT', '/api/v1/settings', { avatars_enabled: enabled }),
     setOperatorName: (name) => request('PUT', '/api/v1/settings', { operator_name: name }),
     renameAgent: (id, name) => request('PUT', `/api/v1/agents/${id}`, { display_name: name }),
+    setRoles: (agents) => request('PUT', '/api/v1/roles', { agents }),
+    restoreRoles: () => request('DELETE', '/api/v1/roles'),
     uploadAvatar: async (slot, file) => {
       const response = await fetch(`/api/v1/avatars/${slot}`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream', 'x-acm-admin-token': token }, body: file });
       const envelope = await response.json();

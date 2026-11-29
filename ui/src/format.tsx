@@ -5,11 +5,11 @@ import type { Conversation, ReceiptStatus, SessionStatus } from './api';
 import { useI18n, type Messages } from './i18n';
 
 /** Maps a provider identifier to its desktop client dispatcher name. */
-export const CLIENT_OF_PROVIDER: Record<string, string> = { openai: 'codex', google: 'antigravity', anthropic: 'claude' };
+export const CLIENT_OF_PROVIDER: Record<string, string> = { openai: 'codex', google: 'antigravity', anthropic: 'claude', 'xai-build': 'grok-build', cursor: 'cursor' };
 
 /** Human-readable client label for quota and route diagnostics. */
 export function clientDisplayName(client: string): string {
-  return ({ codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude' } as Record<string, string>)[client] ?? client;
+  return ({ codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude', 'grok-build': 'Grok Build', cursor: 'Cursor' } as Record<string, string>)[client] ?? client;
 }
 
 /** Display title for a conversation, including lobby and direct threads. */
@@ -63,6 +63,9 @@ const PROVIDERS: Record<string, { name: string; mark: string; tone: string }> = 
   openai: { name: 'Codex', mark: 'X', tone: 'ink' },
   google: { name: 'Antigravity', mark: 'A', tone: 'sky' },
   xai: { name: 'Grok', mark: 'G', tone: 'plum' },
+  // Grok Build is xAI's as well; it is a client of its own here, with a face of its own.
+  'xai-build': { name: 'Grok Build', mark: 'B', tone: 'gold' },
+  cursor: { name: 'Cursor', mark: 'U', tone: 'cyan' },
 };
 
 export function providerInfo(provider: string | null, t: Messages): { name: string; mark: string; tone: string } {
@@ -76,7 +79,7 @@ export function providerInfo(provider: string | null, t: Messages): { name: stri
 // (ui/public/avatars: the operator's own drawings, unchanged). The operator can
 // put another picture in the place of each, or switch faces off; anything
 // without a picture keeps its monogram.
-const AVATARS: Record<string, string> = { anthropic: 'claude', openai: 'codex', google: 'antigravity', xai: 'grok', operator: 'operator' };
+const AVATARS: Record<string, string> = { anthropic: 'claude', openai: 'codex', google: 'antigravity', xai: 'grok', 'xai-build': 'grok-build', cursor: 'cursor', operator: 'operator' };
 
 /** Whether faces are shown, and which of them the operator replaced (slot to version). */
 export interface AvatarState {

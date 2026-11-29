@@ -5,6 +5,8 @@
 //           every assistant entry names the model that wrote it;
 //   codex   <CODEX_HOME or ~/.codex>/sessions/**/rollout-<time>-<thread id>.jsonl
 //           every turn context names the model of that turn.
+//   grok-build  <GROK_HOME or ~/.grok>/sessions/<folder>/<session id>/chat_history.jsonl
+//           every assistant entry names the model that wrote it (model_id).
 //
 // Only the model name and the time of the entry are taken; nothing else of the
 // conversation is kept, and nothing leaves this machine.
@@ -60,7 +62,7 @@ export function recordedModel(path, { maxBytes = RECORD_TAIL_BYTES } = {}) {
       const lines = whole.toString('utf8').split('\n');
       for (let index = lines.length - 1; index >= 0; index -= 1) {
         // Inside a quoted text the quotes are escaped, so this only meets a real field.
-        if (!lines[index].includes('"model":"')) {
+        if (!lines[index].includes('"model":"') && !lines[index].includes('"model_id":"')) {
           continue;
         }
         let entry;
@@ -69,7 +71,7 @@ export function recordedModel(path, { maxBytes = RECORD_TAIL_BYTES } = {}) {
         } catch {
           continue;
         }
-        const found = entry?.type === 'assistant' ? entry.message?.model : entry?.type === 'turn_context' ? entry.payload?.model : undefined;
+        const found = entry?.type === 'assistant' ? (entry.message?.model ?? entry.model_id) : entry?.type === 'turn_context' ? entry.payload?.model : undefined;
         if (typeof found !== 'string' || found === '' || found.startsWith('<')) {
           continue;
         }
@@ -106,6 +108,21 @@ export function recordPath(client, clientSession, { env = process.env, index = n
     try {
       for (const entry of readdirSync(projects, { withFileTypes: true })) {
         const path = join(projects, entry.name, `${clientSession}.jsonl`);
+        if (entry.isDirectory() && existsSync(path)) {
+          return path;
+        }
+      }
+    } catch {
+      // No such folder: nothing is known.
+    }
+    return undefined;
+  }
+  if (client === 'grok-build') {
+    const sessions = join(env.GROK_HOME && env.GROK_HOME !== '' ? env.GROK_HOME : join(home, '.grok'), 'sessions');
+    try {
+      // One folder per working directory, one folder per session in it.
+      for (const entry of readdirSync(sessions, { withFileTypes: true })) {
+        const path = join(sessions, entry.name, clientSession, 'chat_history.jsonl');
         if (entry.isDirectory() && existsSync(path)) {
           return path;
         }

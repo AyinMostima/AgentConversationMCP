@@ -39,6 +39,11 @@ public:
     json create_agent(const json& args);
     // Operator: {display_name}. How an agent is called everywhere it is shown.
     json update_agent(std::string_view agent_id, const json& args);
+    // Operator: takes an agent off the register for good, with its closed sessions. Only one
+    // that is not in use (no session that is or may become live) and that left nothing in
+    // the record (no message, task, artifact, proposal, progress or bot request of its own;
+    // what it only received does not count): otherwise AGENT_IN_USE.
+    json remove_agent(std::string_view agent_id);
 
     // Operator: open a pairing {agent_id, project_id, label, ttl_seconds?}. The
     // returned `token` is the only time the plaintext credential is available.

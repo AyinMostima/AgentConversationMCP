@@ -1,7 +1,7 @@
 // Settings view: interface language, route diagnostics, rate limits, Grok Bot
 // prefill target, optional ngrok remote access, and service restart control.
 import { useContext, useEffect, useRef, useState } from 'react';
-import type { ClientHook } from './api';
+import type { ClientHook, RoleEntry } from './api';
 import { useConsole } from './App';
 import { ActionButton, AvatarContext, CLIENT_OF_PROVIDER, CopyButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, avatarSlot, formatTime, useBusy } from './format';
 import { useI18n, type LanguagePref, type Messages } from './i18n';
@@ -154,6 +154,109 @@ function SharedRules() {
             <SubmitButton busy={busy} disabled={text.trim() === current.trim()}>{t.common.save}</SubmitButton>
           </div>
         </form>
+      )}
+    </section>
+  );
+}
+
+// As the service counts it: a role is a sentence or two, measured in bytes.
+const ROLE_BYTES = 400;
+const ROLE_STAND_INS = 4;
+
+/** One agent's reference role: what it is usually used for, and who takes that work when it is out of quota. */
+function RoleRow({ entry, others }: { entry: RoleEntry; others: RoleEntry[] }) {
+  const { api, run } = useConsole();
+  const { t } = useI18n();
+  const [role, setRole] = useState(entry.role);
+  const [standIns, setStandIns] = useState(entry.substitutes);
+  const stored = entry.substitutes.join(',');
+  useEffect(() => {
+    setRole(entry.role);
+    setStandIns(entry.substitutes);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entry.role, stored]);
+  const [busy, track] = useBusy();
+  const changed = role.trim() !== entry.role || standIns.join(',') !== stored;
+  const tooLong = new TextEncoder().encode(role.trim()).length > ROLE_BYTES;
+  const nameOf = (id: string) => others.find((other) => other.agent_id === id)?.display_name ?? id;
+  const free = others.filter((other) => !standIns.includes(other.agent_id));
+  // The built-in roles are written for the sessions, in English; the console says the same in its own language.
+  const gloss = entry.customized ? '' : ((t.settings.roleDefaults as Record<string, string>)[entry.agent_id] ?? '');
+  return (
+    <li className="role-row">
+      <ProviderMark provider={entry.provider} />
+      <form
+        className="role-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void track(run(() => api.setRoles({ [entry.agent_id]: { role: role.trim(), substitutes: standIns } }), t.settings.roleSaved));
+        }}
+      >
+        <div className="role-head">
+          <strong>{entry.display_name}</strong>
+          {entry.customized && <span className="tag">{t.settings.roleCustomTag}</span>}
+          {changed && <SubmitButton busy={busy} disabled={tooLong}>{t.common.save}</SubmitButton>}
+        </div>
+        <textarea className="role-text" rows={2} value={role} placeholder={t.settings.rolePlaceholder} aria-label={t.settings.roleAria(entry.display_name)} onChange={(event) => setRole(event.target.value.replace(/\n/g, ' '))} />
+        {tooLong && <p className="small role-warn">{t.settings.roleTooLong}</p>}
+        {gloss !== '' && !changed && <p className="muted small">{gloss}</p>}
+        <div className="role-stand-ins">
+          <span className="muted small">{t.settings.roleStandIns}</span>
+          {standIns.length === 0 && <span className="muted small">{t.settings.roleNoStandIn}</span>}
+          {standIns.map((id, index) => (
+            <button key={id} type="button" className="tag role-chip" title={t.settings.roleRemoveStandIn(nameOf(id))} aria-label={t.settings.roleRemoveStandIn(nameOf(id))} onClick={() => setStandIns(standIns.filter((other) => other !== id))}>
+              {index + 1}. {nameOf(id)}
+              <Icon name="close" size={11} />
+            </button>
+          ))}
+          {standIns.length < ROLE_STAND_INS && free.length > 0 && (
+            <select className="role-add" value="" aria-label={t.settings.roleAddStandIn(entry.display_name)} onChange={(event) => event.target.value !== '' && setStandIns([...standIns, event.target.value])}>
+              <option value="">{t.settings.roleAdd}</option>
+              {free.map((other) => (
+                <option key={other.agent_id} value={other.agent_id}>{other.display_name}</option>
+              ))}
+            </select>
+          )}
+        </div>
+      </form>
+    </li>
+  );
+}
+
+/** Reference roles: what each agent is usually for and who stands in for it. A reference for the sessions, not a rule. */
+function Roles() {
+  const { api, data, run } = useConsole();
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const roles = data.roles;
+  if (roles === undefined) {
+    return null;
+  }
+  const changed = roles.agents.filter((entry) => entry.customized).length;
+  return (
+    <section className="setting setting-stack">
+      <div className="setting-row">
+        <Icon name="sliders" size={18} />
+        <div>
+          <strong>{t.settings.rolesTitle}</strong>
+          <p>{roles.customized ? t.settings.rolesCustom(changed) : t.settings.rolesDefault}</p>
+        </div>
+        <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.settings.rolesEditAria} />
+      </div>
+      {open && (
+        <div className="hook-form role-panel">
+          <p className="muted small">{t.settings.rolesIntro}</p>
+          <ul className="role-list">
+            {roles.agents.map((entry) => (
+              <RoleRow key={entry.agent_id} entry={entry} others={roles.agents.filter((other) => other.agent_id !== entry.agent_id)} />
+            ))}
+          </ul>
+          {roles.customized && (
+            <div className="row-actions">
+              <ActionButton className="btn btn-quiet" onAction={() => run(() => api.restoreRoles(), t.settings.rolesRestored)}>{t.settings.rolesRestore}</ActionButton>
+            </div>
+          )}
+        </div>
       )}
     </section>
   );
@@ -697,6 +800,7 @@ export function SettingsView() {
           <Account />
           <Identities />
           <SharedRules />
+          <Roles />
           <Routes />
           <FloodControl />
           <GrokBot />

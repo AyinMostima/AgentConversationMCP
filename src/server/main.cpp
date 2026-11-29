@@ -118,7 +118,7 @@ int http_status(const std::string& code) {
         return 404;
     }
     if (code == "VERSION_CONFLICT" || code == "IDEMPOTENCY_CONFLICT" || code == "ALREADY_EXISTS" ||
-        code == "CONVERSATION_ARCHIVED" || code == "NAME_TAKEN") {
+        code == "CONVERSATION_ARCHIVED" || code == "NAME_TAKEN" || code == "AGENT_IN_USE") {
         return 409;
     }
     if (code == "INVALID_ARGUMENT" || code == "ACTION_NOT_ALLOWED") {
@@ -506,6 +506,16 @@ private:
             if (resource == "settings" && method == drogon::Put) {
                 return ok(service_.admin("set_settings", "", parse_body(request)));
             }
+            // What each agent is usually used for: read, change some, or put the defaults back.
+            if (resource == "roles" && method == drogon::Get) {
+                return ok(service_.admin("roles", "", json::object()));
+            }
+            if (resource == "roles" && method == drogon::Put) {
+                return ok(service_.admin("set_roles", "", parse_body(request)));
+            }
+            if (resource == "roles" && method == drogon::Delete) {
+                return ok(service_.admin("restore_roles", "", json::object()));
+            }
             if (method == drogon::Post) {
                 static const std::vector<std::pair<std::string_view, std::string_view>> creators = {
                     {"projects", "create_project"},
@@ -611,6 +621,10 @@ private:
         }
         if (resource == "agents" && path.size() == 4 && method == drogon::Put) {
             return ok(service_.admin("update_agent", path[3], parse_body(request)));
+        }
+        // An agent nobody uses and that left nothing behind (a client that connected once by mistake).
+        if (resource == "agents" && path.size() == 4 && method == drogon::Delete) {
+            return ok(service_.admin("remove_agent", path[3], json::object()));
         }
         // The request body is the picture itself, as the browser read it from the file: unchanged.
         if (resource == "avatars" && path.size() == 4 && method == drogon::Put) {

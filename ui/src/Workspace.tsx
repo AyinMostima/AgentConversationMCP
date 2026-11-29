@@ -1,6 +1,6 @@
 // Workspace view: project/conversation sidebar, message timeline, task board
 // toggle, operator composer, and member permissions inspector.
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Compaction, Conversation, DigestEntry, Member, Message, SenderHistory, Session } from './api';
 import { Dialog, useConsole } from './App';
 import { BoardView, GoalLine, useTasks } from './Board';
@@ -1028,7 +1028,11 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
     setHistoryOf(sender);
   }, []);
 
-  useEffect(() => {
+  // Both of these run before the browser gets to the page again. A conversation that is
+  // opened changes the height of the timeline, and the browser answers that with a scroll
+  // event; were the timeline moved to its end only after that event, the event would find
+  // it at the top of the new messages and take the reader for someone who scrolled away.
+  useLayoutEffect(() => {
     if (conversation !== undefined) {
       window.localStorage.setItem(SELECTED_KEY, conversation.conversation_id);
     }
@@ -1037,7 +1041,7 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
     setUnseen(0);
   }, [conversation?.conversation_id, filter]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = scroller.current;
     if (element === null) {
       return;

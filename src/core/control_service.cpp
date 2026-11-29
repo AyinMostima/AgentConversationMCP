@@ -23,6 +23,7 @@ ControlService::ControlService(const std::filesystem::path& data_dir, Clock cloc
       delivery_(database_, events_, clock),
       windows_(database_, events_, clock),
       operator_(database_, events_, clock),
+      roles_(database_, events_, clock),
       clock_(clock) {
     identity_.expire_stale_pairings();
     // Whatever tunnel a previous run had is gone with that run.
@@ -221,6 +222,8 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 {"sessions", identity_.list_sessions()},
                 {"proposals", conversations_.list_proposals()},
                 {"settings", settings_view()},
+                // What each agent is usually used for, and who stands in for it: a reference for the sessions.
+                {"roles", roles_.view()},
                 {"bot_requests", bots_.admin_list()},
                 {"wake_hooks", wake_.list()},
                 {"client_hooks", delivery_.list()},
@@ -246,6 +249,18 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
     }
     if (operation == "update_agent") {
         return identity_.update_agent(target_id, args);
+    }
+    if (operation == "remove_agent") {
+        return identity_.remove_agent(target_id);
+    }
+    if (operation == "roles") {
+        return roles_.view();
+    }
+    if (operation == "set_roles") {
+        return roles_.update(args);
+    }
+    if (operation == "restore_roles") {
+        return roles_.restore();
     }
     // The register of avatars the operator put in place of the built-in ones. The
     // pictures themselves are files beside the store; the server keeps those.
@@ -920,6 +935,42 @@ json ControlService::roster(const Session& session, const Window* window, bool a
         if (more > 0) {
             // check_in with all_windows true lists these too.
             entry["windows_not_listed"] = more;
+        }
+    }
+    // The operator's reference for who usually does what: one line per session, the
+    // agents that take its kind of work when it is out of quota, and, while it is, the
+    // first of those that is here with quota left. A reference to plan with, not a rule.
+    std::vector<std::string> agent_of;
+    for (const auto& entry : sessions) {
+        Statement owner = database_.query("SELECT agent_id FROM agent_sessions WHERE session_id = ?",
+                                          entry.at("session_id").get<std::string>());
+        agent_of.push_back(owner.step() ? owner.text(0) : std::string());
+    }
+    for (std::size_t index = 0; index < sessions.size(); index += 1) {
+        const Roles::Role role = roles_.of(agent_of[index]);
+        json& entry = sessions[index];
+        if (!role.text.empty()) {
+            entry["role"] = role.text;
+        }
+        json stand_ins = json::array();
+        for (const auto& substitute : role.substitutes) {
+            Statement named = database_.query("SELECT display_name FROM agents WHERE agent_id = ?", substitute);
+            if (!named.step()) {
+                continue;
+            }
+            stand_ins.push_back(named.text(0));
+            if (entry.contains("out_of_quota") && !entry.contains("covered_by")) {
+                for (std::size_t other = 0; other < sessions.size(); other += 1) {
+                    if (agent_of[other] == substitute && !sessions[other].contains("out_of_quota")) {
+                        entry["covered_by"] = {{"display_name", sessions[other].at("display_name")},
+                                               {"session_id", sessions[other].at("session_id")}};
+                        break;
+                    }
+                }
+            }
+        }
+        if (!stand_ins.empty()) {
+            entry["stand_ins"] = std::move(stand_ins);
         }
     }
     return sessions;

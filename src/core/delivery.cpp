@@ -212,6 +212,10 @@ json Delivery::hook(const Session& session, const json& args) {
     const auto cwd = optional_string(args, "cwd", 1024);
     const auto watch_id = optional_string(args, "watch_id", 64);
     const bool peek = optional_bool(args, "peek", false);
+    // Nothing can be put in front of the conversation at this moment (a client that takes no
+    // text at a prompt, a turn that was broken off): where it stands is noted (at work after
+    // a prompt, at rest after a stop), and nothing is listed or counted as shown.
+    const bool silent = optional_bool(args, "silent", false);
     // Whether the client keeps this conversation, when the hook can tell. One it does
     // not keep (a helper thread) cannot be continued later: nobody addresses or wakes it.
     const std::optional<bool> persistent =
@@ -259,6 +263,9 @@ json Delivery::hook(const Session& session, const json& args) {
                 event == "tool" ? std::string("prompt") : event, now, client, client, client, cwd, window.window_id);
         }
         windows_.note_model(session, &window, optional_string(args, "model", 200), optional_string(args, "model_since", 40));
+        if (silent) {
+            return result;
+        }
         if (persistent) {
             database_.execute("UPDATE windows SET addressable = ? WHERE window_id = ?",
                               static_cast<std::int64_t>(*persistent ? 1 : 0), window.window_id);

@@ -121,6 +121,31 @@ TEST_CASE("the operator takes a session out of the interconnection and puts it b
     REQUIRE(error_code([&] { f.identity.set_linked("ses_missing", false); }) == "NOT_FOUND");
 }
 
+TEST_CASE("an agent that is not in use and left nothing behind can be taken off the register", "[identity][agent]") {
+    Fixture f;
+    const json pairing = f.pair("connected once by mistake");
+    const std::string session_id = pairing.at("session_id");
+    // A session that may still become live: the agent is in use.
+    REQUIRE(error_code([&] { f.identity.remove_agent("agt_codex"); }) == "AGENT_IN_USE");
+    f.identity.revoke_session(session_id);
+    // A window and a membership are bookkeeping, and go with it.
+    f.database.execute(
+        "INSERT INTO windows (window_id, session_id, client, client_session, name, event, created_at, seen_at) "
+        "VALUES ('win_1', ?, 'codex', 'conv-1', 'codex-0001', 'stop', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+        session_id);
+    const auto before = f.events.watermark();
+    const json removed = f.identity.remove_agent("agt_codex");
+    REQUIRE(removed.at("removed") == true);
+    REQUIRE(removed.at("sessions") == 1);
+    REQUIRE(f.events.read_after(before, 10).at(0).at("event_type") == "agent.removed");
+    acm::Statement left = f.database.query("SELECT (SELECT COUNT(*) FROM agents) + (SELECT COUNT(*) FROM agent_sessions) + "
+                                      "(SELECT COUNT(*) FROM windows)");
+    left.step();
+    REQUIRE(left.integer(0) == 0);
+    REQUIRE(error_code([&] { f.identity.remove_agent("agt_codex"); }) == "NOT_FOUND");
+    REQUIRE(error_code([&] { f.pair("again"); }) == "NOT_FOUND");
+}
+
 TEST_CASE("approval requires the client instance to have reported itself", "[identity][pairing]") {
     Fixture f;
     const json pairing = f.pair("never connected");

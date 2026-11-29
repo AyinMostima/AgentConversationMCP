@@ -261,6 +261,8 @@ select {
 .mark-ring-clay { --ring-a: #ffc48a; --ring-b: #e2603a; --ring-glow: rgb(226 96 58 / 45%); }
 .mark-ring-ink { --ring-a: #d8ccff; --ring-b: #8672f0; --ring-glow: rgb(134 114 240 / 45%); }
 .mark-ring-sky { --ring-a: #9ad8ff; --ring-b: #2f7fe6; --ring-glow: rgb(47 127 230 / 45%); }
+.mark-ring-cyan { --ring-a: #dfe8f2; --ring-b: #1fb6d6; --ring-glow: rgb(31 182 214 / 45%); }
+.mark-ring-gold { --ring-a: #ffe9a8; --ring-b: #d49a1f; --ring-glow: rgb(212 154 31 / 45%); }
 .mark-ring-plum { --ring-a: #f3b5e2; --ring-b: #a44fb0; --ring-glow: rgb(164 79 176 / 45%); }
 .mark-ring-accent { --ring-a: #f1f3f7; --ring-b: #9aa3b5; --ring-glow: rgb(80 90 110 / 35%); }
 
@@ -287,6 +289,22 @@ select {
 .panel-sub { font-size: 13px; font-weight: 600; }
 .rules-text { width: 100%; min-height: 120px; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); color: var(--ink); font: inherit; line-height: 1.5; resize: vertical; }
 .rules-text:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.role-panel { max-width: 640px; }
+.role-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.role-row { display: flex; align-items: flex-start; gap: 12px; padding: 12px 0; border-top: 1px solid var(--rule-subtle); }
+.role-form { display: flex; flex: 1; flex-direction: column; gap: 6px; min-width: 0; }
+.role-head { display: flex; align-items: center; gap: 8px; min-height: 28px; }
+.role-head .btn { margin-left: auto; }
+.role-text { width: 100%; min-height: 52px; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface); color: var(--ink); font: inherit; line-height: 1.45; resize: vertical; transition: border-color 160ms var(--ease); }
+.role-text:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.role-warn { margin: 0; color: var(--invalid); }
+.role-form > p { margin: 0; }
+.role-stand-ins { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.role-chip { border: 0; cursor: pointer; transition: background 140ms var(--ease), transform 140ms var(--ease); }
+.role-chip:hover { background: var(--fill-strong); color: var(--ink); }
+.role-chip:active { transform: scale(0.95); }
+.role-stand-ins .role-add { flex: none; width: auto; max-width: 140px; min-height: 22px; padding: 0 6px; border: 1px dashed var(--rule); border-radius: 9999px; background: none; color: var(--text-2); font: inherit; font-size: 11px; cursor: pointer; }
+.role-add:hover { border-color: var(--text-2); color: var(--ink); }
 
 /* The conversations (windows) of a session, in its details. */
 .windows { margin: 10px 0 4px; }

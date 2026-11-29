@@ -18,6 +18,7 @@
 //   node scripts/acm-admin.mjs open on|off              # default interconnection for the installation
 //   node scripts/acm-admin.mjs link <session_id> on|off # one session in or out of it
 //   node scripts/acm-admin.mjs revoke  <session_id>
+//   node scripts/acm-admin.mjs remove-agent <agent_id>  # one that is not in use and wrote nothing
 //   node scripts/acm-admin.mjs get|post|put <path> [json | @file]
 //
 // Options: --data-dir DIR (default %USERPROFILE%\.acm), --core-port N (default 8766), --mcp-port N (default 8765).
@@ -56,6 +57,8 @@ const PRESETS = {
   codex: { agent_id: 'agt_codex', provider: 'openai', client_kind: 'codex-desktop', display_name: 'Codex' },
   antigravity: { agent_id: 'agt_antigravity', provider: 'google', client_kind: 'antigravity', display_name: 'Antigravity' },
   grok: { agent_id: 'agt_grok', provider: 'xai', client_kind: 'grok-bot', display_name: 'Grok Bot' },
+  'grok-build': { agent_id: 'agt_grok_build', provider: 'xai-build', client_kind: 'grok-build', display_name: 'Grok Build' },
+  cursor: { agent_id: 'agt_cursor', provider: 'cursor', client_kind: 'cursor', display_name: 'Cursor' },
 };
 
 function adminToken() {
@@ -309,6 +312,9 @@ switch (command) {
     break;
   case 'revoke':
     print(await api('POST', `/api/v1/sessions/${first}/revoke`));
+    break;
+  case 'remove-agent':
+    print(await api('DELETE', `/api/v1/agents/${first}`));
     break;
   case 'get':
     print(await api('GET', first));

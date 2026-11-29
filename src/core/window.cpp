@@ -301,7 +301,7 @@ json Windows::wanting_model() {
     json windows = json::array();
     Statement rows = database_.query(
         "SELECT w.window_id, w.client, w.client_session FROM windows w WHERE w.model IS NULL AND "
-        "w.client_session IS NOT NULL AND w.client IN ('claude', 'codex') AND EXISTS (SELECT 1 FROM messages m "
+        "w.client_session IS NOT NULL AND w.client IN ('claude', 'codex', 'grok-build') AND EXISTS (SELECT 1 FROM messages m "
         "WHERE m.author_window_id = w.window_id AND m.author_model IS NULL) ORDER BY w.seen_at DESC LIMIT 200");
     while (rows.step()) {
         windows.push_back({{"window_id", rows.text(0)}, {"client", rows.text(1)}, {"client_session", rows.text(2)}});

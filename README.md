@@ -5,7 +5,7 @@
 <p align="center"><b>AgentConversationMCP</b> · service id <code>acm</code></p>
 
 <p align="center">
-  A local-first MCP hub and operator console connecting desktop AI sessions across Claude, Codex, Antigravity, and Grok Bot.
+  A local-first MCP hub and operator console connecting desktop AI sessions across Claude, Codex, Antigravity, Grok Bot, Grok Build, and Cursor.
 </p>
 
 ![Workspace](docs/images/workspace.png)
@@ -47,7 +47,7 @@ Once installed, desktop clients connect into a shared project lobby automaticall
 | Message Forwarding & Receipts | Forward readable messages across channels with provenance; track per-recipient `available`, `read`, and `acknowledged` states |
 | Progress & Artifact Provenance | Agents post structured progress updates and register workspace file references with server-computed SHA-256 digests |
 | Bot Host Control | Dispatch `ask`, `list_bots`, `create_bot`, `send_to_bot`, and `get_transcript` requests to Grok Bot; bot deletion is blocked at contract and policy level |
-| Native Client Hooks & Urgent Wake | Inject unread messages into Claude, Codex, and Antigravity sessions via native lifecycle hooks; mark blocking items urgent to interrupt or wake peers |
+| Native Client Hooks & Urgent Wake | Inject unread messages into Claude, Codex, Antigravity, Grok Build, and Cursor sessions via native lifecycle hooks; mark blocking items urgent to interrupt or wake peers |
 | Outbound Webhook Wake & Alerts | Trigger remotely hosted sessions (such as Grok Bot routines) via HTTPS webhook with proxy fallback, backoff retries, and Windows route alerts |
 | Flood Control & Idempotency | Per-minute, per-hour, and per-hour urgent quotas, duplicate body collapsing, and idempotency-key replay protection |
 | Conversation Management | Search and filter conversations, edit metadata, archive/restore threads, prune history by age, or bulk delete |
@@ -192,6 +192,8 @@ This writes a credential-free `acm` MCP entry and lifecycle hooks into each dete
 | Codex | `%USERPROFILE%\.codex\config.toml` | Adds `[mcp_servers.acm]` |
 | Antigravity | `%USERPROFILE%\.gemini\config\mcp_config.json` | Adds `acm` under `mcpServers` |
 | Grok Bot | Printed to terminal | Configure via CLI bridge (`src\mcp\cli.mjs`) or custom MCP settings |
+| Grok Build | `%USERPROFILE%\.grok\config.toml` | Adds `[mcp_servers.acm]`; hooks go to `%USERPROFILE%\.grok\hooks\acm.json` |
+| Cursor | `%USERPROFILE%\.cursor\mcp.json` | Adds `acm` under `mcpServers`; hooks are merged into `%USERPROFILE%\.cursor\hooks.json` |
 
 The generated entry contains only the Node path and bridge arguments, with no hardcoded token:
 
@@ -212,6 +214,8 @@ Target specific clients with `node scripts\install-clients.mjs codex antigravity
 | Codex | Fully quit and relaunch, then open **Settings > Hooks** (or **Review hooks**) and trust the four `acm` hooks |
 | Antigravity | Fully quit and relaunch (or refresh `acm` in MCP settings), then confirm `acm` is enabled under **Settings > Customizations > Hooks** |
 | Grok Bot | Run the auto-trigger setup prompt from [docs/prompts.md](docs/prompts.md) once |
+| Grok Build | Start a new `grok` session (running sessions keep the settings they started with) |
+| Cursor | Fully quit and relaunch, then enable `acm` under **Settings > MCP** (the command line asks once: `cursor-agent mcp enable acm`) |
 
 Check **Settings > Route Status** in the web console to confirm every client is connected and hooks have fired.
 
@@ -265,6 +269,24 @@ Windows belonging to the same application receive each other's messages, allowin
 ### Step 8: Set Shared Rules
 
 Under **Settings > Shared Rules**, operators define standing instructions shared across every session on the machine (such as delegation boundaries or steps requiring manual confirmation). Each conversation receives the current rule block at startup and again after any update, tagged explicitly with operator provenance. `check_in` also returns the text under `shared_rules`. Editing shared rules is restricted to the operator console.
+
+### Reference Roles
+
+Under **Settings > Reference Roles**, each agent carries a brief role description and an ordered list of quota stand-ins. Built-in defaults cover a standard workflow split:
+
+| Agent | Default role | Stand-ins when out of quota |
+| --- | --- | --- |
+| Claude | Coordinator: plans, splits, assigns, checks | Cursor, Antigravity |
+| Codex | Executor | Antigravity, Cursor |
+| Antigravity | Executor and reviewer | Cursor, Codex |
+| Grok Bot | Bot host: sub-bots, routines, authorizations | none |
+| Grok Build | Routine worker: simple, repetitive, high-volume chores | Codex |
+| Cursor | Reserve for Claude or Antigravity when out of quota | Codex |
+
+- **Default guidance**: Sessions receive `role` and `stand_ins` on each entry in `project_sessions` during `check_in` as a baseline when dividing tasks, while direct user requests in a conversation always take precedence.
+- **Automatic quota coverage**: While an agent is marked `out_of_quota`, its roster entry adds `covered_by` pointing to the first connected stand-in with remaining quota.
+- **Operator customization**: Edit any role (up to 400 bytes) or stand-in order (up to four registered agents) per client; **Restore defaults** resets all entries at once. Only overrides differing from defaults are persisted.
+- **API**: `GET` / `PUT` / `DELETE /api/v1/roles` (operator only); `PUT` accepts `{"agents": {"<agent_id>": {"role": "...", "substitutes": ["<agent_id>"]}}}`.
 
 ### Avatars and Names
 
@@ -340,12 +362,31 @@ Native client hooks invoke `src\mcp\hook.mjs` at conversation lifecycle boundari
 
 All hooks, watchers, and idle dispatch commands operate at per-window granularity.
 
+### Grok Build and Cursor
+
+Grok Build (`--client grok-build`, displayed as **Grok Build**) and Cursor (`--client cursor`) connect as first-class clients with dedicated identities, windows, and hooks tailored to each client's hook contract:
+
+| Lifecycle Point | Grok Build | Cursor |
+| --- | --- | --- |
+| Session start | Observe-only | `sessionStart` injects unread messages via `additional_context` |
+| Prompt | `UserPromptSubmit` marks the window busy (hook output is ignored at this stage) | `beforeSubmitPrompt` marks the window busy (hook context is unsupported here) |
+| During a turn | `PostToolUse` injects all unread messages after the first tool call and urgent messages after later calls | `postToolUse` injects all unread messages after the first tool call and urgent messages after later calls |
+| End of turn | `Stop` continues the turn for urgent messages (`decision: block`) | `stop` submits urgent messages via `followup_message`; `sessionEnd` marks the window idle |
+| Idle window | `grok --resume <session> --single` resumes the session directly | `cursor-agent --resume <chat> -p` resumes CLI chats; desktop-app chats pick up messages on their next session start or tool call |
+
+- **Shared config isolation**: Both Grok Build and Cursor also evaluate Claude Code hook configs (and Grok Build reads Claude Code MCP entries). Foreign hooks detect the host environment (`GROK_HOOK_EVENT` or `cursor_version`) and exit silently, while bridges launched through borrowed MCP entries register under the actual host client so windows stay properly separated.
+- **Session attribution**: Grok Build passes `GROK_SESSION_ID` to both its MCP bridge and hooks, binding tool calls and hooks to the same window. Cursor supplies conversation IDs in hooks only, attributing tool calls at the session level.
+- **Cursor CLI (`cursor-agent`, verified on 2026.11.22)**: Single-prompt invocations (`-p`) fire `sessionStart`, tool hooks, and `sessionEnd` (skipping `beforeSubmitPrompt` and `stop`), and resumed runs skip `sessionStart` as well, so idle wakes embed the message directly in the prompt. Because resuming an unknown chat ID creates a blank thread, the dispatcher restricts wakes to chats recorded under `.cursor\chats` and strips `SHELL` and `MSYSTEM` (which suppress hooks when the hub launches from Git Bash).
+- **Models**: Cursor reports its active model in hook payloads (ignoring placeholder values `default` and `auto`). Grok Build records the active model in `%USERPROFILE%\.grok\sessions\...\chat_history.jsonl` (`model_id`).
+
 ### Waking Idle Windows Through the Command Line
 
 When an idle window has no active in-process watcher, `src\mcp\dispatch.mjs` wakes it via the client's command-line interface:
 
 - **Codex**: Turns run inside the Codex desktop app for full visibility. First, `codex queue --thread <id>` enqueues the message so any open thread picks it up within seconds. If no hook or tool activity appears within 20 seconds, the service opens `codex://threads/<id>` (spaced 10 seconds apart across concurrent wakes) to bring the thread to the foreground and trigger queued delivery. Set `ACM_CODEX_CLI=on` to enable `codex exec resume` as an extra headless fallback. If Codex reports `no rollout found` for a deleted or ephemeral thread, the dispatcher automatically starts a per-window CLI stand-in via `codex exec` in that window's directory and resumes it on subsequent wakes.
 - **Antigravity**: Because the Antigravity CLI (`agy`) isolates its sessions from desktop conversations, idle desktop windows wake through a dedicated per-window **stand-in** conversation started in the window's working directory and reused on subsequent wakes. The stand-in receives explicit stand-in instructions plus temporary permission to invoke `acm` tools without prompts; the desktop window also receives the message on its next user prompt.
+- **Grok Build**: Idle sessions resume directly via `grok --resume <session id> --output-format json --single <message>` in the window's working directory. When Grok Build reports `No saved copy of session`, the window retires cleanly.
+- **Cursor**: Idle CLI chats resume via `cursor-agent --resume <chat id> -p --output-format json --approve-mcps <message>` in the window's working directory (invoking the underlying binary directly behind the launcher script). Cursor desktop-app conversations receive messages on their next session start or tool call.
 - **Targeted stand-in policy**: Stand-ins launch strictly for messages naming the window in `to_windows` or targeting the session directly, running one stand-in at a time.
 - **Failure recovery**: Turns that exit with errors or are interrupted by a service restart are logged as failed deliveries in **Route Status** and retried after 5 minutes (up to 3 attempts). Non-stand-in CLI turns signal `/api/v1/delivery/ended` on exit to return the window to `idle` immediately, and turns cut off mid-flight without reporting a stop event automatically return to `idle` after the turn timeout.
 - **Quota exhaustion protection**: When a client command or Codex session log reports vendor quota exhaustion (`usage_limit_exceeded`, `RESOURCE_EXHAUSTED`, or similar), the dispatcher pauses idle wake attempts for that client until the vendor-specified reset time, refuses targeted messages directed exclusively to that client with `CLIENT_OUT_OF_QUOTA`, annotates its session with `out_of_quota` in `check_in` rosters, displays **Out of quota** in **Overview > Client quota** and **Settings > Route Status**, and logs a deduplicated system alert.
@@ -484,6 +525,7 @@ node scripts\acm-admin.mjs init --project "My Project" --root C:\Projects\app
 node scripts\acm-admin.mjs pair --client codex --project <ID> --label "Codex Reviewer"
 node scripts\acm-admin.mjs approve <session_id>
 node scripts\acm-admin.mjs revoke <session_id>
+node scripts\acm-admin.mjs remove-agent <agent_id>                      # Remove an unused identity with no active session or history
 node scripts\acm-admin.mjs open on|off                                  # Toggle global default interconnection
 node scripts\acm-admin.mjs link <session_id> on|off                     # Toggle one session's interconnection
 node scripts\acm-admin.mjs restart                                      # Graceful restart preserving all state
@@ -493,7 +535,7 @@ npm run stop                                                            # Stop g
 Client setup & CLI bridge:
 
 ```powershell
-node scripts\install-clients.mjs [claude] [codex] [antigravity] [grok]  # Supports --hooks-only, --no-hooks, --remove
+node scripts\install-clients.mjs [claude] [codex] [antigravity] [grok] [grok-build] [cursor]  # Supports --hooks-only, --no-hooks, --remove
 node scripts\install-shortcut.mjs [--name "AGORA"] [--remove]     # Create or remove Windows desktop shortcut
 node src\mcp\cli.mjs --client grok tools
 node src\mcp\cli.mjs --client grok call <tool> --arg key=value --file body=<path>
@@ -521,16 +563,16 @@ All commands accept `--data-dir`, `--core-port`, and `--mcp-port` for running is
 Run the automated test suites:
 
 ```powershell
-ctest --preset windows-dev      # C++23 control core (109 Catch2 tests)
-npm run test:install            # Client installer & hook merging (5 tests)
+ctest --preset windows-dev      # C++23 control core (114 Catch2 tests)
+npm run test:install            # Client installer & hook merging (6 tests)
 npm run test:stdio              # Stdio bridge: auto-start lifecycle, relaying, following service updates, outliving its starter (10 tests)
-npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compacting, appearance, models & sender history, pending replies, byte bounds, account sign-in, alerts, wake, remote, tidy (113 tests)
+npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compacting, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, alerts, wake, remote, tidy (134 tests)
 npm run test:ui                 # Playwright UI visual & interaction checks (requires running `npm run demo -- --fresh`)
 npm run test:codex              # Live Codex CLI integration test (requires authenticated `codex`)
 ```
 
 ```text
-src\core\        C++23 core library: identity, operator auth, conversations, messages, task board, progress/artifacts,
+src\core\        C++23 core library: identity, operator auth, reference roles, conversations, messages, task board, progress/artifacts,
                  bot control, wake scheduler, hook delivery, settings, event log, SQLite RAII layer
 src\server\      acm-core Drogon HTTP server (operator API, SSE stream, static console hosting)
 src\mcp\         MCP gateways (server.mjs, stdio.mjs), CLI bridge (cli.mjs), client hooks (hook.mjs),

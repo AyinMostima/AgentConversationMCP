@@ -14,6 +14,7 @@
 #include "identity.hpp"
 #include "message.hpp"
 #include "progress.hpp"
+#include "roles.hpp"
 #include "wake.hpp"
 #include "operator.hpp"
 #include "window.hpp"
@@ -107,6 +108,7 @@ private:
     Delivery delivery_;
     Windows windows_;
     OperatorAccount operator_;
+    Roles roles_;
     Clock clock_;
 };
 

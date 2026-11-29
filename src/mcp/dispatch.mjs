@@ -59,7 +59,7 @@ const QUICK_TIMEOUT_MS = 120000;
 const GRACE_MS = 10000;
 const TURN_LIMIT_MS = 30 * 60 * 1000;
 // What a vendor's command says when the conversation it was given does not exist.
-const GONE = /no rollout found|thread not found|unknown thread|session not found|trajectory not found/i;
+const GONE = /no rollout found|thread not found|unknown thread|session not found|trajectory not found|no saved copy of session/i;
 
 // How long a window may take to show a sign of life after each step for Codex.
 const QUEUE_PATIENCE_SECONDS = 20;
@@ -144,6 +144,64 @@ export function dispatchRoutes(env = process.env) {
           };
         },
       });
+    }
+    const grok = join(env.GROK_HOME && env.GROK_HOME !== '' ? env.GROK_HOME : join(env.USERPROFILE ?? homedir(), '.grok'), 'bin', process.platform === 'win32' ? 'grok.exe' : 'grok');
+    if (existsSync(grok)) {
+      const session = (job) => (/^[0-9a-f-]{8,64}$/i.test(job.client_session ?? '') ? job.client_session : undefined);
+      routes['grok-build'] = [
+        {
+          // One turn in the session itself, without its terminal: it has the session's
+          // history, and the user's own Grok Build settings decide what it may do.
+          name: 'grok (the session itself)',
+          long: true,
+          command: (job) => (session(job) === undefined ? undefined : { file: grok, args: ['--resume', session(job), '--output-format', 'json', '--single', job.text] }),
+        },
+      ];
+    }
+    // Cursor's command line. Its launcher is a script that starts the newest version it
+    // keeps; the same program is started here, so that the message is one plain argument.
+    const cursorHome = join(env.LOCALAPPDATA ?? '', 'cursor-agent', 'versions');
+    const cursorFolder = () => {
+      try {
+        const day = (name) => name.split('-')[0].split('.').map((part) => part.padStart(2, '0')).join('');
+        const [latest] = readdirSync(cursorHome)
+          .filter((name) => /^\d{4}\.\d{1,2}\.\d{1,2}(-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$/.test(name))
+          .sort((a, b) => day(b).localeCompare(day(a)) || b.localeCompare(a));
+        const folder = latest === undefined ? undefined : join(cursorHome, latest);
+        return folder !== undefined && existsSync(join(folder, 'node.exe')) && existsSync(join(folder, 'index.js')) ? folder : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    if (process.platform === 'win32' && cursorFolder() !== undefined) {
+      const chats = join(env.CURSOR_CONFIG_DIR && env.CURSOR_CONFIG_DIR !== '' ? env.CURSOR_CONFIG_DIR : join(env.USERPROFILE ?? homedir(), '.cursor'), 'chats');
+      // Only a conversation the command line itself keeps (chats/<workspace>/<id>). Asked to
+      // resume one it does not know, it starts an empty one under that id and runs the turn
+      // there, so a conversation of the desktop app must never be "continued" this way.
+      const kept = (id) => {
+        try {
+          return typeof id === 'string' && /^[0-9a-f-]{8,64}$/i.test(id) && readdirSync(chats).some((workspace) => existsSync(join(chats, workspace, id)));
+        } catch {
+          return false;
+        }
+      };
+      routes.cursor = [
+        {
+          // One turn in the conversation itself, without its terminal. No start of a session
+          // and no prompt is reported to its hooks then, so the message is all it is told.
+          name: 'cursor-agent (the conversation itself)',
+          long: true,
+          command: (job) => {
+            const folder = cursorFolder();
+            return folder !== undefined && kept(job.client_session)
+              ? // SHELL and MSYSTEM are left out: with those set (a service that was started from
+                // Git Bash) the command line runs none of its hooks, and the window would never
+                // come to rest. Verified with cursor-agent 2026.11.22.
+                { file: join(folder, 'node.exe'), args: [join(folder, 'index.js'), '--resume', job.client_session, '-p', '--output-format', 'json', '--approve-mcps', job.text], env: { CURSOR_INVOKED_AS: 'cursor-agent.cmd', NO_OPEN_BROWSER: '1', SHELL: undefined, MSYSTEM: undefined } }
+              : undefined;
+          },
+        },
+      ];
     }
     const agy = join(env.LOCALAPPDATA ?? '', 'agy', 'bin', 'agy.exe');
     if (existsSync(agy)) {

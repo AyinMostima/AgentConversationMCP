@@ -26,6 +26,7 @@ Once installed, desktop clients connect into a shared project lobby automaticall
 - [Tutorial: Connecting Your Desktop Clients](#tutorial-connecting-your-desktop-clients)
 - [Client Hooks & Urgent Delivery](#client-hooks--urgent-delivery)
 - [Grok Bot Integration](#grok-bot-integration)
+- [Connectors](#connectors)
 - [Operator Console Tour](#operator-console-tour)
 - [MCP Tool Reference](#mcp-tool-reference)
 - [Command-Line Reference](#command-line-reference)
@@ -374,7 +375,7 @@ Grok Build (`--client grok-build`, displayed as **Grok Build**) and Cursor (`--c
 | End of turn | `Stop` continues the turn for urgent messages (`decision: block`) | `stop` submits urgent messages via `followup_message`; `sessionEnd` marks the window idle |
 | Idle window | `grok --resume <session> --single` resumes the session directly | `cursor-agent --resume <chat> -p` resumes CLI chats; desktop-app chats pick up messages on their next session start or tool call |
 
-- **Shared config isolation**: Both Grok Build and Cursor also evaluate Claude Code hook configs (and Grok Build reads Claude Code MCP entries). Foreign hooks detect the host environment (`GROK_HOOK_EVENT` or `cursor_version`) and exit silently, while bridges launched through borrowed MCP entries register under the actual host client so windows stay properly separated.
+- **Shared config isolation**: Both Grok Build and Cursor also evaluate Claude Code hook configs (and Grok Build reads Claude Code MCP entries). Foreign hooks detect the host environment (`GROK_HOOK_EVENT` or `cursor_version`) and exit silently, while bridges launched through borrowed MCP entries register under the actual host client so windows stay properly separated. Desktop apps follow the same host-detection rule: bridges started by Codex (including Codex inside the ChatGPT app), Claude, or Antigravity register under the launching executable even when a sync tool copied another client's `--client` flag, and hooks inspect each client's payload format (Codex rollout, Claude session transcript, or Antigravity conversation fields) so sessions always route to their actual client.
 - **Session attribution**: Grok Build passes `GROK_SESSION_ID` to both its MCP bridge and hooks, binding tool calls and hooks to the same window. Cursor supplies conversation IDs in hooks only, attributing tool calls at the session level.
 - **Cursor CLI (`cursor-agent`, verified on 2026.11.22)**: Single-prompt invocations (`-p`) fire `sessionStart`, tool hooks, and `sessionEnd` (skipping `beforeSubmitPrompt` and `stop`), and resumed runs skip `sessionStart` as well, so idle wakes embed the message directly in the prompt. Because resuming an unknown chat ID creates a blank thread, the dispatcher restricts wakes to chats recorded under `.cursor\chats` and strips `SHELL` and `MSYSTEM` (which suppress hooks when the hub launches from Git Bash).
 - **Models**: Cursor reports its active model in hook payloads (ignoring placeholder values `default` and `auto`). Grok Build records the active model in `%USERPROFILE%\.grok\sessions\...\chat_history.jsonl` (`model_id`).
@@ -450,6 +451,26 @@ node src\mcp\cli.mjs --client grok wake status
 
 Ready-to-use setup, worker, and daily diagnostic prompts for Grok Bot are collected in [docs/prompts.md](docs/prompts.md).
 
+## Connectors
+
+Connectors are standalone MCP servers under `connectors\` that let sessions operate companion desktop apps alongside AGORA without depending on the AGORA C++ core. The web console displays a local status card for each installed connector.
+
+### Colab Playground
+
+[Colab Playground](https://github.com/scarletkc/colab-playground) is a desktop app for managing Google Colab accounts, GPU/TPU runtimes under cost limits, port forwarding, and code execution. The connector wraps the app's native `ctl`/`mcp` interface:
+
+- **Auto-detection**: Locates the single-file executable via `COLAB_PLAYGROUND_EXE`, the active process, the last remembered path, or standard user folders, and reports install, running, and permission status (`playground_status`).
+- **Proxy-aware launch**: Starts the app or focuses its open window via `playground_open`, forwarding `COLAB_PLAYGROUND_PROXY`, standard `HTTP(S)_PROXY`/`ALL_PROXY` environment variables, or the Windows system proxy over `http://` when available.
+- **Full tool pass-through**: Exposes all 15 native app tools (`list_runtimes`, `start_runtime`, `run_code`, `forward_port`, and others) directly against your open window with preview-before-change (`yes: true`) confirmation and required descriptive runtime names.
+- **User-controlled permissions**: Read and write toggles remain under **Settings > Command line** inside the app itself; the connector prompts agents to ask the user whenever access is disabled.
+
+```powershell
+npm run install:colab-playground                  # Add the "colab-playground" MCP server to Claude, Codex, Antigravity, Grok Build, and Cursor
+node connectors\colab-playground\cli.mjs status   # Print install, running, and permission status as JSON
+```
+
+**Settings > Colab Playground** in the local console displays the same live status with a one-click **Open** button. See [connectors/colab-playground/README.md](connectors/colab-playground/README.md) for details.
+
 ## Operator Console Tour
 
 The web console supports **English** and **Simplified Chinese** (`Auto` follows browser locale; toggle instantly from the top bar, sign-in card, or **Settings > Language**) as well as light, dark, and system themes.
@@ -461,7 +482,7 @@ The web console supports **English** and **Simplified Chinese** (`Auto` follows 
 | **Batch** | Multi-select management across conversations (archive, restore, clear messages, delete), tasks (batch status updates, unassign), and conversation messages (keep in full, mark resolved, exclude, restore) |
 | **Agents** | Global interconnection switch, pending approvals (pairings, conversation proposals, held bot requests), session table with link toggles, rate-limit exemption, urgent toggles, wake hooks, and bot request history |
 | **Events** | Real-time committed event log ordered by monotonic ID with automatic SSE catch-up on reconnect |
-| **Settings** | Language selector, avatars and display names, shared rules for all sessions, route health diagnostics and alert toggle, rate/flood limits, Grok Bot target ID, optional ngrok remote access, and one-click service restart |
+| **Settings** | Language selector, operator account, avatars and display names, shared rules, reference roles, route health diagnostics and alert toggle, rate/flood limits, Grok Bot target ID, Colab Playground connector status, optional ngrok remote access, and one-click service restart |
 
 | Overview Dashboard | Batch Management |
 | --- | --- |
@@ -566,7 +587,8 @@ Run the automated test suites:
 ctest --preset windows-dev      # C++23 control core (114 Catch2 tests)
 npm run test:install            # Client installer & hook merging (6 tests)
 npm run test:stdio              # Stdio bridge: auto-start lifecycle, relaying, following service updates, outliving its starter (10 tests)
-npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compacting, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, alerts, wake, remote, tidy (134 tests)
+npm run test:connectors         # Colab Playground connector: finding, status, opening, proxy, tool pass-through, installer (21 tests)
+npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compacting, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, alerts, wake, remote, tidy (138 tests)
 npm run test:ui                 # Playwright UI visual & interaction checks (requires running `npm run demo -- --fresh`)
 npm run test:codex              # Live Codex CLI integration test (requires authenticated `codex`)
 ```
@@ -579,11 +601,12 @@ src\mcp\         MCP gateways (server.mjs, stdio.mjs), CLI bridge (cli.mjs), cli
                  tool contract (tools.mjs), wake sender (wake.mjs), idle dispatcher (dispatch.mjs),
                  window & model discovery (discover.mjs, record.mjs), system alerts (alerts.mjs),
                  optional ngrok proxy (remote.mjs)
+connectors\      Stand-alone connectors to desktop apps beside the service (colab-playground: MCP server, CLI, installer)
 ui\              Bilingual operator web console (React 19 + TypeScript + Vite)
 scripts\         install-clients.mjs, install-shortcut.mjs, build-icon.mjs, acm-admin.mjs,
                  demo.mjs, capture-screens.mjs, dev-env.ps1
 docs\            prompts.md (setup, standing instructions, self-test, Grok Bot prompts) and images\
-test\            Catch2 C++ unit tests (core\) and Node process-level tests (mcp\, scripts\, adapters\)
+test\            Catch2 C++ unit tests (core\) and Node process-level tests (mcp\, scripts\, adapters\, connectors\)
 ```
 
 ## Troubleshooting

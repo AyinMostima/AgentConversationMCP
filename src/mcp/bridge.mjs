@@ -48,16 +48,47 @@ function parentName() {
 }
 
 /**
- * The client this bridge really serves, when the application that started it is not the one
- * its entry names: 'grok-build', 'cursor', or undefined when the entry is right. Grok Build
- * and Cursor both start the servers they find in other clients' settings.
+ * The name of the program that started our parent, or '' when it cannot be told. Asked only
+ * when the parent's own name does not say which application this is (it costs a second).
  */
-export function hostClient(configured, env = process.env, parent = parentName) {
+function grandparentName() {
+  if (process.platform !== 'win32') {
+    return '';
+  }
+  try {
+    const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${process.ppid}"; if ($p) { (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)").Name }`;
+    return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 8000, windowsHide: true }).trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The client this bridge really serves, when the application that started it is not the one
+ * its entry names, or undefined when the entry is right. Grok Build and Cursor start the
+ * servers they find in other clients' settings, and tools that keep the servers of several
+ * applications in step copy one entry, with one client's name in it, into all of them: the
+ * application that runs the bridge is then told by its own program.
+ */
+export function hostClient(configured, env = process.env, parent = parentName, grandparent = grandparentName) {
   // A conversation that was named outright is nobody's to reassign.
   if (env.ACM_CLIENT_SESSION !== undefined) {
     return undefined;
   }
   const name = parent();
+  // The desktop applications, by the program that starts their servers: Codex (inside the
+  // ChatGPT application too), Claude, and Antigravity, whose servers are started by a helper
+  // with a name other editors use as well, so the program above it is looked at.
+  const application = /^(codex|chatgpt)(\.exe)?$/i.test(name)
+    ? 'codex'
+    : /^claude(\.exe)?$/i.test(name)
+      ? 'claude'
+      : /^language_server/i.test(name) && configured !== 'antigravity' && /^antigravity/i.test(grandparent())
+        ? 'antigravity'
+        : undefined;
+  if (application !== undefined && application !== configured) {
+    return application;
+  }
   // Grok Build hands its session's id to what it starts. A command line somewhere below a
   // Grok Build session inherits that too, so the parent is looked at; when it cannot be
   // told, the id is what there is to go by.

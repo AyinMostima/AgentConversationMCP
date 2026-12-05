@@ -432,6 +432,23 @@ await shot('flow-release-bot-request', 'dark', desktop, async (page) => {
   await page.locator('.toast', { hasText: 'Released for execution' }).waitFor({ timeout: 5000 });
 });
 await shot('settings-light', 'light', desktop, toSettings);
+await shot('flow-colab-playground', 'light', desktop, async (page) => {
+  // The card says how Colab Playground stands on this machine, whatever that is, and checks
+  // again on request. It is not opened here: that would start a real program.
+  await toSettings(page);
+  const card = page.locator('.setting', { has: page.locator('strong', { hasText: /^Colab Playground$/ }) });
+  const settled = card.locator('.status', { hasText: /Not installed|Installed, not running|Running ·|Could not be checked/ });
+  await settled.waitFor({ timeout: 20000 });
+  await card.getByRole('button', { name: 'Colab Playground details' }).click();
+  await card.getByText('A desktop app for Google Colab runtimes').waitFor();
+  await card.getByRole('button', { name: 'Check again' }).click();
+  await settled.waitFor({ timeout: 20000 });
+  const stands = (await settled.textContent()).trim();
+  const action = stands === 'Not installed' ? card.getByRole('link', { name: 'Download' }) : card.getByRole('button', { name: 'Open' });
+  if ((await action.count()) !== 1) {
+    throw new Error(`"${stands}" should come with ${stands === 'Not installed' ? 'a download link' : 'an Open button'}`);
+  }
+});
 await shot('flow-reference-roles', 'light', desktop, async (page) => {
   // Each agent has a role to start with; the operator changes one, takes a stand-in away,
   // and puts the defaults back with one click.

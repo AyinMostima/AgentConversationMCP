@@ -224,27 +224,38 @@ const http = createServer((request, response) => {
     handleMcp(request, response).catch(fail);
   } else if (path === '/healthz' && request.method === 'GET') {
     sendJson(response, 200, { ok: true, result: { status: 'ok', version: VERSION, core: coreUrl } });
-  } else if (path === '/restart' && request.method === 'OPTIONS') {
-    // The console is served by the control service on another port, so its
-    // restart button reaches this endpoint across origins. Only that origin is let in.
-    response.writeHead(204, restartCors);
+  } else if ((path === '/restart' || path.startsWith('/connectors/')) && request.method === 'OPTIONS') {
+    // The console is served by the control service on another port, so its buttons
+    // reach these endpoints across origins. Only that origin is let in.
+    response.writeHead(204, consoleCors);
     response.end();
   } else if (path === '/restart' && request.method === 'POST') {
-    // The installation's credential, or a login of the operator's account (the control service knows those).
-    const presented = request.headers['x-acm-admin-token'];
-    const known = presented === adminToken()
-      ? Promise.resolve(true)
-      : typeof presented === 'string' && presented.startsWith('acmlogin_')
-        ? fetch(`${coreUrl}/api/v1/session`, { headers: { 'x-acm-admin-token': presented } }).then((answer) => answer.ok, () => false)
-        : Promise.resolve(false);
-    void known.then((yes) => {
+    void operator(request).then((yes) => {
       if (!yes) {
-        sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, restartCors);
+        sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
         return;
       }
-      sendJson(response, 200, { ok: true, result: { restarting: true } }, restartCors);
+      sendJson(response, 200, { ok: true, result: { restarting: true } }, consoleCors);
       restart().catch(fail);
     });
+  } else if ((path === '/connectors/colab-playground' && request.method === 'GET') || (path === '/connectors/colab-playground/open' && request.method === 'POST')) {
+    // A desktop app beside this service, shown and opened from the console. The connector
+    // is a module of its own (connectors/colab-playground) that knows nothing of this
+    // service; it is loaded when asked for, and the console does without it when it is absent.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        try {
+          const connector = await import(request.method === 'GET' ? '../../connectors/colab-playground/locate.mjs' : '../../connectors/colab-playground/open.mjs');
+          sendJson(response, 200, { ok: true, result: await (request.method === 'GET' ? connector.probe() : connector.open()) }, consoleCors);
+        } catch (error) {
+          sendJson(response, 501, { ok: false, error: { code: 'CONNECTOR_UNAVAILABLE', message: String(error.message ?? error).slice(0, 200) } }, consoleCors);
+        }
+      })
+      .catch(fail);
   } else if (path === '/shutdown' && request.method === 'POST') {
     if (request.headers['x-acm-admin-token'] !== adminToken()) {
       sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'operator credential required' } });
@@ -257,12 +268,23 @@ const http = createServer((request, response) => {
   }
 });
 
-const restartCors = {
+const consoleCors = {
   'access-control-allow-origin': coreUrl,
-  'access-control-allow-methods': 'POST',
+  'access-control-allow-methods': 'GET, POST',
   'access-control-allow-headers': 'x-acm-admin-token, content-type',
   vary: 'origin',
 };
+
+/** Whether a request carries the installation's credential, or a login of the operator's account (the control service knows those). */
+function operator(request) {
+  const presented = request.headers['x-acm-admin-token'];
+  if (presented === adminToken()) {
+    return Promise.resolve(true);
+  }
+  return typeof presented === 'string' && presented.startsWith('acmlogin_')
+    ? fetch(`${coreUrl}/api/v1/session`, { headers: { 'x-acm-admin-token': presented } }).then((answer) => answer.ok, () => false)
+    : Promise.resolve(false);
+}
 
 /**
  * Start a replacement with the same arguments, then stop. The replacement

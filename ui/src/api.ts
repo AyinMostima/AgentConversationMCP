@@ -353,6 +353,18 @@ export interface RoleEntry {
   customized: boolean;
 }
 
+/** How the Colab Playground desktop app stands on the machine the service runs on (connectors/colab-playground). */
+export interface ColabPlaygroundStatus {
+  installed: boolean;
+  exe: string | null;
+  running: boolean | null;
+  /** The app's own switches for programs: reading, and changing things. Null while unknown. */
+  control: 'on' | 'off' | null;
+  changes: 'on' | 'off' | null;
+  version: string | null;
+  opened?: boolean;
+}
+
 export interface Bootstrap {
   projects: Project[];
   agents: Agent[];
@@ -506,6 +518,8 @@ export interface Api {
   setLimits(body: { message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number }): Promise<Bootstrap['settings']>;
   /** Asks the gateway (another port than the one this page is served from) to restart the service. */
   restartService(mcpUrl: string): Promise<void>;
+  /** Asks the gateway how Colab Playground stands, or to open it. Only from the machine the service runs on. */
+  colabPlayground(mcpUrl: string, open?: boolean): Promise<ColabPlaygroundStatus>;
 }
 
 export function createApi(token: string): Api {
@@ -578,6 +592,14 @@ export function createApi(token: string): Api {
     setRemoteAccess: (body) => request('PUT', '/api/v1/remote-access', body),
     installRemoteComponent: () => request('POST', '/api/v1/remote-access/install'),
     setLimits: (body) => request('PUT', '/api/v1/settings', body),
+    colabPlayground: async (mcpUrl, open = false) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/connectors/colab-playground${open ? '/open' : ''}`, { method: open ? 'POST' : 'GET', headers: { 'x-acm-admin-token': token } });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result as ColabPlaygroundStatus;
+    },
     restartService: async (mcpUrl) => {
       // Opened through the tunnel, the page cannot reach the gateway port of the
       // machine the service runs on; the tunnel's proxy restarts it instead.

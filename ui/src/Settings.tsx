@@ -1,7 +1,7 @@
 // Settings view: interface language, route diagnostics, rate limits, Grok Bot
 // prefill target, optional ngrok remote access, and service restart control.
 import { useContext, useEffect, useRef, useState } from 'react';
-import type { ClientHook, RoleEntry } from './api';
+import type { ClientHook, ColabPlaygroundStatus, RoleEntry } from './api';
 import { useConsole } from './App';
 import { ActionButton, AvatarContext, CLIENT_OF_PROVIDER, CopyButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, avatarSlot, formatTime, useBusy } from './format';
 import { useI18n, type LanguagePref, type Messages } from './i18n';
@@ -256,6 +256,82 @@ function Roles() {
               <ActionButton className="btn btn-quiet" onAction={() => run(() => api.restoreRoles(), t.settings.rolesRestored)}>{t.settings.rolesRestore}</ActionButton>
             </div>
           )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+const COLAB_PLAYGROUND_DOWNLOAD = 'https://github.com/scarletkc/colab-playground/releases/latest';
+
+/**
+ * Colab Playground, a desktop app beside this service that the sessions operate through a
+ * connector of its own: whether it is installed and running, what it lets programs do, and a
+ * button that opens it. Only on the machine the service runs on; what programs may do is
+ * switched in the app itself, never from here.
+ */
+function ColabPlayground() {
+  const { api, data, run } = useConsole();
+  const { t } = useI18n();
+  const mcpUrl = data.service.mcp_url;
+  const local = ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
+  const [status, setStatus] = useState<ColabPlaygroundStatus | 'failed' | null>(null);
+  const [open, setOpen] = useState(false);
+  const check = () => {
+    if (mcpUrl === undefined) {
+      return Promise.resolve();
+    }
+    setStatus(null);
+    return api.colabPlayground(mcpUrl).then(setStatus, () => setStatus('failed'));
+  };
+  useEffect(() => {
+    if (local) {
+      void check();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mcpUrl]);
+  if (mcpUrl === undefined || !local) {
+    return null;
+  }
+  const known = status !== null && status !== 'failed' ? status : undefined;
+  const summary =
+    status === null ? t.settings.colabChecking
+    : status === 'failed' ? t.settings.colabUnknown
+    : !status.installed ? t.settings.colabMissing
+    : status.running !== true ? t.settings.colabStopped
+    : status.control !== 'on' ? t.settings.colabControlOff
+    : status.changes !== 'on' ? t.settings.colabReadOnly
+    : t.settings.colabReady;
+  const tone = known === undefined ? 'muted' : !known.installed || known.running !== true ? 'muted' : known.control !== 'on' ? 'warn' : known.changes !== 'on' ? 'info' : 'ok';
+  return (
+    <section className="setting setting-stack">
+      <div className="setting-row">
+        <Icon name="link" size={18} />
+        <div>
+          <strong>Colab Playground</strong>
+          <p><Pill tone={tone}>{summary}</Pill></p>
+        </div>
+        <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.settings.colabDetailsAria} />
+        {known !== undefined && !known.installed ? (
+          <a className="btn" href={COLAB_PLAYGROUND_DOWNLOAD} target="_blank" rel="noreferrer noopener">{t.settings.colabDownload}</a>
+        ) : (
+          <ActionButton className="btn" disabled={known === undefined} onAction={() => run(() => api.colabPlayground(mcpUrl, true), t.settings.colabOpened).then((after) => after !== undefined && setStatus(after))}>{t.settings.colabOpen}</ActionButton>
+        )}
+      </div>
+      {open && (
+        <div className="hook-form">
+          <p className="muted small">{t.settings.colabIntro}</p>
+          {known !== undefined && known.installed && (
+            <dl className="facts facts-stack">
+              <div><dt>{t.settings.colabProgram}</dt><dd className="mono wrap">{known.exe}{known.version !== null ? ` · ${known.version}` : ''}</dd></div>
+              <div><dt>{t.settings.colabReading}</dt><dd>{known.control === 'on' ? t.settings.colabAllowed : t.settings.colabNotAllowed}</dd></div>
+              <div><dt>{t.settings.colabChanging}</dt><dd>{known.changes === 'on' ? t.settings.colabAllowed : t.settings.colabNotAllowed}</dd></div>
+            </dl>
+          )}
+          {known !== undefined && known.installed && known.changes !== 'on' && <p className="muted small">{t.settings.colabHowToAllow}</p>}
+          <div className="row-actions">
+            <ActionButton className="btn btn-quiet" onAction={check}>{t.settings.colabRecheck}</ActionButton>
+          </div>
         </div>
       )}
     </section>
@@ -804,6 +880,7 @@ export function SettingsView() {
           <Routes />
           <FloodControl />
           <GrokBot />
+          <ColabPlayground />
           <RemoteAccess />
           <section className="setting">
             <Icon name="restart" size={18} />

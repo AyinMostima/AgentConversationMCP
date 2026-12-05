@@ -49,11 +49,32 @@ export function hostOf(raw, env = process.env) {
   if (env.GROK_HOOK_EVENT !== undefined) {
     return 'grok-build';
   }
+  let input;
   try {
-    return typeof JSON.parse(String(raw).replace(/^\uFEFF/, '')).cursor_version === 'string' ? 'cursor' : undefined;
+    input = JSON.parse(String(raw).replace(/^\uFEFF/, ''));
   } catch {
     return undefined;
   }
+  if (input === null || typeof input !== 'object') {
+    return undefined;
+  }
+  if (typeof input.cursor_version === 'string') {
+    return 'cursor';
+  }
+  // The others are told by the record of the conversation they name: Codex keeps rollouts,
+  // Claude Code a file per session under its projects. Antigravity names the conversation and
+  // its folders in its own way.
+  const record = typeof input.transcript_path === 'string' ? input.transcript_path.replaceAll('\\', '/') : '';
+  if (/\/rollout-[^/]*\.jsonl$/i.test(record)) {
+    return 'codex';
+  }
+  if (/\/\.claude\/projects\/[^/]+\/[^/]+\.jsonl$/i.test(record)) {
+    return 'claude';
+  }
+  if (typeof input.conversationId === 'string' && Array.isArray(input.workspacePaths)) {
+    return 'antigravity';
+  }
+  return undefined;
 }
 const EVENTS = ['start', 'prompt', 'stop', 'watch', 'tool'];
 const HOST = '127.0.0.1';
@@ -208,9 +229,9 @@ function readStdin() {
 }
 
 async function main() {
-  const client = option('--client', '');
+  const configured = option('--client', '');
   const event = option('--event', '');
-  if (!CLIENTS.includes(client) || !EVENTS.includes(event)) {
+  if (!CLIENTS.includes(configured) || !EVENTS.includes(event)) {
     process.stderr.write(`usage: hook.mjs --client ${CLIENTS.join('|')} --event ${EVENTS.join('|')}\n`);
     process.exitCode = 0;
     return;
@@ -219,10 +240,26 @@ async function main() {
   // for their own clients: run by Grok Build they would make its session a window of the
   // wrong application (and the watcher, which Grok Build cannot run beside the turn, would
   // hold the turn up). Grok Build has hooks of its own.
-  if (process.env.GROK_HOOK_EVENT !== undefined && client !== 'grok-build') {
-    process.stdout.write(render(client, event, '').stdout);
+  if (process.env.GROK_HOOK_EVENT !== undefined && configured !== 'grok-build') {
+    process.stdout.write(render(configured, event, '').stdout);
     return;
   }
+  const raw = await readStdin();
+  const host = hostOf(raw);
+  // Cursor, like Grok Build, also runs the hooks it finds in other clients' settings, and has
+  // hooks of its own: a borrowed one does nothing. And a hook that names one of these two but
+  // is run by neither (they always say who they are) is not theirs to answer.
+  const borrowed = (host === 'grok-build' || host === 'cursor') && host !== configured;
+  const orphaned = (configured === 'grok-build' || configured === 'cursor') && host === undefined;
+  if (borrowed || orphaned) {
+    process.stdout.write(render(configured, event, '').stdout);
+    return;
+  }
+  // A tool that keeps several applications' settings in step copies one client's hooks into
+  // another application's file, with that client's name in them. The application that runs the
+  // hook is told by what it hands over, and the hook serves that application: its conversation
+  // is its own window, and it gets the answer in the form it understands.
+  const client = host !== undefined && host !== configured ? host : configured;
   const dataDir = resolveDataDir(option('--data-dir'));
   const coreUrl = `http://${HOST}:${option('--core-port', '8766')}`;
   const identityFile = resolve(option('--identity-file', join(dataDir, 'identities', `${client}.json`)));
@@ -269,13 +306,6 @@ async function main() {
     return;
   }
 
-  const raw = await readStdin();
-  // Cursor, like Grok Build, also runs the hooks it finds in Claude Code's settings. It says
-  // who it is in the input, so this is known only now.
-  if (hostOf(raw) !== undefined && hostOf(raw) !== client) {
-    process.stdout.write(render(client, event, '').stdout);
-    return;
-  }
   const input = readInput(client, raw, event);
 
   /** One call to the service; resolves to its result, or undefined when it cannot be reached or refuses. */

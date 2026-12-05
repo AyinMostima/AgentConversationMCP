@@ -60,7 +60,7 @@ describe('Cursor as a client of its own', { concurrency: false }, () => {
     const ports = { mcpPort: await freePort(), corePort: await freePort() };
     service = await startService({ dataDir, ...ports });
     instance = ['--data-dir', dataDir, '--core-port', String(ports.corePort), '--mcp-port', String(ports.mcpPort)];
-    for (const client of ['claude', 'cursor']) {
+    for (const client of ['claude', 'cursor', 'codex']) {
       ids[client] = (await cli(client, 'call', 'get_session')).session_id;
     }
     await service.admin('PUT', '/api/v1/settings', { message_rate_per_minute: 0, message_rate_per_hour: 0, urgent_per_hour: 0 });
@@ -170,6 +170,59 @@ describe('Cursor as a client of its own', { concurrency: false }, () => {
     assert.equal(hostClient('claude', {}, () => ''), undefined);
     // A conversation that was named outright is nobody's to reassign.
     assert.equal(hostClient('claude', { ACM_CLIENT_SESSION: 'conv-1' }, () => 'Cursor.exe'), undefined);
+  });
+
+  it('serves the application that runs a hook, when its entry was copied from Cursor', async () => {
+    // A tool that keeps several applications' settings in step copied Cursor's hooks into a Codex
+    // instance. Codex hands over what Codex hands over: a rollout, and no word of Cursor.
+    // Codex keeps this conversation: its rollout is on disk (one without a record is a helper thread).
+    const rollout = join(base, 'rollout-2026-12-01T10-00-00-thread-copied-1.jsonl');
+    writeFileSync(rollout, `${JSON.stringify({ type: 'session_meta', payload: { id: 'thread-copied-1' } })}\n`);
+    const fromCodex = (extra = {}) => ({ session_id: 'thread-copied-1', transcript_path: rollout, cwd: 'C:/work/copied', model: 'gpt-test-model', ...extra });
+    assert.equal(hostOf(JSON.stringify(fromCodex()), {}), 'codex');
+    assert.equal(hostOf(JSON.stringify({ session_id: 's', transcript_path: 'C:/Users/someone/.claude/projects/F--work/0a1b.jsonl' }), {}), 'claude');
+    assert.equal(hostOf(JSON.stringify({ conversationId: 'c', workspacePaths: ['C:/work'] }), {}), 'antigravity');
+    const before = (await windowsOf('cursor')).length;
+    await say('claude', 'Codex: this one is for you, urgently.', { urgent: true, recipient_session_ids: [ids.codex] });
+    const prompt = await hook('cursor', 'prompt', fromCodex({ hook_event_name: 'UserPromptSubmit' }));
+    // Answered as Codex takes it, not as Cursor does ({"continue":true}).
+    assert.match(JSON.parse(prompt.stdout).hookSpecificOutput.additionalContext, /this one is for you, urgently/);
+    // The conversation is a window of Codex's, with Codex's model, and none of Cursor's came of it.
+    const [own] = await windowsOf('openai');
+    assert.match(own.name, /^codex-/);
+    assert.deepEqual([own.model, own.state], ['gpt-test-model', 'busy']);
+    assert.equal((await windowsOf('cursor')).length, before);
+    await hook('cursor', 'stop', fromCodex({ hook_event_name: 'Stop' }));
+    assert.equal((await windowsOf('openai'))[0].state, 'idle');
+    // A hook that names Cursor and is run by nobody who says so does nothing at all.
+    const nobody = await hook('cursor', 'prompt', { session_id: 'who-knows', cwd: 'C:/work' });
+    assert.deepEqual(JSON.parse(nobody.stdout), { continue: true });
+    assert.equal((await windowsOf('cursor')).length, before);
+    assert.equal((await windowsOf('openai')).length, 1);
+  });
+
+  it('takes a bridge for the application that runs it, whatever entry it was copied from', () => {
+    const never = () => {
+      throw new Error('the program above the parent is looked at only for a helper');
+    };
+    // A tool that keeps several applications' servers in step copied Claude's entry into Codex's
+    // settings: the ChatGPT application runs Codex, and Codex runs the bridge.
+    assert.equal(hostClient('claude', {}, () => 'codex.exe', never), 'codex');
+    assert.equal(hostClient('claude', {}, () => 'ChatGPT.exe', never), 'codex');
+    assert.equal(hostClient('codex', {}, () => 'codex.exe', never), undefined);
+    // The other way round, and an entry that is right.
+    assert.equal(hostClient('codex', {}, () => 'claude.exe', never), 'claude');
+    assert.equal(hostClient('claude', {}, () => 'claude.exe', never), undefined);
+    // Antigravity starts its servers through a helper; only under Antigravity is it Antigravity's.
+    assert.equal(hostClient('claude', {}, () => 'language_server.exe', () => 'Antigravity.exe'), 'antigravity');
+    assert.equal(hostClient('claude', {}, () => 'language_server_windows_x64.exe', () => 'SomeEditor.exe'), undefined);
+    assert.equal(hostClient('antigravity', {}, () => 'language_server.exe', never), undefined);
+    // A command line, a test, a script: the entry stands.
+    assert.equal(hostClient('claude', {}, () => 'node.exe', never), undefined);
+    assert.equal(hostClient('codex', {}, () => 'bash.exe', never), undefined);
+    assert.equal(hostClient('codex', {}, () => 'codex-helper.exe', never), undefined);
+    // A conversation that was named outright is nobody's to reassign.
+    assert.equal(hostClient('claude', { ACM_CLIENT_SESSION: 'conv-1' }, () => 'codex.exe', never), undefined);
   });
 
   it('continues an idle conversation through the command line, and only one the command line keeps', { skip: process.platform !== 'win32' }, () => {

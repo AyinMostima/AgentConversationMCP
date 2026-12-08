@@ -20,8 +20,10 @@ add_library(acm_core STATIC
     src/core/event_log.cpp
     src/core/identity.cpp
     src/core/message.cpp
+    src/core/processes.cpp
     src/core/progress.cpp
     src/core/roles.cpp
+    src/core/pools.cpp
     src/core/settings.cpp
     src/core/wake.cpp
     src/core/delivery.cpp
@@ -52,6 +54,8 @@ if(BUILD_TESTING)
     endfunction()
     acm_core_test(identity)
     acm_core_test(roles)
+    acm_core_test(pools)
+    acm_core_test(processes)
     acm_core_test(conversation)
     acm_core_test(message)
     acm_core_test(progress)

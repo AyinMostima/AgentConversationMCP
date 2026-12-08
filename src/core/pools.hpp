@@ -1,0 +1,158 @@
+// Account pools: what is known and decided about the accounts command-line tasks
+// run under. An application has its usual account ("default") and, with a
+// multi-account tool, further instances that each have their own vendor quota.
+//
+// The operator sets how many tasks may run in all and under one account. Within
+// that, whoever dispatches the work may tune a single account: give it a limit of
+// its own (a strong plan takes more, a weak one less) or let it rest until a time
+// (it ran into its vendor's limit). And anybody who knows may write down how the
+// account is used, as a reminder for whoever dispatches next: a label, the folder
+// of its settings (the instance of the multi-account tool), how its command line
+// is started, the folder tasks are started from, and a note. The operator can
+// switch changes by sessions off, sees who changed what last, and takes every
+// limit and rest away at once; what was written down about an account stays.
+//
+// Kept small on purpose, because every session that asks for the load reads it:
+// at most kMaxPools accounts are remembered and every text is one short line.
+#pragma once
+
+#include "common.hpp"
+#include "database.hpp"
+#include "event_log.hpp"
+
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace acm {
+
+class AccountPools {
+public:
+    static constexpr std::size_t kMaxNameBytes = 64;
+    static constexpr std::size_t kMaxLabelBytes = 40;
+    static constexpr std::size_t kMaxNoteBytes = 120;
+    // A folder, or the way a command line is started.
+    static constexpr std::size_t kMaxPathBytes = 200;
+    static constexpr std::size_t kMaxPools = 24;
+    static constexpr std::int64_t kMaxLimit = 1000;
+    static constexpr std::int64_t kMaxRestHours = 7 * 24;
+
+    AccountPools(Database& database, EventLog& events, Clock clock)
+        : database_(database), events_(events), clock_(std::move(clock)) {}
+
+    struct Pool {
+        std::string app;
+        std::string pool;                   // "default" is the application's usual account
+        std::optional<std::int64_t> limit;  // its own limit; none follows the operator's number per account
+        std::string rest_until;             // RFC 3339; empty when it does not rest
+        std::string label;
+        std::string note;
+        std::string home;      // the folder of its settings, as the application is pointed at it
+        std::string launcher;  // how its command line is started: a program, a script, a line to type
+        std::string workdir;   // the folder tasks under it are started from
+        // Only for "default": which of the accounts a multi-account tool manages the
+        // application's usual account is (the tool's key of it), when the operator said so.
+        std::string main;
+        // Taken out of use by the operator: nothing is started under it, and no session is
+        // told about it. Only the operator sees it, and can take it back into use.
+        bool off = false;
+        std::string changed_by;
+        std::string changed_at;
+
+        // Decided: what changes how many tasks it takes.
+        bool tuned() const { return limit.has_value() || !rest_until.empty(); }
+        // Written down: what reminds of how it is used.
+        bool described() const { return !label.empty() || !note.empty() || !home.empty() || !launcher.empty() || !workdir.empty() || !main.empty(); }
+    };
+
+    // Every account that is remembered, by application and name. A rest that is over is not told.
+    std::vector<Pool> all();
+    std::optional<Pool> find(std::string_view app, std::string_view pool);
+    // Whether the operator took this account out of use ("" is the usual account).
+    bool is_off(std::string_view app, std::string_view pool);
+
+    // An account was seen at work: it is remembered from now on, with the folder of its
+    // settings, so that it is listed when nothing runs under it. Costs a write only the first time.
+    void seen(std::string_view app, std::string_view pool, std::string_view home);
+
+    // {app, pool?, limit?, rest_until?, label?, note?, home?, launcher?, workdir?, main_account?, off?, forget?}: only
+    // what is named changes; null (or "") takes a value away. main_account is for the usual
+    // account only: the key of the account it is among those a multi-account tool manages. `ceiling` is the highest limit
+    // that may be given. Must be called inside the caller's open transaction.
+    Pool change(const json& args, std::string_view by, std::int64_t ceiling);
+
+    // Every limit and rest is taken away; the accounts and what is written down about them
+    // stay. Says how many changed. Must be called inside the caller's open transaction.
+    std::int64_t restore(std::string_view by);
+
+    // What a multi-account tool on this computer says about the account behind a folder: who
+    // it is (told with the name shortened, never in full), its plan and how much of its
+    // vendor's quota is left. The gateway asks the tool every few minutes and tells it here;
+    // it is kept in memory only and told on only while it is fresh.
+    static constexpr std::int64_t kLinkSeconds = 900;
+    static constexpr std::size_t kMaxAccountBytes = 48;
+    struct Linked {
+        std::string account;               // a shortened name, like "abc...@example.com"
+        std::string plan;
+        std::string key;                   // the same for every folder that runs under one account
+        std::optional<std::int64_t> left;  // percent left of the quota window that is tightest
+        std::string resets_at;             // when that window starts anew
+        std::string balance;               // what is left on a prepaid key, as the tool says it
+        bool current = false;              // the one the tool itself has selected for the application
+    };
+    // Gateway: {source, accounts: [{app, pool, home?, key?, ...}], known: [{app, key, account?,
+    // plan?, left?, resets_at?, balance?, current?}], problem?}. `known` is every account the
+    // tool manages; `accounts` says which of its folders runs under which of them (an entry
+    // may carry the same fields itself, for an account that is not among the known ones).
+    // Replaces what was told before. A folder that is new is put on record. For an
+    // application the tool speaks for, a folder the tool does not manage is not kept unless
+    // somebody wrote something down about it. Returns link_state(). Must be called inside
+    // the caller's open transaction.
+    json link(const json& args);
+    // What the tool says about the account of a folder; for "default", about the account
+    // the operator said the usual one is.
+    std::optional<Linked> linked(std::string_view app, std::string_view pool);
+    // Whether a fresh link names accounts or folders of this application.
+    bool spoken_for(std::string_view app);
+    // Operator: the accounts the tool manages for an application, [{key, account, plan,
+    // quota?, balance?, current?}], to choose the usual account from.
+    json known_accounts(std::string_view app);
+    // Everything that was told last, fresh or not: {app, pool, what is known}.
+    struct LinkedAccount {
+        std::string app;
+        std::string pool;
+        Linked known;
+    };
+    std::vector<LinkedAccount> linked_all();
+    // {source, read_at, accounts, fresh, problem}; null before anything was told.
+    json link_state();
+    // "abcdef@example.com" as "abc...@example.com": enough to tell accounts apart.
+    static std::string shortened(std::string_view name);
+
+    static bool known_app(std::string_view app);
+    // The record as it is told: only what is set.
+    static json view_of(const Pool& pool);
+
+private:
+    void load();
+    void store(const Pool& pool);
+
+    Database& database_;
+    EventLog& events_;
+    Clock clock_;
+    // Keys of the accounts on record, read once.
+    std::set<std::string> known_;
+    bool loaded_ = false;
+    // Folder -> what is known of its account; and every account the tool manages, by "<app>/<key>".
+    std::map<std::string, Linked> linked_;
+    std::map<std::string, Linked> directory_;
+    std::set<std::string> spoken_;
+    bool fresh() const;
+    std::string link_source_;
+    std::string link_problem_;
+    std::optional<TimePoint> link_at_;
+};
+
+}  // namespace acm

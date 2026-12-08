@@ -574,6 +574,17 @@ constexpr const char* kMigrations[] = {
     );
     CREATE INDEX operator_login_failures_at ON operator_login_failures (remote, at);
     )sql",
+    // 034 - a conversation that switched the service off for itself: since when, and who did it
+    // (the conversation by a tool call or a line of a prompt, or the operator).
+    R"sql(
+    ALTER TABLE windows ADD COLUMN off_at TEXT;
+    ALTER TABLE windows ADD COLUMN off_by TEXT;
+    )sql",
+    // 035 - the account a conversation runs under, when it is not its application's usual one:
+    // the name of the folder a multi-account tool pointed the application at.
+    R"sql(
+    ALTER TABLE windows ADD COLUMN pool TEXT;
+    )sql",
 };
 
 }  // namespace

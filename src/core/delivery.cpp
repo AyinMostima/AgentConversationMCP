@@ -123,7 +123,7 @@ std::vector<Delivery::Pending> Delivery::interrupting(std::string_view session_i
     // A window that is only known from its client's record stands for no session: it is started when named.
     const bool recorded = self.step() && self.integer(0) != 0;
     Statement front = database_.query(
-        "SELECT window_id FROM windows WHERE session_id = ? AND addressable = 1 AND imported = 0 "
+        "SELECT window_id FROM windows WHERE session_id = ? AND addressable = 1 AND imported = 0 AND off_at IS NULL "
         "ORDER BY seen_at DESC, window_id LIMIT 1",
         session_id);
     const bool latest = !recorded && front.step() && front.text(0) == window_id;
@@ -263,6 +263,29 @@ json Delivery::hook(const Session& session, const json& args) {
                 event == "tool" ? std::string("prompt") : event, now, client, client, client, cwd, window.window_id);
         }
         windows_.note_model(session, &window, optional_string(args, "model", 200), optional_string(args, "model_since", 40));
+        // Which account of its application the conversation runs under, as its hook sees it.
+        if (event != "watch" && !peek) {
+            windows_.note_account(window.window_id, optional_string(args, "pool", 64));
+        }
+        // The conversation's own switch: a line of the prompt asked for the service to be off or
+        // on here (the hook reads that line; the prompt itself stays where it is).
+        if (const auto wanted = optional_string(args, "acm", 8); wanted && (*wanted == "on" || *wanted == "off") && event != "watch" && !peek) {
+            if (windows_.switch_acm(window.window_id, *wanted == "on", "prompt")) {
+                result["acm"] = *wanted;
+                result["switched"] = true;
+                result["text"] = Windows::switched_notice(window.name, *wanted == "on");
+                return result;
+            }
+        }
+        // Off for this conversation: nothing is listed and nothing counts as shown. When the
+        // conversation starts again it is reminded in one line, so that it does not wonder.
+        if (const auto off = windows_.off_since(window.window_id)) {
+            result["acm"] = "off";
+            if (event == "start" && !silent && !peek) {
+                result["text"] = Windows::off_reminder(window.name, *off);
+            }
+            return result;
+        }
         if (silent) {
             return result;
         }
@@ -506,6 +529,10 @@ json Delivery::limits() {
     return current;
 }
 
+std::string Delivery::limit_key(std::string_view client, std::string_view pool) {
+    return pool.empty() || pool == "default" ? std::string(client) : std::format("{}/{}", client, pool);
+}
+
 json Delivery::limit_of(std::string_view client) {
     const json current = limits();
     return current.contains(std::string(client)) ? current.at(std::string(client)) : json(nullptr);
@@ -513,23 +540,35 @@ json Delivery::limit_of(std::string_view client) {
 
 json Delivery::set_limit(const json& args) {
     const auto client = require_string(args, "client", 32);
+    const auto pool = optional_string(args, "pool", 64).value_or("");
     const auto until = optional_string(args, "until", 40);
     const auto detail = optional_string(args, "detail", 400);
+    const auto source = optional_string(args, "source", 24);
+    if (client.find('/') != std::string::npos || std::ranges::any_of(pool, [](unsigned char letter) { return letter < 0x20 || letter == 0x7f; })) {
+        fail("INVALID_ARGUMENT", "client and pool must be plain names");
+    }
+    // One mark per account: the usual account of a client under the client's name.
+    const std::string key = limit_key(client, pool);
+    const std::string account = pool.empty() ? std::string("default") : pool;
     return database_.transaction([&] {
         json current = limits();
-        const bool had = current.contains(client);
-        const std::string previous_until = had ? current.at(client).value("until", std::string()) : std::string();
+        const bool had = current.contains(key);
+        const std::string previous_until = had ? current.at(key).value("until", std::string()) : std::string();
         if (until && !until->empty()) {
-            current[client] = {{"until", *until}, {"detail", detail.value_or("")}, {"noted_at", to_rfc3339(clock_())}};
+            current[key] = {{"until", *until}, {"detail", detail.value_or("")}, {"noted_at", to_rfc3339(clock_())}};
+            if (source && !source->empty()) {
+                current[key]["source"] = *source;
+            }
         } else {
-            current.erase(client);
+            current.erase(key);
         }
         store_text_setting(database_, "client_limits", current.dump());
         // Emit once on state transition or changed retry time, rather than on every poll.
         if (until && !until->empty() && (!had || previous_until != *until)) {
-            events_.append("client.quota_exhausted", {}, client, {{"client", client}, {"until", *until}, {"detail", detail.value_or("")}});
+            events_.append("client.quota_exhausted", {}, client,
+                           {{"client", client}, {"account", account}, {"until", *until}, {"detail", detail.value_or("")}});
         } else if ((!until || until->empty()) && had) {
-            events_.append("client.quota_restored", {}, client, {{"client", client}});
+            events_.append("client.quota_restored", {}, client, {{"client", client}, {"account", account}});
         }
         return current;
     });
@@ -541,7 +580,7 @@ json Delivery::command_clients() {
     return parsed.is_array() ? parsed : json::array();
 }
 
-json Delivery::claim(const json& args) {
+json Delivery::claim(const json& args, const std::set<std::string>& unused) {
     const bool limited = args.is_object() && args.contains("clients");
     const std::vector<std::string> clients = limited ? optional_string_list(args, "clients") : std::vector<std::string>();
     // Windows for which a command-line turn started from here is still running.
@@ -567,6 +606,8 @@ json Delivery::claim(const json& args) {
         std::string name;
         // How many steps of handing this over went unanswered so far.
         std::int64_t attempt = 0;
+        // The account it runs under; empty for its application's usual one.
+        std::string pool;
     };
     return database_.transaction([&] {
         if (limited && json(clients) != command_clients()) {
@@ -581,10 +622,10 @@ json Delivery::claim(const json& args) {
         std::vector<Candidate> candidates;
         Statement rows = database_.query(
             "SELECT w.window_id, w.session_id, w.client, w.client_session, w.cwd, w.seen_at, "
-            "MAX(w.shown_rowid, w.urgent_rowid), w.name, w.imported FROM windows w "
+            "MAX(w.shown_rowid, w.urgent_rowid), w.name, w.imported, COALESCE(w.pool, '') FROM windows w "
             "JOIN agent_sessions s ON s.session_id = w.session_id "
             "WHERE s.status = 'active' AND s.linked = 1 AND s.urgent_dispatch = 1 "
-            "AND w.addressable = 1 AND w.client <> '' AND w.client_session <> '-' AND w.seen_at > ? "
+            "AND w.addressable = 1 AND w.off_at IS NULL AND w.client <> '' AND w.client_session <> '-' AND w.seen_at > ? "
             // Idle: its client last reported the start of the conversation or the end of a
             // turn; or, for a window without hooks, it has not called a tool for a while; or
             // its last turn began long ago and nothing was heard since (a turn that was cut
@@ -599,16 +640,22 @@ json Delivery::claim(const json& args) {
         while (rows.step()) {
             candidates.push_back({rows.text(0), rows.text(1), rows.text(2), rows.text(3), rows.optional_text(4),
                                   rows.text(5), rows.integer(6), rows.text(7)});
+            candidates.back().pool = rows.text(9);
         }
         json jobs = json::array();
-        // A client that has used up its quota cannot run a turn: nothing is started for it
-        // until the time its vendor named. The messages stay unread meanwhile.
+        // An account that has used up its quota cannot run a turn: nothing is started for its
+        // conversations until the time its vendor named. The messages stay unread meanwhile.
+        // Conversations of the same application under another account go on.
         const json out_of_quota = limits();
         for (auto& candidate : candidates) {
             if (limited && std::ranges::find(clients, candidate.client) == clients.end()) {
                 continue;
             }
-            if (out_of_quota.contains(candidate.client)) {
+            if (out_of_quota.contains(limit_key(candidate.client, candidate.pool))) {
+                continue;
+            }
+            // An account the operator took out of use: its conversations are not started from here.
+            if (unused.contains(limit_key(candidate.client, candidate.pool))) {
                 continue;
             }
             if (std::ranges::find(occupied, candidate.window_id) != occupied.end() ||
@@ -683,6 +730,8 @@ json Delivery::claim(const json& args) {
                             {"client", candidate.client},
                             {"client_session", candidate.client_session},
                             {"cwd", nullable(candidate.cwd)},
+                            // The account it runs under, when that is not its application's usual one.
+                            {"account", candidate.pool.empty() ? json(nullptr) : json(candidate.pool)},
                             // How many steps of handing it over went unanswered so far.
                             {"attempt", candidate.attempt},
                             {"retry", candidate.attempt > 0},

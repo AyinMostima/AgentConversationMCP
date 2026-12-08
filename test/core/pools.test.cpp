@@ -1,0 +1,377 @@
+// Tests for src/core/pools: what is on record about the accounts command-line
+// tasks run under, what may be changed about one of them and within which
+// bounds, and how everything is put back.
+#include "core/pools.hpp"
+#include "test_support.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+using acm::json;
+using acm_test::error_code;
+
+namespace {
+
+struct Fixture {
+    acm_test::TempStore store;
+    acm_test::FakeClock time;
+    acm::Database database{store.path()};
+    acm::EventLog events{database, time.clock()};
+    acm::AccountPools pools{database, events, time.clock()};
+
+    acm::AccountPools::Pool change(const json& args, const std::string& by = "lead", std::int64_t ceiling = 12) {
+        return database.transaction([&] { return pools.change(args, by, ceiling); });
+    }
+    std::optional<acm::AccountPools::Pool> find(const std::string& app, const std::string& pool) {
+        for (const auto& entry : pools.all()) {
+            if (entry.app == app && entry.pool == pool) {
+                return entry;
+            }
+        }
+        return std::nullopt;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("an account that was seen at work is remembered, the usual one is not", "[pools]") {
+    Fixture f;
+    REQUIRE(f.pools.all().empty());
+    const std::string home = "C:\\Users\\someone\\.cockpit_tools\\instances\\codex\\cli-a1b2c3d4e5f6";
+    f.pools.seen("codex", "cli-a1b2c3d4e5f6", home);
+    // Seen again, from elsewhere: what is on record stays, it may have been corrected by hand.
+    f.pools.seen("codex", "cli-a1b2c3d4e5f6", "D:\\elsewhere");
+    f.pools.seen("codex", "default", "");
+    f.pools.seen("codex", "", "");
+    f.pools.seen("someone-else", "x", "");
+    f.pools.seen("codex", "bad\nname", "");
+    const auto all = f.pools.all();
+    REQUIRE(all.size() == 1);
+    REQUIRE(all.front().app == "codex");
+    REQUIRE(all.front().pool == "cli-a1b2c3d4e5f6");
+    // With the folder of its settings: what the next task under it is started with.
+    REQUIRE(all.front().home == home);
+    REQUIRE_FALSE(all.front().tuned());
+    REQUIRE(all.front().changed_by.empty());
+    REQUIRE(acm::AccountPools::view_of(all.front()) == json{{"app", "codex"}, {"pool", "cli-a1b2c3d4e5f6"}, {"home", home}});
+    // A folder that is too long to keep is left out; the account is remembered all the same.
+    f.pools.seen("grok-build", "second", std::string(201, 'a'));
+    REQUIRE(f.find("grok-build", "second")->home.empty());
+    REQUIRE(f.pools.find("grok-build", "second").has_value());
+    REQUIRE_FALSE(f.pools.find("grok-build", "third").has_value());
+    // Remembering costs no event: nothing was decided.
+    REQUIRE(f.events.watermark() == 0);
+    // Only so many are kept.
+    for (int index = 0; index < 40; ++index) {
+        f.pools.seen("codex", "instance-" + std::to_string(index), "");
+    }
+    REQUIRE(f.pools.all().size() == acm::AccountPools::kMaxPools);
+}
+
+TEST_CASE("one account gets a limit, a label and a note of its own; only what is named changes", "[pools]") {
+    Fixture f;
+    auto pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"limit", 3}, {"label", "Plus A"}});
+    REQUIRE(pool.limit == 3);
+    REQUIRE(pool.label == "Plus A");
+    REQUIRE(pool.changed_by == "lead");
+    REQUIRE(pool.changed_at == "2026-11-20T00:00:00.000Z");
+    pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"note", "weekly quota nearly used"}}, "review");
+    REQUIRE(pool.limit == 3);
+    REQUIRE(pool.label == "Plus A");
+    REQUIRE(pool.note == "weekly quota nearly used");
+    REQUIRE(pool.changed_by == "review");
+    // null takes a value away; so does an empty text.
+    pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"limit", nullptr}, {"label", ""}});
+    REQUIRE_FALSE(pool.limit.has_value());
+    REQUIRE(pool.label.empty());
+    REQUIRE(f.find("codex", "cli-a")->note == "weekly quota nearly used");
+    // Without a name it is the application's usual account.
+    REQUIRE(f.change({{"app", "claude"}, {"limit", 2}}).pool == "default");
+    REQUIRE(f.find("claude", "default")->limit == 2);
+    REQUIRE(acm_test::event_types(f.events) == std::vector<std::string>(4, "settings.changed"));
+}
+
+TEST_CASE("how an account is started is written down, and corrected, by whoever knows", "[pools]") {
+    Fixture f;
+    f.pools.seen("codex", "cli-a", "C:\\old\\cli-a");
+    auto pool = f.change({{"app", "codex"},
+                          {"pool", "cli-a"},
+                          {"home", "C:\\Users\\someone\\.cockpit_tools\\instances\\codex\\cli-a"},
+                          {"launcher", "cockpit tools > Codex > instance A; or set CODEX_HOME and run codex exec"},
+                          {"workdir", "F:\\work\\project"}});
+    REQUIRE(pool.home == "C:\\Users\\someone\\.cockpit_tools\\instances\\codex\\cli-a");
+    REQUIRE(pool.launcher.starts_with("cockpit tools"));
+    REQUIRE(pool.workdir == "F:\\work\\project");
+    REQUIRE(pool.described());
+    REQUIRE_FALSE(pool.tuned());
+    // Corrected by another: only that, and it is said who did it last.
+    pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"workdir", "F:\\work\\other"}}, "review");
+    REQUIRE(pool.workdir == "F:\\work\\other");
+    REQUIRE(pool.launcher.starts_with("cockpit tools"));
+    REQUIRE(pool.changed_by == "review");
+    const json view = acm::AccountPools::view_of(*f.pools.find("codex", "cli-a"));
+    REQUIRE(view.at("workdir") == "F:\\work\\other");
+    REQUIRE(view.at("changed_by") == "review");
+    REQUIRE_FALSE(view.contains("limit"));
+    REQUIRE_FALSE(view.contains("note"));
+    // Taken away again; and kept to one short line each.
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-a"}, {"launcher", nullptr}}).launcher.empty());
+    for (const char* field : {"home", "launcher", "workdir"}) {
+        CAPTURE(field);
+        REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"pool", "cli-a"}, {field, std::string(201, 'a')}}); }) == "INVALID_ARGUMENT");
+        REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"pool", "cli-a"}, {field, "a\nb"}}); }) == "INVALID_ARGUMENT");
+    }
+    // The log says what changed, not the folders.
+    const std::string logged = f.events.read_after(0, 100).dump();
+    REQUIRE(logged.find("workdir") != std::string::npos);
+    REQUIRE(logged.find("someone") == std::string::npos);
+    REQUIRE(logged.find("other") == std::string::npos);
+    REQUIRE(logged.find("cockpit") == std::string::npos);
+}
+
+TEST_CASE("a limit stays within the ceiling, and what is asked for is checked", "[pools]") {
+    Fixture f;
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-a"}, {"limit", 12}}).limit == 12);
+    for (const json& bad : {json{{"app", "codex"}, {"pool", "cli-a"}, {"limit", 13}},
+                            json{{"app", "codex"}, {"pool", "cli-a"}, {"limit", 0}},
+                            json{{"app", "codex"}, {"pool", "cli-a"}, {"limit", "many"}},
+                            json{{"app", "notepad"}, {"limit", 1}},
+                            json{{"limit", 1}},
+                            json{{"app", "codex"}, {"pool", ""}, {"limit", 1}},
+                            json{{"app", "codex"}, {"pool", std::string(65, 'a')}, {"limit", 1}},
+                            json{{"app", "codex"}, {"pool", "cli-a"}},
+                            json{{"app", "codex"}, {"pool", "cli-a"}, {"label", std::string(41, 'a')}},
+                            json{{"app", "codex"}, {"pool", "cli-a"}, {"note", std::string(121, 'a')}},
+                            json{{"app", "codex"}, {"pool", "cli-a"}, {"forget", false}},
+                            json{{"app", "codex"}, {"pool", "cli-a"}, {"note", "two\nlines"}}}) {
+        CAPTURE(bad.dump());
+        REQUIRE(error_code([&] { f.change(bad); }) == "INVALID_ARGUMENT");
+    }
+    // Nothing of a refused change is kept.
+    REQUIRE(f.find("codex", "cli-a")->limit == 12);
+    // The operator is not bound by the total: any number up to the highest there is.
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-a"}, {"limit", 400}}, "operator", acm::AccountPools::kMaxLimit).limit == 400);
+    REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"limit", 1001}}, "operator", acm::AccountPools::kMaxLimit); }) == "INVALID_ARGUMENT");
+}
+
+TEST_CASE("an account rests until a time, and the rest ends by itself", "[pools]") {
+    Fixture f;
+    auto pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"rest_until", "2026-11-20T05:00:00Z"}, {"note", "usage limit reached"}});
+    // Kept as the service writes times.
+    REQUIRE(pool.rest_until == "2026-11-20T05:00:00.000Z");
+    REQUIRE(f.find("codex", "cli-a")->rest_until == "2026-11-20T05:00:00.000Z");
+    // Not in the past, not further than a week, and a time in the form the service itself writes.
+    for (const char* bad : {"2026-11-19T23:00:00Z", "2026-11-20T00:00:00Z", "2026-11-27T00:00:01Z", "tomorrow", "2026-11-20 05:00:00", "2026-11-20T05:00:00+08:00"}) {
+        CAPTURE(bad);
+        REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"pool", "cli-a"}, {"rest_until", bad}}); }) == "INVALID_ARGUMENT");
+    }
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-b"}, {"rest_until", "2026-11-26T23:59:59.5Z"}}).rest_until == "2026-11-26T23:59:59.500Z");
+    f.time.advance(std::chrono::hours(5));
+    // Over: it is not told any more, the note stays.
+    REQUIRE(f.find("codex", "cli-a")->rest_until.empty());
+    REQUIRE(f.find("codex", "cli-a")->note == "usage limit reached");
+    REQUIRE_FALSE(f.find("codex", "cli-b")->rest_until.empty());
+    // Ended by hand.
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-b"}, {"rest_until", nullptr}}).rest_until.empty());
+}
+
+TEST_CASE("an account that is gone is forgotten, and everything is put back at once", "[pools]") {
+    Fixture f;
+    f.pools.seen("codex", "cli-idle", "C:\\somewhere\\cli-idle");
+    f.change({{"app", "codex"}, {"pool", "cli-a"}, {"limit", 2}, {"label", "A"}, {"workdir", "F:\\work"}});
+    f.change({{"app", "claude"}, {"limit", 1}});
+    f.change({{"app", "cursor"}, {"rest_until", "2026-11-20T02:00:00Z"}, {"note", "monthly quota"}});
+    f.change({{"app", "codex"}, {"pool", "cli-gone"}, {"limit", 1}});
+    f.change({{"app", "codex"}, {"pool", "cli-gone"}, {"forget", true}});
+    REQUIRE_FALSE(f.find("codex", "cli-gone").has_value());
+    // Forgetting what is not on record is nothing.
+    const auto before = f.events.watermark();
+    f.change({{"app", "codex"}, {"pool", "never-there"}, {"forget", true}});
+    REQUIRE(f.events.watermark() == before);
+    // A rest that is over is still on record: it goes as well.
+    f.time.advance(std::chrono::hours(3));
+    REQUIRE(f.database.transaction([&] { return f.pools.restore("operator"); }) == 3);
+    // Limits and rests are gone; the accounts and what is written down about them stay.
+    REQUIRE(f.pools.all().size() == 3);
+    REQUIRE_FALSE(f.find("codex", "cli-a")->tuned());
+    REQUIRE(f.find("codex", "cli-a")->label == "A");
+    REQUIRE(f.find("codex", "cli-a")->workdir == "F:\\work");
+    REQUIRE(f.find("codex", "cli-a")->changed_by == "operator");
+    REQUIRE(f.find("codex", "cli-idle")->home == "C:\\somewhere\\cli-idle");
+    REQUIRE(f.find("cursor", "default")->note == "monthly quota");
+    // Of a usual account that had only a limit nothing is left.
+    REQUIRE_FALSE(f.find("claude", "default").has_value());
+    REQUIRE(f.database.transaction([&] { return f.pools.restore("operator"); }) == 0);
+    // A fresh look at the store finds the same.
+    acm::AccountPools again{f.database, f.events, f.time.clock()};
+    again.seen("codex", "cli-a", "");
+    REQUIRE(again.all().size() == 3);
+}
+
+TEST_CASE("what a multi-account tool says about an account is kept beside its record, shortened and only while fresh", "[pools]") {
+    Fixture f;
+    REQUIRE(f.pools.link_state().is_null());
+    REQUIRE(acm::AccountPools::shortened("firstperson@example.com") == "fir...@example.com");
+    REQUIRE(acm::AccountPools::shortened("ab@example.com") == "ab...@example.com");
+    REQUIRE(acm::AccountPools::shortened("fir...@example.com") == "fir...@example.com");
+    REQUIRE(acm::AccountPools::shortened("API key 12ab34") == "API key 12ab34");
+    const json told = {{"source", "cockpit"},
+                       {"accounts",
+                        json::array({{{"app", "codex"},
+                                      {"pool", "cli-aaa"},
+                                      {"home", "C:\\Users\\someone\\.cockpit_tools\\instances\\codex\\cli-aaa"},
+                                      // A full address is never kept, whoever sends it.
+                                      {"account", "firstperson@example.com"},
+                                      {"plan", "promax"},
+                                      {"key", "a1b2c3"},
+                                      {"left", 0},
+                                      {"resets_at", "2026-01-03T05:00:00Z"}},
+                                     {{"app", "codex"}, {"pool", "inst-bbb"}, {"key", "a1b2c3"}, {"left", 250}, {"plan", std::string(60, 'x')}},
+                                     {{"app", "codex"}, {"pool", "cli-key"}, {"account", "API key d4e5f6"}, {"balance", "12.50"}},
+                                     {{"app", "someone-else"}, {"pool", "x"}},
+                                     {{"app", "codex"}, {"pool", "bad\nname"}},
+                                     "not an account"})}};
+    const json state = f.database.transaction([&] { return f.pools.link(told); });
+    REQUIRE(state.at("source") == "cockpit");
+    REQUIRE(state.at("accounts") == 3);
+    REQUIRE(state.at("fresh") == true);
+    REQUIRE(state.at("problem").is_null());
+    const auto first = f.pools.linked("codex", "cli-aaa");
+    REQUIRE(first);
+    REQUIRE(first->account == "fir...@example.com");
+    REQUIRE(first->plan == "promax");
+    REQUIRE(first->key == "a1b2c3");
+    REQUIRE(*first->left == 0);
+    REQUIRE(first->resets_at == "2026-01-03T05:00:00.000Z");
+    // What does not fit is left out, a number is kept within what a percentage can be.
+    const auto second = f.pools.linked("codex", "inst-bbb");
+    REQUIRE(second);
+    REQUIRE(*second->left == 100);
+    REQUIRE(second->plan.empty());
+    REQUIRE(f.pools.linked("codex", "cli-key")->balance == "12.50");
+    REQUIRE_FALSE(f.pools.linked("codex", "default"));
+    REQUIRE(f.pools.linked_all().size() == 3);
+    // An account that was not on record is now, with its folder; nothing of the address is in the store.
+    const auto record = f.find("codex", "cli-aaa");
+    REQUIRE(record);
+    REQUIRE(record->home.ends_with("cli-aaa"));
+    REQUIRE(f.find("codex", "inst-bbb"));
+    acm::Statement stored = f.database.query("SELECT COUNT(*) FROM settings WHERE value LIKE '%firstperson%' OR value LIKE '%example.com%'");
+    stored.step();
+    REQUIRE(stored.integer(0) == 0);
+    // Told again with less: what is not named any more is gone.
+    f.database.transaction([&] { return f.pools.link({{"source", "cockpit"}, {"accounts", json::array({{{"app", "codex"}, {"pool", "cli-key"}}})}, {"problem", "the desktop program does not answer"}}); });
+    REQUIRE_FALSE(f.pools.linked("codex", "cli-aaa"));
+    REQUIRE(f.pools.link_state().at("problem") == "the desktop program does not answer");
+    // Not asked again for a while: what was told says nothing about now.
+    f.time.advance(std::chrono::seconds(acm::AccountPools::kLinkSeconds + 1));
+    REQUIRE_FALSE(f.pools.linked("codex", "cli-key"));
+    REQUIRE(f.pools.link_state().at("fresh") == false);
+    REQUIRE(error_code([&] { f.pools.link({{"accounts", json::array()}}); }) == "INVALID_ARGUMENT");
+}
+
+TEST_CASE("the usual account is one of the tool's when the operator says which; folders the tool does not manage are not kept", "[pools]") {
+    Fixture f;
+    // Seen at work before anything was told: two folders, one of them written about.
+    f.pools.seen("codex", "tmp-run", "C:\\Temp\\tmp-run");
+    f.pools.seen("codex", "own-folder", "D:\\own");
+    f.change({{"app", "codex"}, {"pool", "own-folder"}, {"note", "started by hand, not through the tool"}});
+    REQUIRE_FALSE(f.pools.spoken_for("codex"));
+    const json told = {{"source", "cockpit"},
+                       {"known",
+                        json::array({{{"app", "codex"}, {"key", "aaa111"}, {"account", "firstperson@example.com"}, {"plan", "promax"}, {"left", 0}, {"resets_at", "2026-12-01T00:00:00Z"}, {"current", true}},
+                                     {{"app", "codex"}, {"key", "bbb222"}, {"account", "sec...@example.org"}, {"plan", "plus"}, {"left", 95}},
+                                     {{"app", "codex"}, {"account", "no key, no account"}},
+                                     {{"app", "someone-else"}, {"key", "ccc333"}}})},
+                       {"accounts", json::array({{{"app", "codex"}, {"pool", "cli-bbb"}, {"home", "C:\\tool\\cli-bbb"}, {"key", "bbb222"}}})}};
+    const json state = f.database.transaction([&] { return f.pools.link(told); });
+    // Accounts as the tool manages them, and the folders that run under them.
+    REQUIRE(state.at("accounts") == 2);
+    REQUIRE(state.at("folders") == 1);
+    REQUIRE(f.pools.spoken_for("codex"));
+    REQUIRE_FALSE(f.pools.spoken_for("claude"));
+    // A folder gets what the tool says about its account.
+    REQUIRE(f.pools.linked("codex", "cli-bbb")->account == "sec...@example.org");
+    REQUIRE(*f.pools.linked("codex", "cli-bbb")->left == 95);
+    // The folder nobody wrote about is gone, and is not taken down again; the one written about stays.
+    REQUIRE_FALSE(f.find("codex", "tmp-run"));
+    f.pools.seen("codex", "tmp-run", "C:\\Temp\\tmp-run");
+    f.pools.seen("codex", "another-run", "");
+    REQUIRE_FALSE(f.find("codex", "tmp-run"));
+    REQUIRE_FALSE(f.find("codex", "another-run"));
+    REQUIRE(f.find("codex", "own-folder"));
+    REQUIRE(f.find("codex", "cli-bbb")->home == "C:\\tool\\cli-bbb");
+    // An application the tool says nothing about keeps what is seen.
+    f.pools.seen("claude", "second", "");
+    REQUIRE(f.find("claude", "second"));
+    // What the operator can choose from: shortened, and which one the tool itself has selected.
+    const json known = f.pools.known_accounts("codex");
+    REQUIRE(known.size() == 2);
+    REQUIRE(known.at(0) == json{{"key", "aaa111"}, {"account", "fir...@example.com"}, {"plan", "promax"}, {"quota", {{"left_percent", 0}, {"resets_at", "2026-12-01T00:00:00.000Z"}}}, {"current", true}});
+    REQUIRE(known.at(1).at("key") == "bbb222");
+    REQUIRE(f.pools.known_accounts("claude").empty());
+    // The usual account is nobody's until it is said; the tool's own selection decides nothing.
+    REQUIRE_FALSE(f.pools.linked("codex", "default"));
+    REQUIRE(f.pools.linked_all().size() == 1);
+    auto usual = f.change({{"app", "codex"}, {"main_account", "aaa111"}}, "operator");
+    REQUIRE(usual.pool == "default");
+    REQUIRE(usual.main == "aaa111");
+    REQUIRE(usual.described());
+    REQUIRE(acm::AccountPools::view_of(usual).at("main_account") == "aaa111");
+    REQUIRE(f.pools.linked("codex", "default")->account == "fir...@example.com");
+    REQUIRE(*f.pools.linked("codex", "default")->left == 0);
+    REQUIRE(f.pools.linked_all().size() == 2);
+    // Only of the usual account; another of its values stays when it is changed.
+    REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"pool", "cli-bbb"}, {"main_account", "aaa111"}}); }) == "INVALID_ARGUMENT");
+    REQUIRE(f.change({{"app", "codex"}, {"limit", 2}}).main == "aaa111");
+    // An account the tool no longer lists: the usual account is nobody's again, though the choice is kept.
+    f.database.transaction([&] { return f.pools.link({{"source", "cockpit"}, {"known", json::array({{{"app", "codex"}, {"key", "bbb222"}, {"account", "sec...@example.org"}}})}}); });
+    REQUIRE_FALSE(f.pools.linked("codex", "default"));
+    REQUIRE(f.find("codex", "default")->main == "aaa111");
+    // Its folder is no longer the tool's and nobody wrote about it: not kept either.
+    REQUIRE_FALSE(f.find("codex", "cli-bbb"));
+    f.database.transaction([&] { return f.pools.link(told); });
+    REQUIRE(f.pools.linked("codex", "default")->key == "aaa111");
+    // Taken away with null; what is said goes stale like everything the tool tells.
+    REQUIRE(f.change({{"app", "codex"}, {"main_account", nullptr}}).main.empty());
+    REQUIRE_FALSE(f.pools.linked("codex", "default"));
+    f.change({{"app", "codex"}, {"main_account", "bbb222"}});
+    f.time.advance(std::chrono::seconds(acm::AccountPools::kLinkSeconds + 1));
+    REQUIRE_FALSE(f.pools.linked("codex", "default"));
+    REQUIRE_FALSE(f.pools.spoken_for("codex"));
+    REQUIRE(f.pools.known_accounts("codex").empty());
+    // Nothing is told any more: folders are taken down as before.
+    f.pools.seen("codex", "tmp-run", "");
+    REQUIRE(f.find("codex", "tmp-run"));
+}
+
+TEST_CASE("an account is taken out of use and back; that stays through everything else", "[pools]") {
+    Fixture f;
+    f.pools.seen("codex", "cli-a", "");
+    REQUIRE_FALSE(f.pools.is_off("codex", "cli-a"));
+    auto pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"off", true}}, "operator");
+    REQUIRE(pool.off);
+    REQUIRE(acm::AccountPools::view_of(pool).at("off") == true);
+    REQUIRE(f.pools.is_off("codex", "cli-a"));
+    REQUIRE_FALSE(f.pools.is_off("codex", "cli-b"));
+    REQUIRE_FALSE(f.pools.is_off("codex", ""));
+    // Another change leaves it as it is.
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-a"}, {"note", "the owner's own"}}).off);
+    // The usual account as well, named or not; it stays on record for that alone.
+    REQUIRE(f.change({{"app", "claude"}, {"off", true}, {"limit", 2}}).off);
+    REQUIRE(f.pools.is_off("claude", ""));
+    REQUIRE(f.pools.is_off("claude", "default"));
+    // Putting limits and rests back is not taking accounts back into use.
+    REQUIRE(f.database.transaction([&] { return f.pools.restore("operator"); }) == 1);
+    REQUIRE(f.pools.is_off("claude", "default"));
+    REQUIRE_FALSE(f.find("claude", "default")->limit.has_value());
+    REQUIRE(f.pools.is_off("codex", "cli-a"));
+    // A multi-account tool that does not manage the folder does not take the record away.
+    f.database.transaction([&] { return f.pools.link({{"source", "cockpit"}, {"known", json::array({{{"app", "codex"}, {"key", "aaa111"}, {"account", "one"}}})}}); });
+    REQUIRE(f.pools.is_off("codex", "cli-a"));
+    // Back into use with false or null; the view says nothing then.
+    pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"off", false}});
+    REQUIRE_FALSE(pool.off);
+    REQUIRE_FALSE(acm::AccountPools::view_of(pool).contains("off"));
+    REQUIRE_FALSE(f.change({{"app", "claude"}, {"off", nullptr}}).off);
+    REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"pool", "cli-a"}, {"off", "yes"}}); }) == "INVALID_ARGUMENT");
+}

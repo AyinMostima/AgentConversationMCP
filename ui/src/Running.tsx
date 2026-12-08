@@ -1,0 +1,798 @@
+// Running view: what is at work on this computer for the applications. The
+// command lines that run (how many, where, who started each, whether they still
+// move), and for every connected application its windows, when it was last
+// heard from and what went wrong lately. Read again every few seconds while the
+// page is in view.
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import type { AccountPoolChange, RunningLoad, RunningPool, RunningProcess, RunningSession, RunningView as Running, ToolAccount } from './api';
+import { ConfirmDialog, useConsole } from './App';
+import { ActionButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, formatFullTime, formatTime, useBusy } from './format';
+import { useI18n, type Messages } from './i18n';
+
+const REFRESH_MS = 5000;
+// An application as the scan names it, and the provider its face and name are kept under.
+const PROVIDER_OF_APP: Record<string, string> = { claude: 'anthropic', codex: 'openai', antigravity: 'google', 'grok-build': 'xai-build', cursor: 'cursor' };
+const APP_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'grok-build': 'Grok Build', cursor: 'Cursor' };
+const APP_OF_PROVIDER: Record<string, string> = Object.fromEntries(Object.entries(PROVIDER_OF_APP).map(([app, provider]) => [provider, app]));
+const ACTIVITY_TONE: Record<string, string> = { working: 'ok', new: 'muted', waiting: 'muted', quiet: 'warn', stalled: 'danger' };
+// Shown first: what needs a look.
+const ACTIVITY_ORDER: Record<string, number> = { stalled: 0, quiet: 1, working: 2, new: 3, waiting: 4 };
+
+type RoleFilter = 'all' | 'job' | 'session' | 'terminal';
+
+const SOURCE_NAME: Record<string, string> = { cockpit: 'Cockpit Tools' };
+
+/** What an account is called: what was written down for it, who the multi-account tool says it is, or the name of its folder. */
+function accountName(pool: RunningPool, t: Messages): string {
+  return pool.label ?? pool.account ?? (pool.pool === 'default' ? t.running.poolDefault : pool.pool);
+}
+
+/** Folders that run under one account are one account: the pools of an application, grouped, the usual account first. */
+function byAccount<Pool extends RunningPool>(pools: Pool[]): Pool[][] {
+  const groups: Pool[][] = [];
+  for (const pool of pools) {
+    const group = pool.account_key === undefined ? undefined : groups.find((entry) => entry[0].account_key === pool.account_key);
+    if (group === undefined) {
+      groups.push([pool]);
+    } else {
+      group.push(pool);
+    }
+  }
+  const usual = (group: Pool[]) => group.some((pool) => pool.pool === 'default');
+  for (const group of groups) {
+    group.sort((left, right) => Number(right.pool === 'default') - Number(left.pool === 'default'));
+  }
+  return groups.sort((left, right) => Number(usual(right)) - Number(usual(left)));
+}
+
+/** Accounts of an application that still take tasks. */
+function withRoom(pools: RunningPool[]): RunningPool[] {
+  return pools.filter((pool) => pool.out_of_quota_until === undefined && pool.resting_until === undefined && pool.room !== 0);
+}
+
+/** How an application stands, at a glance: the worst thing that is true of it. */
+function standing(session: RunningSession | undefined, processes: RunningProcess[], pools: RunningPool[], now: number, t: Messages): { tone: string; label: string } {
+  if (session?.out_of_quota) {
+    // Its conversations are out; when another account still takes tasks, that is not the whole application.
+    const name = session.out_of_quota.account === undefined || session.out_of_quota.account === 'default' ? t.running.poolDefault : session.out_of_quota.account;
+    return withRoom(pools).length > 0 ? { tone: 'warn', label: t.running.stAccountOut(name) } : { tone: 'danger', label: t.running.stOutOfQuota };
+  }
+  const out = pools.filter((pool) => pool.out_of_quota_until !== undefined).length;
+  if (out > 0) {
+    return out === pools.length ? { tone: 'danger', label: t.running.stOutOfQuota } : { tone: 'warn', label: t.running.stSomeOut(out) };
+  }
+  if (processes.some((entry) => entry.activity.state === 'stalled')) {
+    return { tone: 'danger', label: t.running.stStalled };
+  }
+  if (session?.recent_failure) {
+    return { tone: 'warn', label: t.running.stFailure };
+  }
+  if ((session?.windows.busy ?? 0) > 0 || processes.some((entry) => entry.activity.state === 'working')) {
+    return { tone: 'ok', label: t.running.stWorking };
+  }
+  if (session === undefined) {
+    return { tone: 'muted', label: t.running.stNotConnected };
+  }
+  const quiet = session.last_seen_at === null ? Infinity : now - Date.parse(session.last_seen_at);
+  if (quiet < 10 * 60_000) {
+    return { tone: 'ok', label: t.running.stOnline };
+  }
+  return quiet < 24 * 3600_000 ? { tone: 'muted', label: t.running.stIdle } : { tone: 'muted', label: t.running.stAway };
+}
+
+/** How many tasks may run at once: said in a line, changed behind "...". The sessions that dispatch work are given the same numbers. */
+function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void }) {
+  const { api, run } = useConsole();
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const total = load.tasks.limit ?? 0;
+  const perAccount = load.per_account_limit ?? 0;
+  const [draft, setDraft] = useState({ total: String(total), perAccount: String(perAccount) });
+  const [busy, track] = useBusy();
+  useEffect(() => {
+    setDraft({ total: String(total), perAccount: String(perAccount) });
+  }, [total, perAccount]);
+  const wanted = { total: Number(draft.total), perAccount: Number(draft.perAccount) };
+  const valid = [wanted.total, wanted.perAccount].every((value) => Number.isInteger(value) && value >= 0 && value <= 1000) && draft.total.trim() !== '' && draft.perAccount.trim() !== '';
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    void track(run(() => api.setParallelLimits(wanted.total, wanted.perAccount), t.running.limitsSaved)).then((saved) => {
+      if (saved !== undefined) {
+        setOpen(false);
+        onChanged();
+      }
+    });
+  };
+  return (
+    <section className="run-limits">
+      <div className="run-limits-line">
+        <Icon name="sliders" size={16} />
+        <span>{t.running.limitsLine(total, perAccount)}</span>
+        <span className="muted small run-limits-hint">{t.running.limitsHint}</span>
+        <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.limitsEditAria} />
+      </div>
+      {open && (
+        <form className="run-limits-form" onSubmit={submit}>
+          <label>
+            <span>{t.running.limitTotal}</span>
+            <input type="number" min={0} max={1000} step={1} value={draft.total} onChange={(event) => setDraft({ ...draft, total: event.target.value })} />
+          </label>
+          <label>
+            <span>{t.running.limitPerAccount}</span>
+            <input type="number" min={0} max={1000} step={1} value={draft.perAccount} onChange={(event) => setDraft({ ...draft, perAccount: event.target.value })} />
+          </label>
+          <SubmitButton busy={busy} disabled={!valid || (wanted.total === total && wanted.perAccount === perAccount)}>{t.common.save}</SubmitButton>
+          <p className="muted small">{t.running.limitsNote}</p>
+        </form>
+      )}
+    </section>
+  );
+}
+
+type Account = RunningPool & { app: string; tool?: ToolAccount[]; main?: string | null };
+const ACCOUNT_APPS = ['claude', 'codex', 'antigravity', 'grok-build', 'cursor'];
+const ACCOUNT_TEXTS = ['label', 'home', 'launcher', 'workdir', 'note'] as const;
+
+/** A time as a date-and-time field takes it, in the browser's own zone. */
+function localInput(iso: string | undefined): string {
+  if (iso === undefined) {
+    return '';
+  }
+  const at = new Date(iso);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T${pad(at.getHours())}:${pad(at.getMinutes())}`;
+}
+
+/** What is decided and written down about one account; for a new one, also which it is. Only what was changed is sent. */
+function AccountForm({ account, perAccount, onDone }: { account: Account | null; perAccount: number | null; onDone: () => void }) {
+  const { api, run } = useConsole();
+  const { t } = useI18n();
+  const [busy, track] = useBusy();
+  const [forgetting, setForgetting] = useState(false);
+  const known = {
+    app: account?.app ?? 'codex',
+    pool: account?.pool ?? '',
+    limit: account?.own_limit ? String(account.limit ?? '') : '',
+    rest: localInput(account?.resting_until),
+    label: account?.label ?? '',
+    home: account?.home ?? '',
+    launcher: account?.launcher ?? '',
+    workdir: account?.workdir ?? '',
+    note: account?.note ?? '',
+    main: account?.main ?? '',
+  };
+  // The usual account, where a multi-account tool manages accounts: which of them it is.
+  const choosable = account?.pool === 'default' && (account.tool?.length ?? 0) > 0 ? (account.tool ?? []) : [];
+  const [draft, setDraft] = useState(known);
+  const field = (name: keyof typeof known) => ({ value: draft[name], onChange: (event: { target: { value: string } }) => setDraft({ ...draft, [name]: event.target.value }) });
+  const limit = draft.limit.trim() === '' ? null : Number(draft.limit);
+  const change: AccountPoolChange = { app: account?.app ?? draft.app, pool: account?.pool ?? (draft.pool.trim() === '' ? 'default' : draft.pool.trim()) };
+  let changed = 0;
+  for (const name of ACCOUNT_TEXTS) {
+    if (draft[name].trim() !== known[name]) {
+      change[name] = draft[name].trim() === '' ? null : draft[name].trim();
+      changed += 1;
+    }
+  }
+  if (draft.limit.trim() !== known.limit) {
+    change.limit = limit;
+    changed += 1;
+  }
+  if (draft.rest !== known.rest) {
+    change.rest_until = draft.rest === '' ? null : new Date(draft.rest).toISOString();
+    changed += 1;
+  }
+  if (draft.main !== known.main) {
+    change.main_account = draft.main === '' ? null : draft.main;
+    changed += 1;
+  }
+  const valid = changed > 0 && (limit === null || (Number.isInteger(limit) && limit >= 1 && limit <= 1000)) && (draft.rest === '' || !Number.isNaN(Date.parse(draft.rest)));
+  const name = account === null ? '' : account.label ?? (account.pool === 'default' ? t.running.poolDefault : account.pool);
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    void track(run(() => api.setAccountPool(change), t.running.accountSaved)).then((saved) => saved !== undefined && onDone());
+  };
+  return (
+    <>
+    <form className="run-account-form" onSubmit={submit}>
+      {account === null && (
+        <>
+          <label>
+            <span>{t.running.aApp}</span>
+            <select value={draft.app} onChange={(event) => setDraft({ ...draft, app: event.target.value })}>
+              {ACCOUNT_APPS.map((app) => <option key={app} value={app}>{APP_NAME[app] ?? app}</option>)}
+            </select>
+          </label>
+          <label>
+            <span>{t.running.aPool}</span>
+            <input className="mono" maxLength={64} placeholder="default" {...field('pool')} />
+          </label>
+        </>
+      )}
+      {choosable.length > 0 && (
+        <label className="is-full" title={t.running.aMainHint}>
+          <span>{t.running.aMain}</span>
+          <select value={draft.main} onChange={(event) => setDraft({ ...draft, main: event.target.value })}>
+            <option value="">{t.running.aMainNone}</option>
+            {choosable.map((entry) => (
+              <option key={entry.key} value={entry.key}>
+                {[entry.account, entry.plan, entry.quota !== undefined ? t.running.accountLeft(entry.quota.left_percent) : entry.balance !== undefined ? t.running.accountBalance(entry.balance) : '', entry.current ? t.running.aMainCurrent : ''].filter((part) => part !== '').join(' · ')}
+              </option>
+            ))}
+          </select>
+          <span className="muted small">{t.running.aMainHint}</span>
+        </label>
+      )}
+      <label>
+        <span>{t.running.aLabel}</span>
+        <input maxLength={40} {...field('label')} />
+      </label>
+      <label>
+        <span>{t.running.aLimit}</span>
+        <input type="number" min={1} max={1000} step={1} placeholder={t.running.aLimitDefault(perAccount)} {...field('limit')} />
+      </label>
+      <label className={account === null ? '' : 'is-wide'}>
+        <span>{t.running.aRest}</span>
+        <input type="datetime-local" {...field('rest')} />
+      </label>
+      <label className="is-wide" title={t.running.aHomeHint}>
+        <span>{t.running.aHome}</span>
+        <input className="mono" maxLength={200} placeholder={t.running.aHomeHint} {...field('home')} />
+      </label>
+      <label className="is-wide" title={t.running.aWorkdirHint}>
+        <span>{t.running.aWorkdir}</span>
+        <input className="mono" maxLength={200} placeholder={t.running.aWorkdirHint} {...field('workdir')} />
+      </label>
+      <label className="is-wide" title={t.running.aLauncherHint}>
+        <span>{t.running.aLauncher}</span>
+        <input maxLength={200} placeholder={t.running.aLauncherHint} {...field('launcher')} />
+      </label>
+      <label className="is-wide">
+        <span>{t.running.aNote}</span>
+        <input maxLength={120} {...field('note')} />
+      </label>
+      <div className="run-account-foot">
+        <SubmitButton busy={busy} disabled={!valid}>{t.common.save}</SubmitButton>
+        {account !== null && <button type="button" className="btn btn-quiet" onClick={() => setForgetting(true)}>{t.running.accountForget}</button>}
+        <span className="muted small">
+          {account?.changed_by !== undefined && `${t.running.accountChanged(account.changed_by === 'operator' ? t.running.byOperator : account.changed_by, formatFullTime(account.changed_at ?? null, t.dateLocale))} · `}
+          {t.running.aSecrets}
+        </span>
+      </div>
+    </form>
+      {forgetting && account !== null && (
+        <ConfirmDialog
+          title={t.running.forgetTitle}
+          message={t.running.forgetMessage(name)}
+          confirmLabel={t.running.accountForget}
+          onClose={() => setForgetting(false)}
+          onConfirm={() => run(() => api.setAccountPool({ app: account.app, pool: account.pool, forget: true }), t.running.accountForgotten).then(() => {
+            setForgetting(false);
+            onDone();
+          })}
+        />
+      )}
+    </>
+  );
+}
+
+/** Whether an account (all of its folders) is in use: one that is not gets no task and is told to no session. */
+function AccountUse({ accounts, name, onChanged, bare = false }: { accounts: Account[]; name: string; onChanged: () => void; bare?: boolean }) {
+  const { api, run } = useConsole();
+  const { t } = useI18n();
+  const flip = (
+    <Switch
+      checked={accounts.some((account) => !account.off)}
+      label={t.running.accountUse(name)}
+      onChange={(next) => run(async () => {
+        for (const account of accounts) {
+          await api.setAccountPool({ app: account.app, pool: account.pool, off: !next });
+        }
+      }, next ? t.running.accountOn : t.running.accountOff).then(onChanged)}
+    />
+  );
+  return bare ? flip : (
+    <div className="run-account-use" title={t.running.accountUseHint}>
+      {flip}
+      <span>{t.running.accountUseLabel}</span>
+    </div>
+  );
+}
+
+/** The accounts that are switched off: one folded line, opened to switch one on again. */
+function Unused({ accounts, onChanged }: { accounts: Account[]; onChanged: () => void }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="run-unused">
+      <div className="run-unused-head">
+        <span className="muted small">{t.running.accountsUnused(accounts.length)}</span>
+        <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountsUnusedAria} />
+      </div>
+      {open && (
+        <ul className="run-accounts run-accounts-unused">
+          {accounts.map((account) => {
+            const name = account.pool === 'default' ? t.running.poolDefault : account.pool;
+            const shown = accountName(account, t);
+            return (
+              <li key={`${account.app}/${account.pool}`} className="run-account">
+                <div className="run-unused-line">
+                  <span className="run-account-name">
+                    <ProviderMark provider={PROVIDER_OF_APP[account.app] ?? account.app} size="sm" />
+                    <strong>{shown}</strong>
+                    {shown !== name && <span className="muted small mono" title={t.running.poolTitle(account.pool)}>{name}</span>}
+                  </span>
+                  <span className="muted small run-account-count">{account.tasks > 0 ? t.running.poolTasks(account.tasks) : ''}</span>
+                  <AccountUse accounts={[account]} name={shown} onChanged={onChanged} bare />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {open && <p className="muted small run-unused-hint">{t.running.accountUseHint}</p>}
+    </div>
+  );
+}
+
+/** What stands at the end of an account's line: the one thing about it that matters most right now. */
+function AccountState({ account, full }: { account: RunningPool; full: boolean }) {
+  const { t } = useI18n();
+  return account.out_of_quota_until !== undefined ? <Pill tone="danger">{t.running.accountOutUntil(formatTime(account.out_of_quota_until, t.dateLocale))}</Pill>
+    : account.resting_until !== undefined ? <Pill tone="warn">{t.running.accountResting(formatTime(account.resting_until, t.dateLocale))}</Pill>
+    : full ? <Pill tone="warn">{t.running.accountFull}</Pill>
+    : account.quota !== undefined ? <Pill tone={account.quota.left_percent <= 10 ? 'warn' : 'muted'}>{t.running.accountLeft(account.quota.left_percent)}</Pill>
+    : account.balance !== undefined ? <Pill tone="muted">{t.running.accountBalance(account.balance)}</Pill>
+    : account.own_limit ? <Pill tone="muted">{t.running.accountOwnLimit}</Pill>
+    : null;
+}
+
+/** One account that runs under several folders: said in one line, its folders behind "...". */
+function AccountGroup({ group, perAccount, onChanged }: { group: Account[]; perAccount: number | null; onChanged: () => void }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const first = group[0];
+  const shown = first.account ?? first.account_key ?? first.pool;
+  const tasks = first.account_tasks ?? group.reduce((sum, entry) => sum + entry.tasks, 0);
+  const full = group.every((entry) => entry.room === 0 && entry.resting_until === undefined && entry.out_of_quota_until === undefined);
+  const names = group.map((entry) => (entry.pool === 'default' ? t.running.poolDefault : entry.pool)).join(' · ');
+  const linked = [
+    first.plan,
+    first.quota !== undefined ? `${t.running.accountLeft(first.quota.left_percent)}${first.quota.resets_at ? ` · ${t.running.accountResets(formatFullTime(first.quota.resets_at, t.dateLocale))}` : ''}` : undefined,
+    first.balance !== undefined ? t.running.accountBalance(first.balance) : undefined,
+  ].filter((part): part is string => part !== undefined && part !== '');
+  return (
+    <li className={`run-account ${open ? 'is-open' : ''}`}>
+      <div className="run-account-line">
+        <span className="run-account-name">
+          <ProviderMark provider={PROVIDER_OF_APP[first.app] ?? first.app} size="sm" />
+          <strong>{shown}</strong>
+          {group.some((entry) => entry.pool === 'default') && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
+          <span className="muted small run-account-folders">{t.running.accountFolders(group.filter((entry) => entry.pool !== 'default').length)}</span>
+        </span>
+        <span className="muted small mono run-account-where" title={names}>{names}</span>
+        <span className={`small run-account-count ${full ? 'is-full' : ''}`}>{first.limit === null ? t.running.poolTasks(tasks) : t.running.poolTasksOf(tasks, first.limit)}</span>
+        <span className="run-account-state"><AccountState account={group.find((entry) => entry.out_of_quota_until !== undefined) ?? first} full={full} /></span>
+        <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(shown)} />
+      </div>
+      {open && linked.length > 0 && <p className="muted small run-account-linked">{linked.join(' · ')}</p>}
+      {open && <AccountUse accounts={group} name={shown} onChanged={onChanged} />}
+      {open && (
+        <ul className="run-accounts run-accounts-nested">
+          {group.map((entry) => <AccountRow key={entry.pool} account={entry} perAccount={perAccount} onChanged={onChanged} folder />)}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+function AccountRow({ account, perAccount, onChanged, folder = false }: { account: Account; perAccount: number | null; onChanged: () => void; folder?: boolean }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const name = account.pool === 'default' ? t.running.poolDefault : account.pool;
+  // Inside its account's group a folder goes by its own name.
+  const shown = folder ? (account.label ?? name) : accountName(account, t);
+  const out = account.out_of_quota_until !== undefined;
+  const full = account.room === 0 && account.resting_until === undefined && !out;
+  // What the multi-account tool says, in one line: who, which plan, how much is left and until when, and who shares it.
+  const linked = [
+    account.account,
+    account.plan,
+    account.quota !== undefined ? `${t.running.accountLeft(account.quota.left_percent)}${account.quota.resets_at ? ` · ${t.running.accountResets(formatFullTime(account.quota.resets_at, t.dateLocale))}` : ''}` : undefined,
+    account.balance !== undefined ? t.running.accountBalance(account.balance) : undefined,
+    account.shares_account_with !== undefined ? t.running.accountShared(account.shares_account_with.join(', ')) : undefined,
+  ].filter((part): part is string => part !== undefined && part !== '');
+  return (
+    <li className={`run-account ${open ? 'is-open' : ''}`}>
+      <div className="run-account-line">
+        <span className="run-account-name">
+          <ProviderMark provider={PROVIDER_OF_APP[account.app] ?? account.app} size="sm" />
+          <strong>{shown}</strong>
+          {account.pool === 'default' && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
+          {shown !== name && account.pool !== 'default' && <span className="muted small mono" title={t.running.poolTitle(account.pool)}>{name}</span>}
+        </span>
+        <span className="muted small mono run-account-where" title={account.workdir ?? account.home}>{account.workdir ?? account.home ?? account.note ?? ''}</span>
+        <span className={`small run-account-count ${full ? 'is-full' : ''}`}>{account.limit === null ? t.running.poolTasks(account.tasks) : t.running.poolTasksOf(account.tasks, account.limit)}</span>
+        <span className="run-account-state"><AccountState account={account} full={full} /></span>
+        <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(shown)} />
+      </div>
+      {open && !folder && linked.length > 0 && <p className="muted small run-account-linked">{linked.join(' · ')}</p>}
+      {open && <AccountUse accounts={[account]} name={shown} onChanged={onChanged} />}
+      {open && (
+        <AccountForm
+          account={account}
+          perAccount={perAccount}
+          onDone={() => {
+            setOpen(false);
+            onChanged();
+          }}
+        />
+      )}
+    </li>
+  );
+}
+
+/** The accounts tasks run under: what is in force for each, and what is written down about how it is started. */
+function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => void }) {
+  const { api, run } = useConsole();
+  const { t } = useI18n();
+  const [adding, setAdding] = useState(false);
+  // One row per account: folders that run under the same account are one, the usual account of each application first.
+  const everything: Account[][] = load.applications.map((entry) => entry.pools.map((pool) => ({ ...pool, app: entry.app, tool: entry.tool_accounts, main: entry.main_account ?? null })));
+  const accounts: Account[][] = everything.flatMap((pools) => byAccount(pools.filter((pool) => !pool.off)));
+  // Switched off: out of the list, in one folded line below it.
+  const unused: Account[] = everything.flatMap((pools) => pools.filter((pool) => pool.off));
+  return (
+    <section className="run-section">
+      <div className="run-section-head">
+        <h2>{t.running.accountsTitle} <span className="muted small">{accounts.length}</span></h2>
+        <div className="run-accounts-tools">
+          {load.accounts_adjusted && <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.restoreAccountPools(), t.running.accountsRestored).then(onChanged)}>{t.running.accountsRestore}</ActionButton>}
+          <span className="run-switch">
+            {t.running.agentsAdjust}
+            <Switch checked={load.accounts_adjustable} label={t.running.agentsAdjust} onChange={(next) => run(() => api.setAgentsAdjust(next), next ? t.running.agentsAdjustOn : t.running.agentsAdjustOff).then(onChanged)} />
+          </span>
+          <button type="button" className={`btn btn-quiet btn-icon ${adding ? 'is-open' : ''}`} aria-expanded={adding} aria-label={t.running.accountAdd} title={t.running.accountAdd} onClick={() => setAdding((value) => !value)}>
+            <Icon name="plus" size={16} />
+          </button>
+        </div>
+      </div>
+      {accounts.length === 0 ? (
+        unused.length === 0 && <p className="muted run-empty">{t.running.accountsEmpty}</p>
+      ) : (
+        <ul className="run-accounts">
+          {accounts.map((group) => group.length === 1
+            ? <AccountRow key={`${group[0].app}/${group[0].pool}`} account={group[0]} perAccount={load.per_account_limit} onChanged={onChanged} />
+            : <AccountGroup key={`${group[0].app}/${group[0].account_key}`} group={group} perAccount={load.per_account_limit} onChanged={onChanged} />)}
+        </ul>
+      )}
+      {unused.length > 0 && <Unused accounts={unused} onChanged={onChanged} />}
+      {adding && (
+        <div className="run-account-new">
+          <AccountForm
+            account={null}
+            perAccount={load.per_account_limit}
+            onDone={() => {
+              setAdding(false);
+              onChanged();
+            }}
+          />
+        </div>
+      )}
+      <p className="muted small run-note">
+        {t.running.accountsHint}
+        {load.link && (load.link.problem !== null
+          ? <span className="run-link-problem"> {t.running.linkProblem(SOURCE_NAME[load.link.source] ?? load.link.source, load.link.problem)}</span>
+          : load.link.accounts > 0 && <> {t.running.linkNote(SOURCE_NAME[load.link.source] ?? load.link.source, formatFullTime(load.link.read_at, t.dateLocale).split(' ').at(-1) ?? '')}</>)}
+      </p>
+    </section>
+  );
+}
+
+/** Who started a process, in a few words. */
+function OpenerChip({ process }: { process: RunningProcess }) {
+  const { t } = useI18n();
+  const opener = process.opener;
+  if (opener.type === 'window') {
+    const provider = opener.window?.provider ?? PROVIDER_OF_APP[opener.app ?? ''] ?? null;
+    return (
+      <span className="run-opener" title={t.running.openedByWindow(APP_NAME[opener.app ?? ''] ?? opener.app ?? '')}>
+        <ProviderMark provider={provider} size="sm" />
+        {opener.window ? <span className="mono">{opener.window.name}</span> : <span className="muted">{t.running.unregistered}</span>}
+      </span>
+    );
+  }
+  const label =
+    opener.type === 'agora' ? t.running.openerAgora
+    : opener.type === 'app' ? t.running.openerApp(opener.name ?? '')
+    : opener.type === 'terminal' ? t.running.openerTerminal(opener.name ?? '')
+    : opener.type === 'desktop' ? t.running.openerDesktop
+    : opener.type === 'process' ? t.running.openerProcess(APP_NAME[opener.app ?? ''] ?? opener.app ?? '', opener.pid ?? 0)
+    : t.running.openerUnknown(opener.name ?? '');
+  return <span className="run-opener run-opener-plain">{label}</span>;
+}
+
+function ProcessRow({ process, now }: { process: RunningProcess; now: number }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const activity = process.activity;
+  const age = process.started_at === null ? null : Math.max(0, Math.round((now - Date.parse(process.started_at)) / 1000));
+  const state =
+    activity.state === 'working' ? t.running.acWorking
+    : activity.state === 'new' ? t.running.acNew
+    : activity.state === 'waiting' ? t.running.acWaiting
+    : activity.state === 'quiet' ? t.running.acQuiet(t.running.duration(activity.quiet_seconds))
+    : t.running.acStalled(t.running.duration(activity.quiet_seconds));
+  return (
+    <li className={`run-row ${activity.state === 'stalled' ? 'is-stalled' : ''}`}>
+      <div className="run-line">
+        <span className="run-role">
+          <span className="tag">{t.running.role[process.role] ?? process.role}</span>
+          {process.pool !== null && <span className="tag run-pool" title={t.running.poolTitle(process.pool)}>{process.pool}</span>}
+          {process.model !== null && <span className="muted small mono run-model" title={process.model}>{process.model}</span>}
+        </span>
+        <span className="mono small run-cwd" title={process.cwd ?? undefined}>{process.cwd ?? t.running.cwdUnknown}</span>
+        <OpenerChip process={process} />
+        <Pill tone={ACTIVITY_TONE[activity.state] ?? 'muted'}>{state}</Pill>
+        <span className="muted small run-age">{age === null ? '—' : t.running.duration(age)}</span>
+        <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.detailsAria(process.pid)} />
+      </div>
+      {open && (
+        <dl className="facts run-facts">
+          <div><dt>{t.running.fPid}</dt><dd className="mono">{process.pid}</dd></div>
+          <div><dt>{t.running.fProgram}</dt><dd className="mono">{process.program}</dd></div>
+          <div><dt>{t.running.fStarted}</dt><dd>{formatFullTime(process.started_at, t.dateLocale)}</dd></div>
+          {process.window !== null && <div><dt>{t.running.fWindow}</dt><dd className="mono">{process.window.name}</dd></div>}
+          <div><dt>{t.running.fAccount}</dt><dd className="mono">{process.pool ?? t.running.poolDefault}</dd></div>
+          <div><dt>{t.running.fTree}</dt><dd>{activity.processes}</dd></div>
+          <div><dt>{t.running.fCpu}</dt><dd>{t.running.duration(activity.cpu_seconds)}</dd></div>
+          <div><dt>{t.running.fQuiet}</dt><dd>{t.running.duration(activity.quiet_seconds)}</dd></div>
+          <div className="run-facts-wide"><dt>{t.running.fFolder}</dt><dd className="mono wrap">{process.cwd ?? '—'}</dd></div>
+        </dl>
+      )}
+    </li>
+  );
+}
+
+export function RunningView() {
+  const { api } = useConsole();
+  const { t } = useI18n();
+  const [view, setView] = useState<Running | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [filter, setFilter] = useState<RoleFilter>('all');
+  const [now, setNow] = useState(Date.now());
+  const busy = useRef(false);
+  const [asked, setAsked] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    const read = () => {
+      if (busy.current || document.visibilityState === 'hidden') {
+        return;
+      }
+      busy.current = true;
+      api.running()
+        .then((next) => {
+          if (alive) {
+            setView(next);
+            setFailed(false);
+            setNow(Date.now());
+          }
+        }, () => alive && setFailed(true))
+        .finally(() => {
+          busy.current = false;
+        });
+    };
+    read();
+    const timer = window.setInterval(read, REFRESH_MS);
+    document.addEventListener('visibilitychange', read);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', read);
+    };
+  }, [api, asked]);
+
+  const processes = view?.processes ?? [];
+  const byApp = useMemo(() => {
+    const groups = new Map<string, RunningProcess[]>();
+    for (const entry of processes) {
+      groups.set(entry.app, [...(groups.get(entry.app) ?? []), entry]);
+    }
+    return groups;
+  }, [processes]);
+
+  if (view === null) {
+    return (
+      <main className="page sheet">
+        <div className="page-inner">
+          <header className="page-head">
+            <div>
+              <h1>{t.running.title}</h1>
+              <p>{failed ? t.running.failed : t.running.loading}</p>
+            </div>
+          </header>
+        </div>
+      </main>
+    );
+  }
+
+  // One card per connected application (its sessions taken together), and one for an
+  // application that runs here without being connected.
+  const merged = new Map<string, RunningSession>();
+  for (const session of view.sessions) {
+    const known = merged.get(session.agent_id);
+    merged.set(session.agent_id, known === undefined ? session : {
+      ...known,
+      last_seen_at: [known.last_seen_at, session.last_seen_at].filter((value): value is string => value !== null).sort().at(-1) ?? null,
+      // Out only when every session of the application is.
+      out_of_quota: known.out_of_quota !== null && session.out_of_quota !== null ? known.out_of_quota : null,
+      accounts_out_of_quota: [...(known.accounts_out_of_quota ?? []), ...(session.accounts_out_of_quota ?? [])],
+      recent_failure: known.recent_failure ?? session.recent_failure,
+      windows: { total: known.windows.total + session.windows.total, busy: known.windows.busy + session.windows.busy, watching: known.windows.watching + session.windows.watching, idle: known.windows.idle + session.windows.idle },
+    });
+  }
+  const connected = [...merged.values()];
+  const cards = [
+    ...connected.map((session) => ({ key: session.agent_id, session: session as RunningSession | undefined, app: APP_OF_PROVIDER[session.provider] as string | undefined, provider: session.provider, name: session.display_name })),
+    ...[...byApp.keys()].filter((app) => !connected.some((session) => APP_OF_PROVIDER[session.provider] === app)).map((app) => ({ key: app, session: undefined as RunningSession | undefined, app: app as string | undefined, provider: PROVIDER_OF_APP[app] ?? app, name: APP_NAME[app] ?? app })),
+  ];
+  const stalled = processes.filter((entry) => entry.activity.state === 'stalled').length;
+  const problems = connected.filter((session) => session.out_of_quota !== null || session.recent_failure !== null).length;
+  const windows = view.sessions.reduce((sum, session) => ({ total: sum.total + session.windows.total, busy: sum.busy + session.windows.busy }), { total: 0, busy: 0 });
+  const count = (role: string) => processes.filter((entry) => entry.role === role).length;
+  const shown = processes.filter((entry) => filter === 'all' || entry.role === filter);
+  const groups = [...new Set(shown.map((entry) => entry.app))].map((app) => ({
+    app,
+    rows: shown.filter((entry) => entry.app === app).sort((left, right) => (ACTIVITY_ORDER[left.activity.state] ?? 9) - (ACTIVITY_ORDER[right.activity.state] ?? 9) || (right.started_at ?? '').localeCompare(left.started_at ?? '')),
+  }));
+
+  return (
+    <main className="page sheet">
+      <div className="page-inner run">
+        <header className="page-head">
+          <div>
+            <h1>{t.running.title}</h1>
+            <p>{t.running.subtitle}</p>
+          </div>
+          <span className={`muted small run-fresh ${failed ? 'is-failed' : ''}`}>{failed ? t.running.failed : t.running.updated(formatFullTime(view.scanned_at, t.dateLocale).split(' ').at(-1) ?? '')}</span>
+        </header>
+
+        <section className="viz-tiles" aria-label={t.running.tilesAria}>
+          <div className={`viz-tile ${view.load.over_limit ? 'run-tile-alert' : ''}`}>
+            <span className="viz-tile-label">{t.running.tileTasks}</span>
+            <span className="viz-tile-value">{view.load.tasks.running}{view.load.tasks.limit !== null && <span className="run-of"> / {view.load.tasks.limit}</span>}</span>
+            <span className="muted small">{view.load.over_limit ? t.running.tasksOver : view.load.tasks.room === null ? t.running.tasksNoLimit : view.load.tasks.room === 0 ? t.running.tasksFull : t.running.tasksRoom(view.load.tasks.room)}</span>
+          </div>
+          <div className="viz-tile">
+            <span className="viz-tile-label">{t.running.tileWindows}</span>
+            <span className="viz-tile-value">{windows.busy}<span className="run-of"> / {windows.total}</span></span>
+            <span className="muted small">{t.running.tileWindowsDetail}</span>
+          </div>
+          <div className={`viz-tile ${stalled > 0 ? 'run-tile-alert' : ''}`}>
+            <span className="viz-tile-label">{t.running.tileStalled}</span>
+            <span className="viz-tile-value">{stalled}</span>
+            <span className="muted small">{t.running.tileStalledDetail}</span>
+          </div>
+          <div className={`viz-tile ${problems > 0 ? 'run-tile-alert' : ''}`}>
+            <span className="viz-tile-label">{t.running.tileProblems}</span>
+            <span className="viz-tile-value">{problems}</span>
+            <span className="muted small">{t.running.tileProblemsDetail}</span>
+          </div>
+        </section>
+
+        <Limits load={view.load} onChanged={() => setAsked((value) => value + 1)} />
+
+        <section className="run-section">
+          <h2>{t.running.appsTitle}</h2>
+          <ul className="run-apps">
+            {cards.map((card) => {
+              const own = card.app === undefined ? [] : (byApp.get(card.app) ?? []);
+              const pools = (view.load.applications.find((entry) => entry.app === card.app)?.pools ?? []).filter((pool) => !pool.off);
+              const state = standing(card.session, own, pools, now, t);
+              const quota = card.session?.out_of_quota ?? null;
+              const seen = card.session?.last_seen_at ?? null;
+              return (
+                <li key={card.key} className="run-app">
+                  <div className="run-app-head">
+                    <ProviderMark provider={card.provider} />
+                    <div>
+                      <strong>{card.name}</strong>
+                      <Pill tone={state.tone}>{state.label}</Pill>
+                    </div>
+                  </div>
+                  <dl className="run-app-facts">
+                    <div><dt>{t.running.appWindows}</dt><dd>{card.session === undefined ? '—' : t.running.appWindowsValue(card.session.windows.total, card.session.windows.busy)}</dd></div>
+                    <div><dt>{t.running.appProcesses}</dt><dd>{own.length === 0 ? t.running.none : t.running.appProcessesValue(own.length, own.filter((entry) => entry.activity.state === 'working').length)}</dd></div>
+                    {byAccount(pools).map((group) => {
+                      const pool = group.find((entry) => entry.out_of_quota_until !== undefined) ?? group[0];
+                      const tasks = pool.account_tasks ?? pool.tasks;
+                      return (
+                        <div key={pool.pool} className={pool.out_of_quota_until !== undefined ? 'run-pool-out' : group.every((entry) => entry.room === 0) ? 'run-pool-full' : ''}>
+                          <dt title={group.map((entry) => t.running.poolTitle(entry.pool)).join('\n')}>{group.length > 1 ? (pool.account ?? accountName(pool, t)) : accountName(pool, t)}</dt>
+                          <dd>
+                            {pool.out_of_quota_until !== undefined ? t.running.accountOut
+                              : pool.resting_until !== undefined ? t.running.accountResting(formatTime(pool.resting_until, t.dateLocale))
+                              : <>{pool.limit === null ? t.running.poolTasks(tasks) : t.running.poolTasksOf(tasks, pool.limit)}{pool.quota !== undefined && <span className="muted"> · {t.running.accountLeft(pool.quota.left_percent)}</span>}</>}
+                          </dd>
+                        </div>
+                      );
+                    })}
+                    <div><dt>{t.running.appSeen}</dt><dd>{card.session === undefined ? t.running.appNoSession : seen === null ? t.running.never : t.running.ago(t.running.duration(Math.max(0, Math.round((now - Date.parse(seen)) / 1000))))}</dd></div>
+                  </dl>
+                  {quota !== null && (
+                    <p className={`run-app-issue ${withRoom(pools).length > 0 ? 'is-partial' : ''}`}>
+                      <Icon name="alert" size={14} />
+                      {pools.length > 1
+                        ? t.running.issueQuotaAccount(quota.account === undefined || quota.account === 'default' ? t.running.poolDefault : quota.account, formatFullTime(quota.until, t.dateLocale), withRoom(pools).length)
+                        : t.running.issueQuota(formatFullTime(quota.until, t.dateLocale))}
+                    </p>
+                  )}
+                  {card.session?.recent_failure && (
+                    <p className="run-app-issue" title={card.session.recent_failure.detail}>
+                      <Icon name="alert" size={14} />
+                      {t.running.issueFailure(card.session.recent_failure.count, formatFullTime(card.session.recent_failure.at, t.dateLocale).split(' ').at(-1) ?? '')}
+                      <span className="run-app-issue-detail">{card.session.recent_failure.detail}</span>
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+
+        <Accounts load={view.load} onChanged={() => setAsked((value) => value + 1)} />
+
+        <section className="run-section">
+          <div className="run-section-head">
+            <h2>{t.running.processesTitle} <span className="muted small">{t.running.tileProcessesDetail(count('job'), count('session'), count('terminal'))}</span></h2>
+            <Segmented<RoleFilter>
+              size="sm"
+              label={t.running.filterAria}
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { id: 'all', label: t.running.filterAll(processes.length) },
+                { id: 'job', label: t.running.filterRole(t.running.role.job, count('job')) },
+                { id: 'session', label: t.running.filterRole(t.running.role.session, count('session')) },
+                { id: 'terminal', label: t.running.filterRole(t.running.role.terminal, count('terminal')) },
+              ]}
+            />
+          </div>
+          {!view.supported ? (
+            <p className="muted">{t.running.unsupported}</p>
+          ) : shown.length === 0 ? (
+            <p className="muted run-empty">{t.running.empty}</p>
+          ) : (
+            groups.map((group) => (
+              <div key={group.app} className="run-group">
+                <div className="run-group-head">
+                  <ProviderMark provider={PROVIDER_OF_APP[group.app] ?? group.app} size="sm" />
+                  <strong>{APP_NAME[group.app] ?? group.app}</strong>
+                  <span className="muted small">{group.rows.length}</span>
+                </div>
+                <div className="run-cols" aria-hidden="true">
+                  <span>{t.running.colKind}</span>
+                  <span>{t.running.colFolder}</span>
+                  <span>{t.running.colOpener}</span>
+                  <span>{t.running.colState}</span>
+                  <span>{t.running.colAge}</span>
+                  <span />
+                </div>
+                <ul className="run-list">
+                  {group.rows.map((entry) => (
+                    <ProcessRow key={`${entry.pid}-${entry.started_at}`} process={entry} now={now} />
+                  ))}
+                </ul>
+              </div>
+            ))
+          )}
+          <p className="muted small run-note">
+            {view.hidden.backend + view.hidden.helper + view.hidden.unreadable > 0 ? `${t.running.hidden(view.hidden.backend + view.hidden.helper + view.hidden.unreadable)} ` : ''}
+            {t.running.note}
+          </p>
+        </section>
+      </div>
+    </main>
+  );
+}

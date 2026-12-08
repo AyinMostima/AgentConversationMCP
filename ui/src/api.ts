@@ -293,6 +293,11 @@ export interface WindowInfo {
   title: string | null;
   /** Known from its client's own record only; woken when a message names it. */
   imported: boolean;
+  /** The account it runs under, when that is not its application's usual one. */
+  account?: string;
+  /** Set when the conversation switched the service off for itself: it takes no messages and is not woken. */
+  acm?: 'off';
+  off_since?: string;
 }
 
 export interface ClientHook {
@@ -351,6 +356,139 @@ export interface RoleEntry {
   default_role: string;
   default_substitutes: string[];
   customized: boolean;
+}
+
+/** A window as the running view names it: the conversation a process is, or the one that started it. */
+export interface RunningWindow {
+  window_id: string;
+  name: string;
+  state: 'idle' | 'busy' | 'watching';
+  display_name: string;
+  provider: string;
+}
+
+/** A command line at work on the machine the service runs on. */
+export interface RunningProcess {
+  pid: number;
+  /** claude, codex, antigravity, grok-build or cursor. */
+  app: string;
+  /** job: one task without a window; terminal: somebody types into it; session: a conversation of a desktop app. */
+  role: 'job' | 'terminal' | 'session';
+  program: string;
+  model: string | null;
+  cwd: string | null;
+  started_at: string | null;
+  readable: boolean;
+  /** The account it runs under: null for the application's default one, else an instance of a multi-account tool. */
+  pool: string | null;
+  window: RunningWindow | null;
+  /** Judged from the outside, by whether it and what it started moved between two looks. */
+  activity: { state: 'working' | 'new' | 'waiting' | 'quiet' | 'stalled'; quiet_seconds: number; watched_seconds: number; cpu_seconds: number; processes: number };
+  opener: { type: 'window' | 'process' | 'agora' | 'app' | 'terminal' | 'desktop' | 'unknown'; app?: string; name?: string; pid?: number; window?: RunningWindow | null };
+}
+
+/** How one connected application stands. */
+export interface RunningSession {
+  session_id: string;
+  label: string;
+  agent_id: string;
+  display_name: string;
+  provider: string;
+  last_seen_at: string | null;
+  linked: boolean;
+  /** Set when every account its conversations run under is out of quota; `account` names the first ("default" is the usual one). */
+  out_of_quota: { until: string; detail?: string; account?: string } | null;
+  /** The accounts that are out, also when others of the same application go on. */
+  accounts_out_of_quota?: { account: string; until: string }[];
+  recent_failure: { route: string; detail: string; at: string; count: number } | null;
+  windows: { total: number; busy: number; watching: number; idle: number };
+}
+
+/** Command-line tasks against what the operator allows; what a dispatching session is given as well. */
+export interface RunningLoad {
+  tasks: { running: number; limit: number | null; room: number | null };
+  per_account_limit: number | null;
+  over_limit: boolean;
+  /** Whether sessions may tune and describe single accounts, and whether any has a limit of its own or rests. */
+  accounts_adjustable: boolean;
+  accounts_adjusted: boolean;
+  applications: { app: string; tasks: number; conversations: number; terminals: number; possibly_stalled: number; out_of_quota_until: string | null; accounts_out_of_quota?: number; pools: RunningPool[]; tool_accounts?: ToolAccount[]; main_account?: string | null }[];
+  started_by: { window: string; tasks: number }[];
+  advice: string;
+  /** Where the names and quotas of single accounts come from (a multi-account tool on this computer); null when none is linked. */
+  link?: { source: string; read_at: string; accounts: number; fresh: boolean; problem: string | null } | null;
+}
+
+/** An account as the multi-account tool manages it: what the usual account of an application can be said to be. */
+export interface ToolAccount {
+  key: string;
+  account: string;
+  plan: string;
+  quota?: { left_percent: number; resets_at: string | null };
+  balance?: string;
+  /** The one the tool itself has selected for the application. */
+  current?: boolean;
+}
+
+/** One account of an application: its usual one ("default") or an instance of a multi-account tool. */
+export interface RunningPool {
+  pool: string;
+  tasks: number;
+  /** What is in force: its own limit, or the operator's number per account. Null is no limit. */
+  limit: number | null;
+  room: number | null;
+  own_limit?: boolean;
+  resting_until?: string;
+  /** Out of its vendor's quota until then: its client said so, or the multi-account tool reads nothing left. */
+  out_of_quota_until?: string;
+  /** From the multi-account tool: a shortened name of the account, its plan, the tightest quota window, a prepaid balance. */
+  account?: string;
+  plan?: string;
+  quota?: { left_percent: number; resets_at: string | null };
+  balance?: string;
+  /** The multi-account tool's key of the account: the same for every folder that runs under it. */
+  account_key?: string;
+  /** Switched off by the operator: it gets no task, and no session is told about it. */
+  off?: boolean;
+  /** Other folders that run under the same account, and the tasks of all of them together. */
+  shares_account_with?: string[];
+  account_tasks?: number;
+  label?: string;
+  note?: string;
+  /** The folder of its settings, how its command line is started, and the folder tasks are started from. */
+  home?: string;
+  launcher?: string;
+  workdir?: string;
+  changed_by?: string;
+  changed_at?: string;
+}
+
+/** What may be changed about an account; null takes a value away. */
+export interface AccountPoolChange {
+  app: string;
+  pool: string;
+  limit?: number | null;
+  rest_until?: string | null;
+  label?: string | null;
+  note?: string | null;
+  home?: string | null;
+  launcher?: string | null;
+  workdir?: string | null;
+  /** For the usual account ("default") only: which of the tool's accounts it is, by key. */
+  main_account?: string | null;
+  /** true takes the account out of use; false takes it back. */
+  off?: boolean;
+  forget?: boolean;
+}
+
+export interface RunningView {
+  supported: boolean;
+  scanned_at: string;
+  load: RunningLoad;
+  processes: RunningProcess[];
+  /** The applications' own servers and short-lived helpers: counted, not listed. */
+  hidden: { backend: number; helper: number; unreadable: number };
+  sessions: RunningSession[];
 }
 
 /** How the Colab Playground desktop app stands on the machine the service runs on (connectors/colab-playground). */
@@ -470,6 +608,8 @@ export interface Api {
   setRateExempt(sessionId: string, exempt: boolean): Promise<Session>;
   setUrgentDispatch(sessionId: string, enabled: boolean): Promise<Session>;
   renameWindow(windowId: string, name: string): Promise<{ window_id: string; name: string }>;
+  /** Switches the service on or off for one conversation, as that conversation can itself. */
+  switchWindow(windowId: string, on: boolean): Promise<{ window_id: string; acm: 'on' | 'off' }>;
   setAlerts(enabled: boolean): Promise<Bootstrap['settings']>;
   setSharedRules(text: string): Promise<Bootstrap['settings']>;
   setAvatarsEnabled(enabled: boolean): Promise<Bootstrap['settings']>;
@@ -518,6 +658,16 @@ export interface Api {
   setLimits(body: { message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number }): Promise<Bootstrap['settings']>;
   /** Asks the gateway (another port than the one this page is served from) to restart the service. */
   restartService(mcpUrl: string): Promise<void>;
+  /** What runs on the machine of the service: command lines at work, and how each application stands. */
+  running(): Promise<RunningView>;
+  /** How many command-line tasks may run at once, in all and under one account; 0 is no limit. */
+  setParallelLimits(total: number, perAccount: number): Promise<Bootstrap['settings']>;
+  /** Whether the sessions that dispatch work may tune and describe single accounts. */
+  setAgentsAdjust(allowed: boolean): Promise<Bootstrap['settings']>;
+  /** One account: its own limit, a rest, and what is written down about how it is started. */
+  setAccountPool(change: AccountPoolChange): Promise<RunningLoad>;
+  /** Every limit and rest of single accounts is taken away; what is written down stays. */
+  restoreAccountPools(): Promise<RunningLoad>;
   /** Asks the gateway how Colab Playground stands, or to open it. Only from the machine the service runs on. */
   colabPlayground(mcpUrl: string, open?: boolean): Promise<ColabPlaygroundStatus>;
 }
@@ -549,11 +699,17 @@ export function createApi(token: string): Api {
     setRateExempt: (id, exempt) => request('PUT', `/api/v1/sessions/${id}`, { rate_exempt: exempt }),
     setUrgentDispatch: (id, enabled) => request('PUT', `/api/v1/sessions/${id}`, { urgent_dispatch: enabled }),
     renameWindow: (id, name) => request('PUT', `/api/v1/windows/${id}`, { name }),
+    switchWindow: (id, on) => request('PUT', `/api/v1/windows/${id}`, { acm: on ? 'on' : 'off' }),
     setAlerts: (enabled) => request('PUT', '/api/v1/settings', { alerts_enabled: enabled }),
     setSharedRules: (text) => request('PUT', '/api/v1/settings', { shared_rules: text }),
     setAvatarsEnabled: (enabled) => request('PUT', '/api/v1/settings', { avatars_enabled: enabled }),
     setOperatorName: (name) => request('PUT', '/api/v1/settings', { operator_name: name }),
     renameAgent: (id, name) => request('PUT', `/api/v1/agents/${id}`, { display_name: name }),
+    running: () => request('GET', '/api/v1/running'),
+    setParallelLimits: (total, perAccount) => request('PUT', '/api/v1/settings', { parallel_limit_total: total, parallel_limit_per_pool: perAccount }),
+    setAgentsAdjust: (allowed) => request('PUT', '/api/v1/settings', { parallel_agents_adjust: allowed }),
+    setAccountPool: (change) => request('PUT', '/api/v1/running/pools', change),
+    restoreAccountPools: () => request('DELETE', '/api/v1/running/pools'),
     setRoles: (agents) => request('PUT', '/api/v1/roles', { agents }),
     restoreRoles: () => request('DELETE', '/api/v1/roles'),
     uploadAvatar: async (slot, file) => {

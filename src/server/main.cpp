@@ -468,6 +468,17 @@ private:
         }
 
         const std::string& resource = path[2];
+        // One account of an application: its own limit, a rest, a label; or everything back as it was.
+        if (path.size() == 4 && resource == "running" && is(3, "pools") && method == drogon::Put) {
+            return ok(service_.admin("set_pool", "", parse_body(request)));
+        }
+        if (path.size() == 4 && resource == "running" && is(3, "pools") && method == drogon::Delete) {
+            return ok(service_.admin("restore_pools", "", json::object()));
+        }
+        // Gateway: what a multi-account tool on this computer says about the accounts behind its folders.
+        if (path.size() == 4 && resource == "running" && is(3, "accounts") && method == drogon::Post) {
+            return ok(service_.admin("link_accounts", "", parse_body(request)));
+        }
         if (path.size() == 3) {
             if (resource == "bootstrap" && method == drogon::Get) {
                 json state = service_.admin("bootstrap", "", json::object());
@@ -507,6 +518,10 @@ private:
                 return ok(service_.admin("set_settings", "", parse_body(request)));
             }
             // What each agent is usually used for: read, change some, or put the defaults back.
+            // What runs on this computer for the applications: command lines at work, windows per session.
+            if (resource == "running" && method == drogon::Get) {
+                return ok(service_.admin("running", "", json::object()));
+            }
             if (resource == "roles" && method == drogon::Get) {
                 return ok(service_.admin("roles", "", json::object()));
             }

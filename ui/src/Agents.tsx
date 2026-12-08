@@ -272,6 +272,13 @@ function WindowLine({ window: entry }: { window: WindowInfo }) {
         </button>
       )}
       <Pill tone={WINDOW_TONE[entry.state] ?? 'muted'}>{t.agents.windowState[entry.state] ?? entry.state}</Pill>
+      {entry.account !== undefined && <span className="tag mono window-account" title={t.agents.windowAccount(entry.account)}>{entry.account}</span>}
+      {entry.acm === 'off' && (
+        <>
+          <span className="tag window-off" title={t.agents.windowOffHint(formatTime(entry.off_since ?? entry.last_active_at))}>{t.agents.windowOff}</span>
+          <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.switchWindow(entry.window_id, true), t.agents.windowOnToast(entry.name))}>{t.agents.windowOn}</ActionButton>
+        </>
+      )}
       {entry.imported && <span className="muted small" title={t.agents.windowImportedHint}>{t.agents.windowImported}</span>}
       {entry.title !== null && entry.title !== entry.name && <span className="muted small window-title" title={entry.title}>{entry.title}</span>}
       <span className="muted small">{formatTime(entry.last_active_at)}</span>

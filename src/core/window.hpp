@@ -105,6 +105,22 @@ public:
     // Operator: {name} for any window.
     json admin_rename(std::string_view window_id, const json& args);
 
+    // The service is on for every conversation of a connected application. One conversation
+    // may switch it off for itself, when the person in it wants to work without it: it is
+    // then shown nothing others write, is not woken and cannot be named in to_windows, and
+    // what is written to its session waits. It switches it on again the same way (the
+    // switch_acm tool, or a line of a prompt that the hook understands); the operator can too.
+    // Since when a window is switched off; nothing while it is on.
+    std::optional<std::string> off_since(std::string_view window_id);
+    // Switches a window off or on. Says whether that changed anything. `by` is who did it:
+    // "tool", "prompt" or "operator". Must be called inside the caller's open transaction.
+    bool switch_acm(std::string_view window_id, bool on, std::string_view by);
+    // Operator: {acm: "on" | "off"} for any window.
+    json admin_switch(std::string_view window_id, const json& args);
+    // What a conversation is told when it switched, and when it starts again while off.
+    static std::string switched_notice(std::string_view name, bool on);
+    static std::string off_reminder(std::string_view name, std::string_view since);
+
     // Live windows named by `handles` (names or window ids) within a project.
     // Fails UNKNOWN_WINDOW and lists the names that exist.
     std::vector<Window> lookup(std::string_view project_id, const std::vector<std::string>& handles);
@@ -117,6 +133,16 @@ public:
     std::int64_t count_of_session(std::string_view session_id);
     // Which client application a window belongs to (codex, claude, antigravity, ...); empty when unknown.
     std::string client_of(std::string_view window_id);
+
+    // An application may run under several accounts at once (a multi-account tool starts
+    // further instances of it, each pointed at a folder of its own). The hooks of a
+    // conversation say which folder that is; nothing, "" or "default" is the usual account.
+    void note_account(std::string_view window_id, const std::optional<std::string>& pool);
+    // The application and the account of a window ("" is the usual account).
+    std::pair<std::string, std::string> account_of(std::string_view window_id);
+    // The accounts the conversations of a session run under: those in use, or, when none
+    // is, whatever is known of the session.
+    std::vector<std::pair<std::string, std::string>> accounts_of_session(std::string_view session_id);
 
     // Operator view of one window.
     json view(std::string_view window_id);

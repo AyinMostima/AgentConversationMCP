@@ -24,6 +24,7 @@ ControlService::ControlService(const std::filesystem::path& data_dir, Clock cloc
       windows_(database_, events_, clock),
       operator_(database_, events_, clock),
       roles_(database_, events_, clock),
+      pools_(database_, events_, clock),
       clock_(clock) {
     identity_.expire_stale_pairings();
     // Whatever tunnel a previous run had is gone with that run.
@@ -39,7 +40,8 @@ const std::vector<std::string>& ControlService::agent_tools() {
         "get_inbox",        "acknowledge_message", "list_tasks",    "create_task",
         "update_task",      "propose_conversation", "report_progress", "publish_artifact",
         "get_artifact",     "direct_message",   "bot_request",      "bot_requests",
-        "bot_pull",         "bot_respond",      "name_window",      "compact_conversation"};
+        "bot_pull",         "bot_respond",      "name_window",      "compact_conversation",
+        "running_load",     "set_account_pool", "switch_acm"};
     return names;
 }
 
@@ -85,8 +87,13 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
         });
     }
     const Window* window = known ? &*known : nullptr;
-    const json window_view = window != nullptr ? json{{"window_id", window->window_id}, {"name", window->name}}
-                                               : json(nullptr);
+    json window_view = window != nullptr ? json{{"window_id", window->window_id}, {"name", window->name}} : json(nullptr);
+    // Whether this conversation switched the service off for itself.
+    const std::optional<std::string> off_since = window != nullptr ? windows_.off_since(window->window_id) : std::nullopt;
+    if (off_since) {
+        window_view["acm"] = "off";
+        window_view["off_since"] = *off_since;
+    }
     if (tool == "get_session") {
         json view = identity_.describe(session);
         const bool active = session.status == "active";
@@ -102,6 +109,27 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
     identity_.require_active(session);
     if (tool == "compact_conversation") {
         return compact(&session, args, window != nullptr ? window->name : session.label);
+    }
+    if (tool == "running_load") {
+        json load = load_view();
+        // One account in full: everything that is written down about how it is started.
+        if (args.contains("app") && !args.at("app").is_null()) {
+            const std::string app = require_string(args, "app", 32);
+            const std::string pool = optional_string(args, "pool", AccountPools::kMaxNameBytes).value_or("default");
+            if (!AccountPools::known_app(app)) {
+                fail("INVALID_ARGUMENT", "app must be one of claude, codex, antigravity, grok-build, cursor");
+            }
+            const auto record = pools_.find(app, pool);
+            // An account the operator took out of use is told like one nobody knows.
+            load["account"] = record && !record->off ? AccountPools::view_of(*record) : json{{"app", app}, {"pool", pool}, {"on_record", false}};
+        }
+        return load;
+    }
+    if (tool == "set_account_pool") {
+        if (text_setting(database_, "parallel_agents_adjust").value_or("1") != "1") {
+            fail("POOLS_LOCKED", "the operator has switched off changes to account pools by sessions; they are made at the console");
+        }
+        return change_pool(args, window != nullptr ? window->name : session.label, true);
     }
     if (tool == "name_window") {
         if (window == nullptr) {
@@ -146,7 +174,33 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
     if (tool == "get_conversation") {
         return conversations_.get_for_session(session, require_string(args, "conversation_id", 96));
     }
+    if (tool == "switch_acm") {
+        if (window == nullptr) {
+            fail("WINDOW_UNKNOWN",
+                 "this client does not tell which of its conversations a call comes from, so there is no conversation to switch");
+        }
+        if (!args.contains("on") || !args.at("on").is_boolean()) {
+            fail("INVALID_ARGUMENT", "on must be true or false");
+        }
+        const bool on = args.at("on").get<bool>();
+        const bool changed = database_.transaction([&] { return windows_.switch_acm(window->window_id, on, "tool"); });
+        return {{"acm", on ? "on" : "off"},
+                {"changed", changed},
+                {"window", {{"window_id", window->window_id}, {"name", window->name}}},
+                {"note", on ? "AGORA is on for this conversation. Call check_in to see what was written meanwhile."
+                            : "AGORA is off for this conversation: it is shown nothing others write, is not woken and cannot be "
+                              "named in to_windows; what is written to it waits. Do not call check_in until the user wants it "
+                              "on again (switch_acm with on true, or a prompt line \"acm on\")."}};
+    }
     if (tool == "check_in") {
+        // Off for this conversation: nothing of what others wrote, only that it is so.
+        if (off_since) {
+            return {{"acm", "off"},
+                    {"off_since", *off_since},
+                    {"window", window_view},
+                    {"note", "AGORA is switched off for this conversation, so nothing is listed. Do not call check_in again "
+                             "until the user wants it on: switch_acm with on true."}};
+        }
         return check_in(session, args, window);
     }
     if (tool == "read_messages") {
@@ -256,6 +310,17 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
     if (operation == "roles") {
         return roles_.view();
     }
+    if (operation == "running") {
+        return running_view();
+    }
+    if (operation == "set_pool") {
+        return change_pool(args, "operator", false);
+    }
+    if (operation == "restore_pools") {
+        database_.transaction([&] { pools_.restore("operator"); });
+        load_at_ = {};
+        return load_view();
+    }
     if (operation == "set_roles") {
         return roles_.update(args);
     }
@@ -361,7 +426,28 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         limits.duplicate_window_seconds =
             optional_integer(args, "duplicate_window_seconds", limits.duplicate_window_seconds, 0, 86400);
         limits.urgent_per_hour = optional_integer(args, "urgent_per_hour", limits.urgent_per_hour, 0, 100000);
+        // How many command-line tasks may run at once, in all and per account; 0 is no limit.
+        const auto parallel_total = optional_integer(args, "parallel_limit_total", 0, 1000);
+        const auto parallel_per_pool = optional_integer(args, "parallel_limit_per_pool", 0, 1000);
         database_.transaction([&] {
+            if (parallel_total || parallel_per_pool) {
+                if (parallel_total) {
+                    store_text_setting(database_, "parallel_limit_total", std::to_string(*parallel_total));
+                }
+                if (parallel_per_pool) {
+                    store_text_setting(database_, "parallel_limit_per_pool", std::to_string(*parallel_per_pool));
+                }
+                load_at_ = {};
+                events_.append("settings.changed", {}, "parallel_limits",
+                               {{"parallel_limit_total", parallel_total ? json(*parallel_total) : json(nullptr)},
+                                {"parallel_limit_per_pool", parallel_per_pool ? json(*parallel_per_pool) : json(nullptr)}});
+            }
+            // Whether the sessions that dispatch work may tune single accounts (limit, rest, label).
+            if (args.contains("parallel_agents_adjust")) {
+                store_text_setting(database_, "parallel_agents_adjust", args.at("parallel_agents_adjust").get<bool>() ? "1" : "0");
+                load_at_ = {};
+                events_.append("settings.changed", {}, "parallel_limits", {{"parallel_agents_adjust", args.at("parallel_agents_adjust")}});
+            }
             if (args.contains("open_mode") && open_mode(database_) != args.at("open_mode").get<bool>()) {
                 set_open_mode(database_, args.at("open_mode").get<bool>());
                 events_.append("settings.changed", {}, "open_mode", {{"open_mode", args.at("open_mode")}});
@@ -562,6 +648,10 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         return wake_.report(args);
     }
     if (operation == "rename_window") {
+        // The same address switches the service off or on for that conversation.
+        if (args.is_object() && args.contains("acm")) {
+            return windows_.admin_switch(target_id, args);
+        }
         return windows_.admin_rename(target_id, args);
     }
     if (operation == "import_windows") {
@@ -596,7 +686,50 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         return compact(nullptr, with_target, "the operator");
     }
     if (operation == "delivery_claim") {
-        return delivery_.claim(args);
+        json claimed = delivery_.claim(args, accounts_off());
+        // A conversation under another account is started with its application pointed at that account's folder.
+        for (auto& job : claimed.at("jobs")) {
+            if (job.at("account").is_string()) {
+                const auto record = pools_.find(job.at("client").get<std::string>(), job.at("account").get<std::string>());
+                job["home"] = record && !record->home.empty() ? json(record->home) : json(nullptr);
+            }
+        }
+        return claimed;
+    }
+    if (operation == "link_accounts") {
+        json state = database_.transaction([&] { return pools_.link(args); });
+        // An account the tool reads as empty is out of quota until its window starts anew, like
+        // one whose client said so; one the tool reads as filled again is not. What a client
+        // itself said stays as it is.
+        const std::string now = to_rfc3339(clock_());
+        const std::string source = args.value("source", std::string());
+        const json marks = delivery_.limits();
+        for (const auto& [app, pool, known] : pools_.linked_all()) {
+            const std::string key = Delivery::limit_key(app, pool);
+            const bool empty = known.left && *known.left <= 0 && known.resets_at > now;
+            const bool marked = marks.contains(key);
+            const bool ours = marked && marks.at(key).value("source", std::string()) == source;
+            if (empty && (!marked || (ours && marks.at(key).value("until", std::string()) != known.resets_at))) {
+                delivery_.set_limit({{"client", app},
+                                     {"pool", pool},
+                                     {"until", known.resets_at},
+                                     {"detail", "read by the multi-account tool: no quota left"},
+                                     {"source", source}});
+            } else if (!empty && ours) {
+                delivery_.set_limit({{"client", app}, {"pool", pool}});
+            }
+        }
+        // An account the tool no longer speaks of keeps no mark of the tool's.
+        for (const auto& [key, mark] : marks.items()) {
+            const std::size_t slash = key.find('/');
+            const std::string app = key.substr(0, slash);
+            const std::string pool = slash == std::string::npos ? std::string("default") : key.substr(slash + 1);
+            if (mark.value("source", std::string()) == source && !pools_.linked(app, pool)) {
+                delivery_.set_limit({{"client", app}, {"pool", pool}});
+            }
+        }
+        load_at_ = {};
+        return state;
     }
     if (operation == "delivery_report") {
         return delivery_.report(args);
@@ -605,6 +738,8 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         return delivery_.turn_ended(args);
     }
     if (operation == "delivery_limit") {
+        // The load tells which account is out: it is read anew.
+        load_at_ = {};
         return json{{"client_limits", delivery_.set_limit(args)}};
     }
     if (operation == "approve_bot_request" || operation == "reject_bot_request") {
@@ -868,28 +1003,59 @@ json ControlService::compact(const Session* session, const json& args, const std
     return result;
 }
 
-json ControlService::quota_of_session(std::string_view session_id, const json& active_limits) {
-    Statement clients = database_.query("SELECT DISTINCT client FROM windows WHERE session_id = ? AND client <> ''", session_id);
-    while (clients.step()) {
-        const std::string client = clients.text(0);
-        if (active_limits.contains(client)) {
-            json limit = active_limits.at(client);
-            limit["client"] = client;
-            return limit;
+std::set<std::string> ControlService::accounts_off() {
+    std::set<std::string> off;
+    for (const AccountPools::Pool& pool : pools_.all()) {
+        if (pool.off) {
+            off.insert(Delivery::limit_key(pool.app, pool.pool));
         }
     }
-    return nullptr;
+    return off;
+}
+
+ControlService::QuotaState ControlService::quota_state(std::string_view session_id, const json& active_limits) {
+    QuotaState state;
+    if (active_limits.empty()) {
+        return state;
+    }
+    const auto accounts = windows_.accounts_of_session(session_id);
+    const std::set<std::string> off = accounts_off();
+    bool all = false;
+    bool first = true;
+    for (const auto& [client, pool] : accounts) {
+        const std::string key = Delivery::limit_key(client, pool);
+        // An account that is out of use says nothing about the session, one way or the other.
+        if (off.contains(key)) {
+            continue;
+        }
+        if (first) {
+            all = true;
+            first = false;
+        }
+        if (!active_limits.contains(key)) {
+            all = false;
+            continue;
+        }
+        const std::string account = pool.empty() ? std::string("default") : pool;
+        state.accounts.push_back({{"account", account}, {"until", active_limits.at(key).value("until", std::string())}});
+        if (state.out.is_null()) {
+            state.out = active_limits.at(key);
+            state.out["client"] = client;
+            state.out["account"] = account;
+        }
+    }
+    if (!all) {
+        state.out = nullptr;
+    }
+    return state;
+}
+
+json ControlService::quota_of_session(std::string_view session_id, const json& active_limits) {
+    return quota_state(session_id, active_limits).out;
 }
 
 void ControlService::refuse_out_of_quota(const std::vector<std::string>& sessions, const std::vector<Window>& targets) {
-    std::vector<std::string> named = sessions;
-    if (!targets.empty()) {
-        named.clear();
-        for (const auto& target : targets) {
-            named.push_back(target.session_id);
-        }
-    }
-    if (named.empty()) {
+    if (sessions.empty() && targets.empty()) {
         return;
     }
     const json active_limits = delivery_.limits();
@@ -897,19 +1063,37 @@ void ControlService::refuse_out_of_quota(const std::vector<std::string>& session
         return;
     }
     json first;
-    for (const auto& id : named) {
-        json limit = quota_of_session(id, active_limits);
-        if (limit.is_null()) {
-            return;
+    if (!targets.empty()) {
+        // Named conversations: each runs under one account of its application.
+        for (const auto& target : targets) {
+            const auto [client, pool] = windows_.account_of(target.window_id);
+            const std::string key = Delivery::limit_key(client, pool);
+            if (client.empty() || !active_limits.contains(key) || pools_.is_off(client, pool)) {
+                return;
+            }
+            if (first.is_null()) {
+                first = active_limits.at(key);
+                first["client"] = client;
+                first["account"] = pool.empty() ? std::string("default") : pool;
+                first["session_id"] = target.session_id;
+            }
         }
-        if (first.is_null()) {
-            first = std::move(limit);
-            first["session_id"] = id;
+    } else {
+        for (const auto& id : sessions) {
+            json limit = quota_of_session(id, active_limits);
+            if (limit.is_null()) {
+                return;
+            }
+            if (first.is_null()) {
+                first = std::move(limit);
+                first["session_id"] = id;
+            }
         }
     }
     fail("CLIENT_OUT_OF_QUOTA",
          std::format("{} quota is exhausted until {}; targeted messages are paused until reset. Route this work to "
-                     "another active session (see out_of_quota in project_sessions).",
+                     "another active session (see out_of_quota in project_sessions), or to a conversation of it "
+                     "that runs under another account.",
                      first.value("client", std::string("target client")), first.value("until", std::string())),
          first);
 }
@@ -917,18 +1101,54 @@ void ControlService::refuse_out_of_quota(const std::vector<std::string>& session
 json ControlService::roster(const Session& session, const Window* window, bool all_windows) {
     json sessions = conversations_.roster(session);
     const json active_limits = delivery_.limits();
+    const std::set<std::string> off = accounts_off();
     for (auto& entry : sessions) {
         // The single conversations of that application, each addressable by its name. The
         // most recently used ones by default: a full list of dozens costs every reader.
         const std::string id = entry.at("session_id").get<std::string>();
         entry["windows"] = windows_.of_session(id, window, all_windows ? 40 : Windows::kRosterWindows);
-        if (!active_limits.empty()) {
-            for (const auto& listed : entry.at("windows")) {
-                const std::string client = windows_.client_of(listed.at("window_id").get<std::string>());
-                if (!client.empty() && active_limits.contains(client)) {
-                    entry["out_of_quota"] = active_limits.at(client);
-                    break;
+        // An account the operator took out of use is not named to anybody.
+        if (!off.empty()) {
+            for (auto& listed : entry.at("windows")) {
+                if (!listed.contains("account")) {
+                    continue;
                 }
+                const auto [client, pool] = windows_.account_of(listed.at("window_id").get<std::string>());
+                if (off.contains(Delivery::limit_key(client, pool))) {
+                    listed.erase("account");
+                }
+            }
+        }
+        if (!active_limits.empty()) {
+            QuotaState quota = quota_state(id, active_limits);
+            if (!quota.out.is_null()) {
+                // Other accounts of the application that still take command-line tasks (running_load
+                // tells how each is started).
+                json with_room = json::array();
+                for (const auto& application : load_.is_object() ? load_.at("applications") : json::array()) {
+                    if (application.at("app") != quota.out.at("client")) {
+                        continue;
+                    }
+                    for (const auto& pool : application.at("pools")) {
+                        const bool room = pool.at("room").is_null() || pool.at("room").get<std::int64_t>() > 0;
+                        if (room && !pool.contains("out_of_quota_until") && with_room.size() < 4) {
+                            with_room.push_back(pool.at("pool"));
+                        }
+                    }
+                }
+                if (!with_room.empty()) {
+                    quota.out["accounts_with_room"] = std::move(with_room);
+                }
+                entry["out_of_quota"] = std::move(quota.out);
+            } else if (!quota.accounts.empty()) {
+                // Some of its conversations run under an account that is out; the others go on.
+                for (auto& listed : entry.at("windows")) {
+                    const auto [client, pool] = windows_.account_of(listed.at("window_id").get<std::string>());
+                    if (!client.empty() && active_limits.contains(Delivery::limit_key(client, pool)) && !off.contains(Delivery::limit_key(client, pool))) {
+                        listed["out_of_quota"] = true;
+                    }
+                }
+                entry["accounts_out_of_quota"] = std::move(quota.accounts);
             }
         }
         const std::int64_t more = windows_.count_of_session(id) - static_cast<std::int64_t>(entry.at("windows").size());
@@ -1104,6 +1324,9 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
                                         {"updated_at", text_setting(database_, "shared_rules_at").value_or("")}}
                                  : json(nullptr)},
             {"unacknowledged", messages_.pending_count(session)},
+            // Said only when it matters: the command-line tasks on this computer have reached
+            // what the operator allows, so a session that dispatches work starts no more for now.
+            {"load_warning", load_warning()},
             {"bot_results", bot_news.at("results")},
             {"bot_requests_waiting_for_you", bot_news.at("waiting_for_you")},
             {"conversations", conversations},
@@ -1152,6 +1375,481 @@ json ControlService::custom_avatars() {
     return found;
 }
 
+json ControlService::running_view() {
+    const auto now = clock_();
+    // The window a conversation of a client is, by the id the client gives it.
+    const auto window_of = [&](std::string_view client_session) -> json {
+        if (client_session.empty()) {
+            return nullptr;
+        }
+        Statement row = database_.query(
+            "SELECT w.window_id, w.name, w.event, w.seen_at, w.watch_seen_at, a.display_name, a.provider FROM windows w "
+            "JOIN agent_sessions s ON s.session_id = w.session_id JOIN agents a ON a.agent_id = s.agent_id "
+            "WHERE w.client_session = ? ORDER BY w.seen_at DESC LIMIT 1",
+            client_session);
+        if (!row.step()) {
+            return nullptr;
+        }
+        return {{"window_id", row.text(0)},
+                {"name", row.text(1)},
+                {"state", windows_.state_of(row.text(2), row.text(3), row.optional_text(4))},
+                {"display_name", row.text(5)},
+                {"provider", row.text(6)}};
+    };
+    json processes = json::array();
+    std::int64_t backends = 0;
+    std::int64_t helpers = 0;
+    std::int64_t unreadable = 0;
+    for (const RunningProcess& found : scan_processes()) {
+        const ProcessRecord& process = found.process;
+        // A process whose command line may not be read cannot be told a task from a server:
+        // it is counted, and nothing is guessed about it.
+        if (!process.readable) {
+            unreadable += 1;
+            continue;
+        }
+        if (!found.kind.listed()) {
+            (found.kind.role == "backend" ? backends : helpers) += 1;
+            continue;
+        }
+        json opener = {{"type", found.opener.type}};
+        if (!found.opener.app.empty()) {
+            opener["app"] = found.opener.app;
+        }
+        if (!found.opener.name.empty()) {
+            opener["name"] = found.opener.name;
+        }
+        if (found.opener.pid != 0) {
+            opener["pid"] = found.opener.pid;
+        }
+        if (found.opener.type == "window") {
+            // The conversation that started it, by the name it has here; null when it never registered.
+            opener["window"] = window_of(found.opener.client_session);
+        }
+        // A folder named on the command line is where the work is; else where the process stands.
+        const std::optional<std::string> folder = !found.kind.workdir.empty() ? std::optional(found.kind.workdir) : process.cwd;
+        // The conversation this process itself is, when its command line names one that registered here.
+        const json own_window = window_of(found.kind.client_session);
+        // A task should be at work as long as it runs; a conversation only while its turn does.
+        const bool expected = found.kind.role == "job" || (own_window.is_object() && own_window.at("state") == "busy");
+        const Activity progress = activity_.note(process.pid, process.started_at, found.cpu_ticks, found.io_bytes, found.tree, expected, now);
+        if (found.kind.role == "job") {
+            pools_.seen(found.kind.app, found.pool, account_home(found.kind.app, process.marks));
+        }
+        processes.push_back({{"pid", process.pid},
+                             {"app", found.kind.app},
+                             {"role", found.kind.role},
+                             {"program", process.program},
+                             {"model", found.kind.model.empty() ? json(nullptr) : json(found.kind.model)},
+                             {"cwd", folder ? json(*folder) : json(nullptr)},
+                             {"started_at", process.started_at ? json(to_rfc3339(*process.started_at)) : json(nullptr)},
+                             {"readable", process.readable},
+                             // The account it runs under: null for the application's default one, else the
+                             // name of the instance a multi-account tool gave it.
+                             {"pool", found.pool.empty() ? json(nullptr) : json(found.pool)},
+                             {"window", own_window},
+                             // Judged from the outside, by whether it and what it started used the
+                             // processor or moved data between two looks.
+                             {"activity",
+                              {{"state", progress.state},
+                               {"quiet_seconds", progress.quiet_seconds},
+                               {"watched_seconds", progress.watched_seconds},
+                               {"cpu_seconds", found.cpu_ticks / 10'000'000},
+                               {"processes", found.tree}}},
+                             {"opener", std::move(opener)}});
+    }
+    activity_.sweep(now);
+    const json limits = delivery_.limits();
+    const std::string hour_ago = to_rfc3339(now - std::chrono::hours(1));
+    // Windows per connected session: how many there are and how many are at work.
+    json sessions = json::array();
+    Statement rows = database_.query(
+        "SELECT s.session_id, s.label, a.agent_id, a.display_name, a.provider, s.last_seen_at, s.linked FROM agent_sessions s "
+        "JOIN agents a ON a.agent_id = s.agent_id WHERE s.status = 'active' ORDER BY a.created_at, a.agent_id, s.label");
+    while (rows.step()) {
+        std::int64_t busy = 0;
+        std::int64_t watching = 0;
+        std::int64_t idle = 0;
+        Statement windows = database_.query(
+            "SELECT event, seen_at, watch_seen_at FROM windows WHERE session_id = ? AND seen_at > ? AND addressable = 1",
+            rows.text(0), to_rfc3339(now - std::chrono::seconds(Windows::kLiveSeconds)));
+        while (windows.step()) {
+            const std::string state = windows_.state_of(windows.text(0), windows.text(1), windows.optional_text(2));
+            (state == "busy" ? busy : state == "watching" ? watching : idle) += 1;
+        }
+        // Used up its vendor's quota: every account its conversations run under, or some of them.
+        QuotaState quota = quota_state(rows.text(0), limits);
+        // What went wrong lately when the service tried to reach it: the last failure of the past hour, and how many there were.
+        json failure = nullptr;
+        Statement failed = database_.query(
+            "SELECT route, detail, created_at, (SELECT COUNT(*) FROM deliveries WHERE session_id = ?1 AND status = 'failed' AND created_at > ?2) "
+            "FROM deliveries WHERE session_id = ?1 AND status = 'failed' AND created_at > ?2 ORDER BY delivery_id DESC LIMIT 1",
+            rows.text(0), hour_ago);
+        if (failed.step()) {
+            const std::string detail = failed.optional_text(1).value_or("");
+            failure = {{"route", failed.text(0)}, {"detail", detail.substr(0, 300)}, {"at", failed.text(2)}, {"count", failed.integer(3)}};
+        }
+        sessions.push_back({{"session_id", rows.text(0)},
+                            {"label", rows.text(1)},
+                            {"agent_id", rows.text(2)},
+                            {"display_name", rows.text(3)},
+                            {"provider", rows.text(4)},
+                            // When it last spoke to the service (a tool call or a hook of any of its conversations).
+                            {"last_seen_at", rows.optional_text(5) ? json(*rows.optional_text(5)) : json(nullptr)},
+                            {"linked", rows.integer(6) != 0},
+                            {"out_of_quota", std::move(quota.out)},
+                            {"accounts_out_of_quota", std::move(quota.accounts)},
+                            {"recent_failure", std::move(failure)},
+                            {"windows", {{"total", busy + watching + idle}, {"busy", busy}, {"watching", watching}, {"idle", idle}}}});
+    }
+    json load = load_of(processes, sessions, true);
+    load["scanned_at"] = to_rfc3339(now);
+    load_ = load_of(processes, sessions, false);
+    load_["scanned_at"] = to_rfc3339(now);
+    load_at_ = now;
+    return {{"supported", process_scan_supported()},
+            {"scanned_at", to_rfc3339(now)},
+            {"load", std::move(load)},
+            {"processes", std::move(processes)},
+            // The applications' own servers and short-lived helpers: counted, not listed.
+            {"hidden", {{"backend", backends}, {"helper", helpers}, {"unreadable", unreadable}}},
+            {"sessions", std::move(sessions)}};
+}
+
+json ControlService::load_view() {
+    // The look refreshes what sessions are told (load_); its own answer is the operator's.
+    if (!load_.is_object() || clock_() - load_at_ >= std::chrono::seconds(kLoadSeconds)) {
+        running_view();
+    }
+    return load_;
+}
+
+json ControlService::change_pool(const json& args, std::string_view by, bool by_session) {
+    if (by_session && args.is_object() && args.contains("main_account")) {
+        fail("INVALID_ARGUMENT", "which account the usual one is, is the operator's to say");
+    }
+    if (by_session && args.is_object()) {
+        if (args.contains("off")) {
+            fail("INVALID_ARGUMENT", "whether an account is in use is the operator's to say");
+        }
+        // An account that is out of use is not a session's to write about, or to tune.
+        if (args.contains("app") && args.at("app").is_string() &&
+            pools_.is_off(args.at("app").get<std::string>(), args.contains("pool") && args.at("pool").is_string() ? args.at("pool").get<std::string>() : std::string())) {
+            fail("ACCOUNT_OFF", "this account is not in use: the operator took it out of use. Start nothing under it; running_load lists the accounts that take tasks.");
+        }
+    }
+    const std::int64_t total = settings_view().at("parallel_limit_total").get<std::int64_t>();
+    const std::int64_t ceiling = by_session && total != 0 ? total : AccountPools::kMaxLimit;
+    const AccountPools::Pool changed = database_.transaction([&] { return pools_.change(args, by, ceiling); });
+    load_at_ = {};
+    json load = load_view();
+    load["account"] = AccountPools::view_of(changed);
+    return load;
+}
+
+json ControlService::load_warning() {
+    if (!process_scan_supported()) {
+        return nullptr;
+    }
+    const json load = load_view();
+    const json& tasks = load.at("tasks");
+    const bool full = tasks.at("limit").is_number() && tasks.at("running").get<std::int64_t>() >= tasks.at("limit").get<std::int64_t>();
+    if (!full && !load.at("over_limit").get<bool>()) {
+        return nullptr;
+    }
+    return std::format("{} command-line task(s) run on this computer; the operator allows {} in all and {} per account. Start no "
+                       "further codex, grok, agy or cursor-agent task until some have finished; running_load has the numbers.",
+                       tasks.at("running").get<std::int64_t>(), tasks.at("limit").is_number() ? std::to_string(tasks.at("limit").get<std::int64_t>()) : "any number",
+                       load.at("per_account_limit").is_number() ? std::to_string(load.at("per_account_limit").get<std::int64_t>()) : "any number");
+}
+
+json ControlService::load_of(const json& processes, const json& sessions, bool everything) {
+    const json settings = settings_view();
+    const std::int64_t total_limit = settings.at("parallel_limit_total").get<std::int64_t>();
+    const std::int64_t pool_limit = settings.at("parallel_limit_per_pool").get<std::int64_t>();
+    const auto room = [](std::int64_t limit, std::int64_t running) -> json {
+        return limit == 0 ? json(nullptr) : json(std::max<std::int64_t>(0, limit - running));
+    };
+    // Tasks are what is counted against the limits: command lines that work without a window.
+    struct Tally {
+        std::int64_t tasks = 0;
+        std::int64_t conversations = 0;
+        std::int64_t terminals = 0;
+        std::int64_t stalled = 0;
+        std::map<std::string, std::int64_t> pools;  // "default" is the usual account
+    };
+    // What is on record about single accounts: listed also when nothing runs under them.
+    const std::vector<AccountPools::Pool> records = pools_.all();
+    bool adjusted = false;
+    std::size_t detail_bytes = 0;
+    std::map<std::string, Tally> applications;
+    std::map<std::string, std::int64_t> starters;
+    std::int64_t tasks = 0;
+    for (const auto& process : processes) {
+        Tally& tally = applications[process.at("app").get<std::string>()];
+        const std::string role = process.at("role").get<std::string>();
+        (role == "job" ? tally.tasks : role == "session" ? tally.conversations : tally.terminals) += 1;
+        if (process.at("activity").at("state") == "stalled") {
+            tally.stalled += 1;
+        }
+        if (role != "job") {
+            continue;
+        }
+        tasks += 1;
+        tally.pools[process.at("pool").is_string() ? process.at("pool").get<std::string>() : std::string("default")] += 1;
+        const json& opener = process.at("opener");
+        starters[opener.at("type") == "window" && opener.contains("window") && opener.at("window").is_object()
+                     ? opener.at("window").at("name").get<std::string>()
+                     : opener.at("type").get<std::string>() == "window" ? std::string("a conversation that is not registered")
+                                                                         : "(" + opener.at("type").get<std::string>() + ")"] += 1;
+    }
+    static_cast<void>(sessions);
+    for (const AccountPools::Pool& record : records) {
+        applications[record.app].pools[record.pool] += 0;
+        adjusted = adjusted || record.tuned();
+    }
+    // An account that is out of quota is listed, also when nothing runs under it.
+    const json limits = delivery_.limits();
+    for (const auto& [key, mark] : limits.items()) {
+        const std::size_t slash = key.find('/');
+        const std::string app = key.substr(0, slash);
+        if (AccountPools::known_app(app)) {
+            applications[app].pools[slash == std::string::npos ? std::string("default") : key.substr(slash + 1)] += 0;
+        }
+    }
+    for (auto& [app, tally] : applications) {
+        if (pools_.spoken_for(app)) {
+            tally.pools["default"] += 0;
+        }
+    }
+    const std::string now = to_rfc3339(clock_());
+    bool over = total_limit != 0 && tasks > total_limit;
+    bool full = total_limit != 0 && tasks >= total_limit;
+    bool some_out = false;
+    json listed = json::array();
+    for (const auto& [app, tally] : applications) {
+        struct Line {
+            std::string pool;
+            std::int64_t count = 0;
+            std::int64_t limit = 0;
+            const AccountPools::Pool* record = nullptr;
+            std::optional<AccountPools::Linked> link;
+            // Until when it is out of quota: its client said so, or the multi-account tool reads nothing left.
+            std::string out_until;
+            // Taken out of use by the operator: told to nobody else, and takes no task.
+            bool off = false;
+        };
+        std::vector<Line> lines;
+        for (const auto& [pool, count] : tally.pools) {
+            Line line;
+            line.pool = pool;
+            line.count = count;
+            const auto record = std::ranges::find_if(records, [&](const AccountPools::Pool& entry) { return entry.app == app && entry.pool == pool; });
+            line.record = record == records.end() ? nullptr : &*record;
+            // Its own limit when it was given one, else the operator's number per account.
+            line.limit = line.record != nullptr && line.record->limit ? *line.record->limit : pool_limit;
+            line.off = line.record != nullptr && line.record->off;
+            const std::string key = Delivery::limit_key(app, pool);
+            if (limits.contains(key)) {
+                line.out_until = limits.at(key).value("until", std::string());
+            }
+            line.link = pools_.linked(app, pool);
+            // Where a multi-account tool says which accounts there are, a folder it does not
+            // manage is listed only while tasks run under it or when somebody wrote about it.
+            if (!line.link && pool != "default" && count == 0 && pools_.spoken_for(app) &&
+                (line.record == nullptr || line.record->changed_by.empty()) && line.out_until.empty()) {
+                continue;
+            }
+            if (line.link && line.link->left && *line.link->left <= 0 && line.link->resets_at > now && line.link->resets_at > line.out_until) {
+                line.out_until = line.link->resets_at;
+            }
+            lines.push_back(std::move(line));
+        }
+        // Folders that run under the same account share its quota and its limit.
+        struct Shared {
+            std::int64_t tasks = 0;
+            std::string out_until;
+        };
+        std::map<std::string, Shared> shared;
+        for (const Line& line : lines) {
+            if (line.link && !line.link->key.empty()) {
+                Shared& group = shared[line.link->key];
+                group.tasks += line.count;
+                group.out_until = std::max(group.out_until, line.out_until);
+            }
+        }
+        json pools = json::array();
+        std::size_t out = 0;
+        std::size_t in_use = 0;
+        std::string earliest;
+        for (Line& line : lines) {
+            // Out of use: its tasks still count for the account they run under, but only the operator is told of it.
+            if (line.off && !everything) {
+                continue;
+            }
+            std::int64_t counted = line.count;
+            json siblings = json::array();
+            if (line.link && !line.link->key.empty()) {
+                const Shared& group = shared.at(line.link->key);
+                counted = group.tasks;
+                line.out_until = std::max(line.out_until, group.out_until);
+                for (const Line& other : lines) {
+                    if (&other != &line && other.link && other.link->key == line.link->key && (everything || !other.off)) {
+                        siblings.push_back(other.pool);
+                    }
+                }
+            }
+            if (line.off) {
+                json entry = {{"pool", line.pool},
+                              {"tasks", line.count},
+                              {"limit", line.limit == 0 ? json(nullptr) : json(line.limit)},
+                              {"room", 0},
+                              {"off", true}};
+                if (line.link) {
+                    if (!line.link->account.empty()) {
+                        entry["account"] = line.link->account;
+                    }
+                    if (!line.link->key.empty()) {
+                        entry["account_key"] = line.link->key;
+                    }
+                }
+                if (!line.record->label.empty()) {
+                    entry["label"] = line.record->label;
+                }
+                if (!line.record->changed_by.empty()) {
+                    entry["changed_by"] = line.record->changed_by;
+                    entry["changed_at"] = line.record->changed_at;
+                }
+                pools.push_back(std::move(entry));
+                continue;
+            }
+            in_use += 1;
+            const bool known = line.record != nullptr;
+            const bool resting = known && !line.record->rest_until.empty();
+            const bool is_out = !line.out_until.empty();
+            over = over || (line.limit != 0 && counted > line.limit);
+            json entry = {{"pool", line.pool},
+                          {"tasks", line.count},
+                          {"limit", line.limit == 0 ? json(nullptr) : json(line.limit)},
+                          // An account that rests or is out of quota takes no task, whatever its limit.
+                          {"room", resting || is_out ? json(0) : room(line.limit, counted)}};
+            if (is_out) {
+                entry["out_of_quota_until"] = line.out_until;
+                out += 1;
+                some_out = true;
+                earliest = earliest.empty() ? line.out_until : std::min(earliest, line.out_until);
+            }
+            if (!siblings.empty()) {
+                // The same account under another folder: its tasks count here too.
+                entry["shares_account_with"] = std::move(siblings);
+                entry["account_tasks"] = counted;
+            }
+            if (line.link) {
+                // What the multi-account tool says about it.
+                if (!line.link->account.empty()) {
+                    entry["account"] = line.link->account;
+                }
+                if (!line.link->key.empty()) {
+                    entry["account_key"] = line.link->key;
+                }
+                if (!line.link->plan.empty()) {
+                    entry["plan"] = line.link->plan;
+                }
+                if (line.link->left) {
+                    entry["quota"] = {{"left_percent", *line.link->left},
+                                      {"resets_at", line.link->resets_at.empty() ? json(nullptr) : json(line.link->resets_at)}};
+                }
+                if (!line.link->balance.empty()) {
+                    entry["balance"] = line.link->balance;
+                }
+            }
+            if (known) {
+                const AccountPools::Pool* record = line.record;
+                if (record->limit) {
+                    entry["own_limit"] = true;
+                }
+                if (resting) {
+                    entry["resting_until"] = record->rest_until;
+                }
+                if (!record->label.empty()) {
+                    entry["label"] = record->label;
+                }
+                // What is written down about how it is used and started.
+                json details = json::object();
+                for (const auto& [field, text] : {std::pair{"note", &record->note},
+                                                  std::pair{"home", &record->home},
+                                                  std::pair{"launcher", &record->launcher},
+                                                  std::pair{"workdir", &record->workdir}}) {
+                    if (!text->empty()) {
+                        details[field] = *text;
+                    }
+                }
+                if (!details.empty()) {
+                    const std::size_t bytes = details.dump().size();
+                    if (everything || detail_bytes + bytes <= kLoadDetailBytes) {
+                        detail_bytes += bytes;
+                        entry.update(details);
+                    } else {
+                        // Too much for one answer: running_load with app and pool tells this account in full.
+                        entry["more"] = true;
+                    }
+                }
+                if (everything && !record->changed_by.empty()) {
+                    entry["changed_by"] = record->changed_by;
+                    entry["changed_at"] = record->changed_at;
+                }
+            }
+            pools.push_back(std::move(entry));
+        }
+        listed.push_back({{"app", app},
+                          {"tasks", tally.tasks},
+                          {"conversations", tally.conversations},
+                          {"terminals", tally.terminals},
+                          {"possibly_stalled", tally.stalled},
+                          // Only when every account of the application is out: until the first of them is back.
+                          {"out_of_quota_until", in_use != 0 && out == in_use ? json(earliest) : json(nullptr)},
+                          {"accounts_out_of_quota", out},
+                          {"pools", std::move(pools)}});
+        // For the operator: the accounts the multi-account tool manages, to say which the usual one is.
+        if (everything) {
+            if (json known = pools_.known_accounts(app); !known.empty()) {
+                const auto usual = pools_.find(app, "default");
+                listed.back()["tool_accounts"] = std::move(known);
+                listed.back()["main_account"] = usual && !usual->main.empty() ? json(usual->main) : json(nullptr);
+            }
+        }
+    }
+    json started_by = json::array();
+    for (const auto& [name, count] : starters) {
+        started_by.push_back({{"window", name}, {"tasks", count}});
+    }
+    std::string advice = total_limit == 0 && pool_limit == 0
+                             ? "No limit is set. Keep an eye on each account's own quota."
+                             : over   ? "More tasks run than the operator allows. Start none until enough have finished."
+                               : full ? "The limit is reached. Start a task only after one has finished."
+                                      : "There is room. Before each start, check that the account you start under has room too "
+                                        "and does not rest.";
+    if (some_out) {
+        advice += " An account listed with out_of_quota_until takes no task before then: start under one that has room.";
+    }
+    const bool adjustable = settings.at("parallel_agents_adjust").get<bool>();
+    json load = {{"tasks", {{"running", tasks}, {"limit", total_limit == 0 ? json(nullptr) : json(total_limit)}, {"room", room(total_limit, tasks)}}},
+            // Under one account of one application (the default one, or an instance of a multi-account tool).
+            {"per_account_limit", pool_limit == 0 ? json(nullptr) : json(pool_limit)},
+            {"over_limit", over},
+            // Whether a session may tune a single account (set_account_pool), and whether any is tuned now.
+            {"accounts_adjustable", adjustable},
+            {"accounts_adjusted", adjusted},
+            {"applications", std::move(listed)},
+            {"started_by", std::move(started_by)},
+            {"advice", std::move(advice)}};
+    // Where the names and quotas of single accounts come from, for the operator.
+    if (everything) {
+        load["link"] = pools_.link_state();
+    }
+    return load;
+}
+
 json ControlService::settings_view() {
     const MessageLimits limits = message_limits(database_);
     return {{"open_mode", open_mode(database_)},
@@ -1169,7 +1867,12 @@ json ControlService::settings_view() {
             {"operator_name", text_setting(database_, "operator_name").value_or("")},
             // Whether sessions may compact conversations (digest, keep, drop) by themselves.
             {"agent_compact", text_setting(database_, "agent_compact").value_or("1") == "1"},
-            {"grok_bot_id", text_setting(database_, "grok_bot_id").value_or("")}};
+            {"grok_bot_id", text_setting(database_, "grok_bot_id").value_or("")},
+            // How many command-line tasks may run at once: in all, and under one account. 0 is no limit.
+            {"parallel_limit_total", std::stoll(text_setting(database_, "parallel_limit_total").value_or(std::to_string(kDefaultParallelTotal)))},
+            {"parallel_limit_per_pool", std::stoll(text_setting(database_, "parallel_limit_per_pool").value_or(std::to_string(kDefaultParallelPerPool)))},
+            // Whether sessions may tune single accounts within these limits.
+            {"parallel_agents_adjust", text_setting(database_, "parallel_agents_adjust").value_or("1") == "1"}};
 }
 
 // The name the tunnel asks for when the operator gave none: this installation's own, once made and kept.

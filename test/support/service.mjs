@@ -13,6 +13,10 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 // this variable). Nothing they start may take that conversation for its own.
 delete process.env.CLAUDE_CODE_SESSION_ID;
 delete process.env.ACM_CLIENT_SESSION;
+// Nor the account folder a multi-account tool may have pointed that conversation at.
+for (const variable of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'CURSOR_CONFIG_DIR']) {
+  delete process.env[variable];
+}
 // No test starts a real client on this machine: the command lines of Codex and
 // Antigravity are replaced by stand-ins where a test is about idle delivery.
 process.env.ACM_DISPATCH_BUILTIN = 'off';

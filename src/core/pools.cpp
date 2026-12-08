@@ -1,0 +1,576 @@
+#include "pools.hpp"
+
+#include "settings.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <format>
+
+namespace acm {
+
+namespace {
+
+constexpr std::string_view kPrefix = "pool.";
+constexpr std::array<std::string_view, 5> kApps = {"claude", "codex", "antigravity", "grok-build", "cursor"};
+
+std::string key_of(std::string_view app, std::string_view pool) {
+    return std::format("{}{}.{}", kPrefix, app, pool);
+}
+
+bool one_line(std::string_view text) {
+    return std::ranges::none_of(text, [](unsigned char letter) { return letter < 0x20 || letter == 0x7f; });
+}
+
+// A folder name, or "default": short, and nothing that is not printable.
+bool valid_name(std::string_view name) {
+    return !name.empty() && name.size() <= AccountPools::kMaxNameBytes && one_line(name);
+}
+
+// 2026-12-08T16:12:00Z, with or without a fraction of a second.
+bool looks_like_time(std::string_view text) {
+    if (text.size() < 20 || text.size() > 30 || text.back() != 'Z') {
+        return false;
+    }
+    static constexpr std::string_view shape = "dddd-dd-ddTdd:dd:dd";
+    for (std::size_t index = 0; index < shape.size(); ++index) {
+        const char wanted = shape[index];
+        const char found = text[index];
+        if (wanted == 'd' ? std::isdigit(static_cast<unsigned char>(found)) == 0 : found != wanted) {
+            return false;
+        }
+    }
+    const std::string_view rest = text.substr(shape.size(), text.size() - shape.size() - 1);
+    return rest.empty() ||
+           (rest.size() >= 2 && rest.front() == '.' &&
+            std::ranges::all_of(rest.substr(1), [](unsigned char letter) { return std::isdigit(letter) != 0; }));
+}
+
+// The texts of a record: the name they are stored and told under, where they are kept, and how long they may be.
+struct TextField {
+    const char* name;
+    std::string AccountPools::Pool::* member;
+    std::size_t max_bytes;
+};
+constexpr std::array<TextField, 5> kTexts = {{{"label", &AccountPools::Pool::label, AccountPools::kMaxLabelBytes},
+                                              {"note", &AccountPools::Pool::note, AccountPools::kMaxNoteBytes},
+                                              {"home", &AccountPools::Pool::home, AccountPools::kMaxPathBytes},
+                                              {"launcher", &AccountPools::Pool::launcher, AccountPools::kMaxPathBytes},
+                                              {"workdir", &AccountPools::Pool::workdir, AccountPools::kMaxPathBytes}}};
+
+// The same time as the service writes times, with thousandths of a second: texts in this
+// form compare as the times they are.
+std::string normal_time(std::string_view text) {
+    std::string digits(text.size() > 21 ? text.substr(20, text.size() - 21) : std::string_view());
+    digits.resize(3, '0');
+    return std::format("{}.{}Z", text.substr(0, 19), digits);
+}
+
+AccountPools::Pool parse(std::string_view key, const std::string& stored) {
+    AccountPools::Pool pool;
+    const std::string_view rest = key.substr(kPrefix.size());
+    const std::size_t dot = rest.find('.');
+    pool.app = std::string(rest.substr(0, dot));
+    pool.pool = dot == std::string_view::npos ? std::string("default") : std::string(rest.substr(dot + 1));
+    const json value = json::parse(stored, nullptr, false);
+    if (!value.is_object()) {
+        return pool;
+    }
+    if (value.contains("limit") && value.at("limit").is_number_integer()) {
+        pool.limit = value.at("limit").get<std::int64_t>();
+    }
+    const auto text = [&](const char* field) {
+        return value.contains(field) && value.at(field).is_string() ? value.at(field).get<std::string>() : std::string();
+    };
+    pool.rest_until = text("rest_until");
+    for (const TextField& field : kTexts) {
+        pool.*field.member = text(field.name);
+    }
+    pool.main = text("main");
+    pool.off = value.contains("off") && value.at("off").is_boolean() && value.at("off").get<bool>();
+    pool.changed_by = text("by");
+    pool.changed_at = text("at");
+    return pool;
+}
+
+// A text that may be named, taken away with null or "", or left alone.
+std::optional<std::string> named_text(const json& args, const char* field, std::size_t max_bytes) {
+    if (!args.contains(field)) {
+        return std::nullopt;
+    }
+    const json& value = args.at(field);
+    if (value.is_null()) {
+        return std::string();
+    }
+    if (!value.is_string() || value.get<std::string>().size() > max_bytes) {
+        fail("INVALID_ARGUMENT", std::format("{} must be a text of at most {} bytes, or null to take it away", field, max_bytes));
+    }
+    const std::string text = value.get<std::string>();
+    if (!one_line(text)) {
+        fail("INVALID_ARGUMENT", std::format("{} must be one line", field));
+    }
+    return text;
+}
+
+}  // namespace
+
+bool AccountPools::known_app(std::string_view app) {
+    return std::ranges::find(kApps, app) != kApps.end();
+}
+
+json AccountPools::view_of(const Pool& pool) {
+    json view = {{"app", pool.app}, {"pool", pool.pool}};
+    if (pool.limit) {
+        view["limit"] = *pool.limit;
+    }
+    if (!pool.rest_until.empty()) {
+        view["resting_until"] = pool.rest_until;
+    }
+    for (const TextField& field : kTexts) {
+        if (!(pool.*field.member).empty()) {
+            view[field.name] = pool.*field.member;
+        }
+    }
+    if (!pool.main.empty()) {
+        view["main_account"] = pool.main;
+    }
+    if (pool.off) {
+        view["off"] = true;
+    }
+    if (!pool.changed_by.empty()) {
+        view["changed_by"] = pool.changed_by;
+        view["changed_at"] = pool.changed_at;
+    }
+    return view;
+}
+
+void AccountPools::load() {
+    if (loaded_) {
+        return;
+    }
+    Statement rows = database_.query("SELECT key FROM settings WHERE key LIKE 'pool.%' ORDER BY key");
+    while (rows.step()) {
+        known_.insert(rows.text(0));
+    }
+    loaded_ = true;
+}
+
+std::vector<AccountPools::Pool> AccountPools::all() {
+    const std::string now = to_rfc3339(clock_());
+    std::vector<Pool> pools;
+    Statement rows = database_.query("SELECT key, value FROM settings WHERE key LIKE 'pool.%' ORDER BY key LIMIT ?",
+                                     static_cast<std::int64_t>(kMaxPools));
+    while (rows.step()) {
+        Pool pool = parse(rows.text(0), rows.text(1));
+        if (!known_app(pool.app) || !valid_name(pool.pool)) {
+            continue;
+        }
+        if (!pool.rest_until.empty() && pool.rest_until <= now) {
+            pool.rest_until.clear();
+        }
+        pools.push_back(std::move(pool));
+    }
+    return pools;
+}
+
+bool AccountPools::is_off(std::string_view app, std::string_view pool) {
+    const auto record = find(app, pool.empty() ? std::string_view("default") : pool);
+    return record && record->off;
+}
+
+std::optional<AccountPools::Pool> AccountPools::find(std::string_view app, std::string_view pool) {
+    if (!known_app(app) || !valid_name(pool)) {
+        return std::nullopt;
+    }
+    const std::string key = key_of(app, pool);
+    const auto stored = text_setting(database_, key);
+    if (!stored) {
+        return std::nullopt;
+    }
+    Pool found = parse(key, *stored);
+    if (!found.rest_until.empty() && found.rest_until <= to_rfc3339(clock_())) {
+        found.rest_until.clear();
+    }
+    return found;
+}
+
+void AccountPools::store(const Pool& pool) {
+    json value = json::object();
+    if (pool.limit) {
+        value["limit"] = *pool.limit;
+    }
+    if (!pool.rest_until.empty()) {
+        value["rest_until"] = pool.rest_until;
+    }
+    for (const TextField& field : kTexts) {
+        if (!(pool.*field.member).empty()) {
+            value[field.name] = pool.*field.member;
+        }
+    }
+    if (!pool.main.empty()) {
+        value["main"] = pool.main;
+    }
+    if (pool.off) {
+        value["off"] = true;
+    }
+    if (!pool.changed_by.empty()) {
+        value["by"] = pool.changed_by;
+        value["at"] = pool.changed_at;
+    }
+    const std::string key = key_of(pool.app, pool.pool);
+    store_text_setting(database_, key, value.dump());
+    known_.insert(key);
+}
+
+void AccountPools::seen(std::string_view app, std::string_view pool, std::string_view home) {
+    if (pool.empty() || pool == "default" || !known_app(app) || !valid_name(pool)) {
+        return;
+    }
+    load();
+    const std::string key = key_of(app, pool);
+    if (known_.contains(key) || known_.size() >= kMaxPools) {
+        return;
+    }
+    // Where a multi-account tool says which accounts there are, only those are kept.
+    if (spoken_for(app) && !linked_.contains(key)) {
+        return;
+    }
+    Pool fresh;
+    fresh.app = std::string(app);
+    fresh.pool = std::string(pool);
+    // Where its settings are: what whoever starts the next task under it has to point the application at.
+    if (!home.empty() && home.size() <= kMaxPathBytes && one_line(home)) {
+        fresh.home = std::string(home);
+    }
+    store(fresh);
+}
+
+AccountPools::Pool AccountPools::change(const json& args, std::string_view by, std::int64_t ceiling) {
+    if (!args.is_object() || !args.contains("app") || !args.at("app").is_string() || !known_app(args.at("app").get<std::string>())) {
+        fail("INVALID_ARGUMENT", "app must be one of claude, codex, antigravity, grok-build, cursor");
+    }
+    Pool pool;
+    pool.app = args.at("app").get<std::string>();
+    pool.pool = "default";
+    if (args.contains("pool") && !args.at("pool").is_null()) {
+        if (!args.at("pool").is_string() || !valid_name(args.at("pool").get<std::string>())) {
+            fail("INVALID_ARGUMENT", std::format("pool must be the name of an account, 1 to {} bytes, or \"default\"", kMaxNameBytes));
+        }
+        pool.pool = args.at("pool").get<std::string>();
+    }
+    load();
+    const std::string key = key_of(pool.app, pool.pool);
+    const auto stored = text_setting(database_, key);
+    if (stored) {
+        pool = parse(key, *stored);
+    }
+    const std::string now = to_rfc3339(clock_());
+    if (!pool.rest_until.empty() && pool.rest_until <= now) {
+        pool.rest_until.clear();
+    }
+    // An account that is gone: nothing is kept of it. It is remembered again once a task runs under it.
+    if (args.contains("forget") && args.at("forget").is_boolean() && args.at("forget").get<bool>()) {
+        if (stored) {
+            erase_setting(database_, key);
+            known_.erase(key);
+            events_.append("settings.changed", {}, "account_pool",
+                           {{"app", pool.app}, {"pool", pool.pool}, {"forgotten", true}, {"by", std::string(by)}});
+        }
+        Pool gone;
+        gone.app = pool.app;
+        gone.pool = pool.pool;
+        return gone;
+    }
+    json changed = json::array();
+    if (args.contains("limit")) {
+        changed.push_back("limit");
+        const json& limit = args.at("limit");
+        const std::int64_t highest = std::clamp<std::int64_t>(ceiling, 1, kMaxLimit);
+        if (limit.is_null()) {
+            pool.limit.reset();
+        } else if (limit.is_number_integer() && limit.get<std::int64_t>() >= 1 && limit.get<std::int64_t>() <= highest) {
+            pool.limit = limit.get<std::int64_t>();
+        } else {
+            fail("INVALID_ARGUMENT",
+                 std::format("limit must be between 1 and {} (no account takes more than all tasks together), or null to follow "
+                             "the number per account again; rest_until is for an account that should get no task",
+                             highest),
+                 {{"highest", highest}});
+        }
+    }
+    if (args.contains("rest_until")) {
+        changed.push_back("rest_until");
+        const json& until = args.at("rest_until");
+        if (until.is_null() || (until.is_string() && until.get<std::string>().empty())) {
+            pool.rest_until.clear();
+        } else {
+            const std::string latest = to_rfc3339(clock_() + std::chrono::hours(kMaxRestHours));
+            const std::string wanted = until.is_string() && looks_like_time(until.get<std::string>()) ? normal_time(until.get<std::string>()) : std::string();
+            if (wanted.empty() || wanted <= now || wanted > latest) {
+                fail("INVALID_ARGUMENT",
+                     std::format("rest_until must be a time in UTC like 2026-12-09T07:30:00Z, after now ({}) and at most {} days "
+                                 "ahead, or null to end the rest",
+                                 now, kMaxRestHours / 24),
+                     {{"now", now}, {"latest", latest}});
+            }
+            pool.rest_until = wanted;
+        }
+    }
+    for (const TextField& field : kTexts) {
+        if (const auto text = named_text(args, field.name, field.max_bytes)) {
+            changed.push_back(field.name);
+            pool.*field.member = *text;
+        }
+    }
+    if (args.contains("main_account")) {
+        if (pool.pool != "default") {
+            fail("INVALID_ARGUMENT", "main_account says which account the usual one (pool \"default\") is; a folder's account is the multi-account tool's to say");
+        }
+        const auto key = named_text(args, "main_account", 16);
+        changed.push_back("main_account");
+        pool.main = key.value_or("");
+    }
+    if (args.contains("off")) {
+        const json& off = args.at("off");
+        if (!off.is_null() && !off.is_boolean()) {
+            fail("INVALID_ARGUMENT", "off must be true (the account is taken out of use) or false");
+        }
+        changed.push_back("off");
+        pool.off = off.is_boolean() && off.get<bool>();
+    }
+    if (changed.empty()) {
+        fail("INVALID_ARGUMENT", "name what to change: limit, rest_until, label, note, home, launcher, workdir, main_account, off, or forget");
+    }
+    if (!stored && !known_.contains(key) && known_.size() >= kMaxPools) {
+        fail("TOO_MANY_POOLS", std::format("{} accounts are on record already; forget one that is gone first", kMaxPools));
+    }
+    pool.changed_by = std::string(by);
+    pool.changed_at = now;
+    store(pool);
+    // What changed is said by name; the folders themselves stay out of the log.
+    events_.append("settings.changed", {}, "account_pool",
+                   {{"app", pool.app},
+                    {"pool", pool.pool},
+                    {"changed", std::move(changed)},
+                    {"limit", pool.limit ? json(*pool.limit) : json(nullptr)},
+                    {"rest_until", pool.rest_until.empty() ? json(nullptr) : json(pool.rest_until)},
+                    {"by", std::string(by)}});
+    return pool;
+}
+
+std::string AccountPools::shortened(std::string_view name) {
+    const std::size_t at = name.find('@');
+    if (at == std::string_view::npos || name.find("...") != std::string_view::npos) {
+        return std::string(name.substr(0, kMaxAccountBytes));
+    }
+    // Whole characters only: a name may be written in more than one byte per letter.
+    std::size_t keep = 0;
+    for (int letters = 0; letters < 3 && keep < at; ++letters) {
+        keep += 1;
+        while (keep < at && (static_cast<unsigned char>(name[keep]) & 0xC0) == 0x80) {
+            keep += 1;
+        }
+    }
+    return std::format("{}...{}", name.substr(0, keep), name.substr(at)).substr(0, kMaxAccountBytes);
+}
+
+bool AccountPools::fresh() const {
+    return link_at_ && clock_() - *link_at_ <= std::chrono::seconds(kLinkSeconds);
+}
+
+json AccountPools::link(const json& args) {
+    const std::string source = require_string(args, "source", 24);
+    for (const char* list : {"accounts", "known"}) {
+        if (args.contains(list) && !args.at(list).is_array()) {
+            fail("INVALID_ARGUMENT", std::format("{} must be a list", list));
+        }
+    }
+    // What does not fit is left out, not refused: the tool's answer is not ours to shape.
+    const auto text = [](const json& entry, const char* field, std::size_t max_bytes) {
+        if (!entry.contains(field) || !entry.at(field).is_string()) {
+            return std::string();
+        }
+        const std::string value = entry.at(field).get<std::string>();
+        return value.size() <= max_bytes && one_line(value) ? value : std::string();
+    };
+    const auto read = [&](const json& entry) {
+        Linked linked;
+        linked.account = shortened(text(entry, "account", 120));
+        linked.plan = text(entry, "plan", 24);
+        linked.key = text(entry, "key", 16);
+        linked.balance = text(entry, "balance", 24);
+        if (entry.contains("left") && entry.at("left").is_number()) {
+            linked.left = std::clamp<std::int64_t>(static_cast<std::int64_t>(entry.at("left").get<double>()), 0, 100);
+        }
+        if (const std::string resets = text(entry, "resets_at", 30); looks_like_time(resets)) {
+            linked.resets_at = normal_time(resets);
+        }
+        linked.current = entry.contains("current") && entry.at("current").is_boolean() && entry.at("current").get<bool>();
+        return linked;
+    };
+    std::map<std::string, Linked> directory;
+    std::map<std::string, Linked> folders;
+    std::set<std::string> spoken;
+    for (const json& entry : args.contains("known") ? args.at("known") : json::array()) {
+        if (!entry.is_object() || directory.size() >= 2 * kMaxPools) {
+            continue;
+        }
+        const std::string app = text(entry, "app", 32);
+        Linked linked = read(entry);
+        if (!known_app(app) || linked.key.empty()) {
+            continue;
+        }
+        spoken.insert(app);
+        directory[std::format("{}/{}", app, linked.key)] = std::move(linked);
+    }
+    std::vector<std::pair<std::string, std::string>> homes;
+    for (const json& entry : args.contains("accounts") ? args.at("accounts") : json::array()) {
+        if (!entry.is_object() || folders.size() >= kMaxPools) {
+            continue;
+        }
+        const std::string app = text(entry, "app", 32);
+        const std::string pool = text(entry, "pool", kMaxNameBytes);
+        if (!known_app(app) || !valid_name(pool) || pool == "default") {
+            continue;
+        }
+        Linked linked = read(entry);
+        // The tool's own record of the account says more than the folder's entry.
+        if (const auto listed = directory.find(std::format("{}/{}", app, linked.key)); !linked.key.empty() && listed != directory.end()) {
+            linked = listed->second;
+        }
+        spoken.insert(app);
+        const std::string key = key_of(app, pool);
+        folders[key] = std::move(linked);
+        homes.emplace_back(key, text(entry, "home", kMaxPathBytes));
+    }
+    linked_ = std::move(folders);
+    directory_ = std::move(directory);
+    spoken_ = std::move(spoken);
+    link_source_ = source;
+    link_problem_ = optional_string(args, "problem", 200).value_or("");
+    link_at_ = clock_();
+    // Folders the tool does not manage, of an application it speaks for, and that nobody wrote
+    // anything down about: seen once at work (a test, a one-off), not accounts to keep.
+    for (const Pool& pool : all()) {
+        const std::string key = key_of(pool.app, pool.pool);
+        if (pool.pool != "default" && spoken_.contains(pool.app) && !linked_.contains(key) && pool.changed_by.empty()) {
+            erase_setting(database_, key);
+            known_.erase(key);
+        }
+    }
+    for (const auto& [key, home] : homes) {
+        const std::string_view rest = std::string_view(key).substr(kPrefix.size());
+        const std::size_t dot = rest.find('.');
+        seen(rest.substr(0, dot), rest.substr(dot + 1), home);
+    }
+    return link_state();
+}
+
+bool AccountPools::spoken_for(std::string_view app) {
+    return fresh() && spoken_.contains(std::string(app));
+}
+
+std::optional<AccountPools::Linked> AccountPools::linked(std::string_view app, std::string_view pool) {
+    if (!fresh()) {
+        return std::nullopt;
+    }
+    if (pool == "default") {
+        // The usual account is one of the tool's when the operator said which.
+        const auto record = find(app, "default");
+        if (!record || record->main.empty()) {
+            return std::nullopt;
+        }
+        const auto listed = directory_.find(std::format("{}/{}", app, record->main));
+        return listed == directory_.end() ? std::nullopt : std::optional(listed->second);
+    }
+    const auto found = linked_.find(key_of(app, pool));
+    return found == linked_.end() ? std::nullopt : std::optional(found->second);
+}
+
+std::vector<AccountPools::LinkedAccount> AccountPools::linked_all() {
+    std::vector<LinkedAccount> all;
+    for (const auto& [key, known] : linked_) {
+        // "pool.<app>.<pool>": an application's name has no dot.
+        const std::string_view rest = std::string_view(key).substr(kPrefix.size());
+        const std::size_t dot = rest.find('.');
+        all.push_back({std::string(rest.substr(0, dot)), std::string(rest.substr(dot + 1)), known});
+    }
+    for (const std::string& app : spoken_) {
+        if (const auto usual = linked(app, "default")) {
+            all.push_back({app, "default", *usual});
+        }
+    }
+    return all;
+}
+
+json AccountPools::known_accounts(std::string_view app) {
+    json listed = json::array();
+    if (!fresh()) {
+        return listed;
+    }
+    const std::string prefix = std::format("{}/", app);
+    for (const auto& [key, known] : directory_) {
+        if (!key.starts_with(prefix)) {
+            continue;
+        }
+        json entry = {{"key", known.key}, {"account", known.account}, {"plan", known.plan}};
+        if (known.left) {
+            entry["quota"] = {{"left_percent", *known.left}, {"resets_at", known.resets_at.empty() ? json(nullptr) : json(known.resets_at)}};
+        }
+        if (!known.balance.empty()) {
+            entry["balance"] = known.balance;
+        }
+        if (known.current) {
+            entry["current"] = true;
+        }
+        listed.push_back(std::move(entry));
+    }
+    return listed;
+}
+
+json AccountPools::link_state() {
+    if (!link_at_) {
+        return nullptr;
+    }
+    return {{"source", link_source_},
+            {"read_at", to_rfc3339(*link_at_)},
+            {"accounts", directory_.empty() ? linked_.size() : directory_.size()},
+            {"folders", linked_.size()},
+            {"fresh", fresh()},
+            {"problem", link_problem_.empty() ? json(nullptr) : json(link_problem_)}};
+}
+
+std::int64_t AccountPools::restore(std::string_view by) {
+    std::int64_t changed = 0;
+    for (Pool& pool : all()) {
+        const std::string key = key_of(pool.app, pool.pool);
+        Statement raw = database_.query("SELECT value FROM settings WHERE key = ?", key);
+        if (!raw.step()) {
+            continue;
+        }
+        // Read as it is stored: a rest that is over is still on record, and goes as well.
+        const Pool kept = parse(key, raw.text(0));
+        if (!kept.tuned()) {
+            continue;
+        }
+        pool.limit.reset();
+        pool.rest_until.clear();
+        // The usual account is on record only for what was set: when nothing is left, neither is it.
+        if (pool.pool == "default" && !pool.described() && !pool.off) {
+            erase_setting(database_, key);
+            known_.erase(key);
+        } else {
+            pool.changed_by = std::string(by);
+            pool.changed_at = to_rfc3339(clock_());
+            store(pool);
+        }
+        changed += 1;
+    }
+    if (changed > 0) {
+        events_.append("settings.changed", {}, "account_pool", {{"restored", true}, {"changed", changed}, {"by", std::string(by)}});
+    }
+    return changed;
+}
+
+}  // namespace acm

@@ -561,6 +561,11 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
       if (turn !== undefined) {
         running.set(job.window_id, turn);
       }
+      // A conversation under another account: its application is pointed at that account's folder.
+      const variable = { codex: 'CODEX_HOME', claude: 'CLAUDE_CONFIG_DIR', 'grok-build': 'GROK_HOME', cursor: 'CURSOR_CONFIG_DIR' }[job.client];
+      if (typeof job.home === 'string' && job.home !== '' && variable !== undefined) {
+        command.env = { ...(command.env ?? {}), [variable]: job.home };
+      }
       const result = await run(command, job.cwd, {
         long: route.long,
         graceMs,
@@ -594,7 +599,7 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
           }
           // A turn that ended because the client's quota is used up: nothing more is started for that client.
           if (failure !== undefined) {
-            noteQuota(job.client, output);
+            noteQuota(job.client, output, job.account ?? undefined);
           }
           if (route.long && failure !== undefined) {
             say(`${route.name} for window ${job.window} ended with ${failure}`);
@@ -608,7 +613,7 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
       handedOver = result.ok;
       // A quick command only hands the message over: the window still has to show that a turn started.
       outcome = { ...result, route: route.name, stand_in: result.ok && route.standIn === true, expects_turn: result.ok && !route.long, confirm_seconds: route.patience };
-      if (!result.ok && noteQuota(job.client, result.detail)) {
+      if (!result.ok && noteQuota(job.client, result.detail, job.account ?? undefined)) {
         // Another route of the same client runs on the same quota.
         outcome.quota = true;
         break;
@@ -626,27 +631,29 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
     return outcome;
   }
 
-  // Which clients were last reported out of quota (client -> until), and when Codex's record was last read.
+  // Which accounts were last reported out of quota (client, or client/account -> until), and when Codex's record was last read.
+  // `pool` names the account when it is not the client's usual one: each has a quota of its own.
   const reportedLimits = new Map();
   let quotaCheckedAt = 0;
-  const reportLimit = async (client, limit) => {
+  const reportLimit = async (client, limit, pool) => {
     const until = limit?.until;
-    if (reportedLimits.get(client) === until) {
+    const key = pool === undefined ? client : `${client}/${pool}`;
+    if (reportedLimits.get(key) === until) {
       return;
     }
-    await local('/api/v1/delivery/limit', until === undefined ? { client } : { client, until, detail: limit.detail });
+    await local('/api/v1/delivery/limit', until === undefined ? { client, pool } : { client, pool, until, detail: limit.detail });
     if (until === undefined) {
-      reportedLimits.delete(client);
-      say(`${client} has quota again`);
+      reportedLimits.delete(key);
+      say(`${key} has quota again`);
     } else {
-      reportedLimits.set(client, until);
-      say(`${client} has used up its quota until ${until}: nothing is started for it before then`);
+      reportedLimits.set(key, until);
+      say(`${key} has used up its quota until ${until}: nothing is started for it before then`);
     }
   };
   // Record vendor quota exhaustion reported by a client command.
-  const noteQuota = (client, text) => {
+  const noteQuota = (client, text, pool) => {
     if (OUT_OF_QUOTA.test(text ?? '')) {
-      void reportLimit(client, { until: retryTime(text).toISOString(), detail: String(text).replace(/\s+/g, ' ').slice(-300) }).catch((error) => {
+      void reportLimit(client, { until: retryTime(text).toISOString(), detail: String(text).replace(/\s+/g, ' ').slice(-300) }, pool).catch((error) => {
         say(`failed to record quota limit for ${client}: ${error.message}`);
       });
       return true;

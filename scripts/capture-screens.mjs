@@ -432,6 +432,90 @@ await shot('flow-release-bot-request', 'dark', desktop, async (page) => {
   await page.locator('.toast', { hasText: 'Released for execution' }).waitFor({ timeout: 5000 });
 });
 await shot('settings-light', 'light', desktop, toSettings);
+await shot('flow-running', 'light', desktop, async (page) => {
+  // What runs on this computer, whatever that is at the moment: the summary, a card for every
+  // connected application, and the command lines with a filter by kind and details on request.
+  await page.getByRole('button', { name: 'Running', exact: true }).click();
+  await page.locator('.run .viz-tile').nth(3).waitFor({ timeout: 15000 });
+  const cards = await page.locator('.run-app').count();
+  if (cards < 3) {
+    throw new Error(`expected a card for every connected application, found ${cards}`);
+  }
+  // Each card says how the application stands, in one of the known words.
+  const standings = await page.locator('.run-app .status').allTextContents();
+  const known = /^(Out of quota|Task possibly stalled|Wake failed|Working|Connected|Idle|Inactive|Running locally)$/;
+  if (!standings.every((text) => known.test(text.trim()))) {
+    throw new Error(`an application has no known standing: ${standings.join(' | ')}`);
+  }
+  const all = Number((/All (\d+)/.exec(await page.getByRole('tab', { name: /^All \d+$/ }).textContent()) ?? [])[1]);
+  if ((await page.locator('.run-row').count()) !== all) {
+    throw new Error(`the list should hold the ${all} command lines the filter counts`);
+  }
+  const tasks = Number((/Task (\d+)/.exec(await page.getByRole('tab', { name: /^Task \d+$/ }).textContent()) ?? [])[1]);
+  await page.getByRole('tab', { name: /^Task \d+$/ }).click();
+  await page.waitForTimeout(300);
+  if ((await page.locator('.run-row').count()) !== tasks) {
+    throw new Error(`the filter should leave the ${tasks} tasks`);
+  }
+  await page.getByRole('tab', { name: /^All \d+$/ }).click();
+  // The parallel limits are said in a line and changed behind "..."; the tile follows.
+  const limits = page.locator('.run-limits');
+  await limits.getByText('Parallel limit: 12 total · 6 per account').waitFor();
+  await limits.getByRole('button', { name: 'Edit parallel limits' }).click();
+  await limits.getByLabel('Total tasks').fill('30');
+  await limits.getByLabel('Tasks per account').fill('10');
+  await limits.getByRole('button', { name: 'Save' }).click();
+  await limits.getByText('Parallel limit: 30 total · 10 per account').waitFor({ timeout: 10000 });
+  await page.locator('.run .viz-tile').first().getByText('/ 30').waitFor({ timeout: 10000 });
+  await limits.getByRole('button', { name: 'Edit parallel limits' }).click();
+  await limits.getByLabel('Total tasks').fill('12');
+  await limits.getByLabel('Tasks per account').fill('6');
+  await limits.getByRole('button', { name: 'Save' }).click();
+  await limits.getByText('Parallel limit: 12 total · 6 per account').waitFor({ timeout: 10000 });
+  // An account is put on record by hand with how it is started, gets a limit of its own, has it
+  // taken away again with every other, and is forgotten. Sessions may adjust unless switched off.
+  const accounts = page.locator('.run-section', { has: page.locator('h2', { hasText: /^Accounts/ }) });
+  await accounts.getByRole('button', { name: 'Add account' }).click();
+  const fresh = accounts.locator('.run-account-new');
+  await fresh.getByLabel('Application').selectOption('cursor');
+  await fresh.getByLabel('Account ID').fill('spare');
+  await fresh.getByLabel('Label').fill('Reserve');
+  await fresh.getByLabel('Working directory').fill('F:\\work\\demo');
+  await fresh.getByLabel('Launch method').fill('cursor-agent --trust');
+  await fresh.getByRole('button', { name: 'Save' }).click();
+  const row = accounts.locator('.run-account', { has: page.locator('strong', { hasText: /^Reserve$/ }) });
+  await row.getByText('F:\\work\\demo').waitFor({ timeout: 10000 });
+  await row.getByText('0 / 6 task(s)').waitFor();
+  await row.getByRole('button', { name: 'Edit account Reserve' }).click();
+  if ((await row.getByLabel('Launch method').inputValue()) !== 'cursor-agent --trust') {
+    throw new Error('what was written down about the account should be shown again');
+  }
+  await row.getByLabel('Parallel limit').fill('2');
+  await row.getByRole('button', { name: 'Save' }).click();
+  await row.getByText('0 / 2 task(s)').waitFor({ timeout: 10000 });
+  await row.getByText('Custom limit').waitFor();
+  await accounts.getByRole('button', { name: 'Restore default limits' }).click();
+  await row.getByText('0 / 6 task(s)').waitFor({ timeout: 10000 });
+  if ((await row.getByText('Custom limit').count()) !== 0 || (await accounts.getByRole('button', { name: 'Restore default limits' }).count()) !== 0) {
+    throw new Error('restoring should take every own limit away, and the button with it');
+  }
+  const adjust = accounts.getByRole('switch', { name: 'Sessions may adjust' });
+  await adjust.click();
+  await page.getByText('Only the operator can adjust accounts').waitFor({ timeout: 10000 });
+  await accounts.locator('.switch:not(.is-on)').waitFor({ timeout: 10000 });
+  await adjust.click();
+  await accounts.locator('.switch.is-on').waitFor({ timeout: 10000 });
+  await row.getByRole('button', { name: 'Edit account Reserve' }).click();
+  await row.getByRole('button', { name: 'Remove account' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Remove account' }).click();
+  await row.waitFor({ state: 'detached', timeout: 10000 });
+  if (all > 0) {
+    await page.locator('.run-row .more-btn').first().click();
+    await page.locator('.run-facts').getByText('Process ID').waitFor();
+  } else {
+    await page.getByText('No CLI processes for supported applications are currently running.').waitFor();
+  }
+});
 await shot('flow-colab-playground', 'light', desktop, async (page) => {
   // The card says how Colab Playground stands on this machine, whatever that is, and checks
   // again on request. It is not opened here: that would start a real program.

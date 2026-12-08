@@ -14,13 +14,16 @@
 #include "identity.hpp"
 #include "message.hpp"
 #include "progress.hpp"
+#include "pools.hpp"
 #include "roles.hpp"
 #include "wake.hpp"
 #include "operator.hpp"
+#include "processes.hpp"
 #include "window.hpp"
 
 #include <filesystem>
 #include <mutex>
+#include <set>
 
 namespace acm {
 
@@ -64,7 +67,7 @@ public:
     // Version of the tool contract: raised whenever a tool is added or removed or
     // the parameters of one change. Must equal TOOL_CONTRACT in src/mcp/tools.mjs;
     // a bridge that reports another number was started before the change.
-    static constexpr int kToolContract = 7;
+    static constexpr int kToolContract = 11;
     int schema_version();
 
 private:
@@ -73,10 +76,21 @@ private:
     // The sessions a caller can address, each with its windows.
     json roster(const Session& session, const Window* window, bool all_windows = false);
     json custom_avatars();
+    // How a session stands with its vendors' quotas. Its conversations may run under several
+    // accounts of the application: `out` is the mark when every account in use is out (else
+    // null), `accounts` lists those that are: [{account, until}].
+    struct QuotaState {
+        json out = nullptr;
+        json accounts = json::array();
+    };
+    QuotaState quota_state(std::string_view session_id, const json& active_limits);
+    // The accounts the operator took out of use, as Delivery::limit_key names them: nothing
+    // is started under them, and what sessions are told leaves them out.
+    std::set<std::string> accounts_off();
     // The quota mark of the application session `session_id` runs in, or null.
     json quota_of_session(std::string_view session_id, const json& active_limits);
     // Rejects targeted messages with CLIENT_OUT_OF_QUOTA when every explicitly named
-    // session or window belongs to an application whose quota is exhausted.
+    // session or window runs under an account whose quota is exhausted.
     void refuse_out_of_quota(const std::vector<std::string>& sessions, const std::vector<Window>& targets);
     // Compacting a conversation: its messages (Conversations::compact) and its board (close_tasks).
     json compact(const Session* session, const json& args, const std::string& by);
@@ -87,6 +101,26 @@ private:
     // The windows named in args.to_windows, resolved within the caller's project.
     std::vector<Window> target_windows(const Session& session, const json& args);
     json settings_view();
+    // What runs on this computer for the applications: command lines at work, and windows per session.
+    json running_view();
+    // How many command-line tasks run against how many may: in all, per application and per
+    // account. Counts only, for a session that is about to start more. Looked up at most
+    // every few seconds (kLoadSeconds), since every check-in asks.
+    static constexpr std::int64_t kLoadSeconds = 10;
+    static constexpr std::int64_t kDefaultParallelTotal = 12;
+    static constexpr std::int64_t kDefaultParallelPerPool = 6;
+    json load_view();
+    // `everything` is the operator's: everything that is on record about every account. A session
+    // is told how accounts are started only as far as kLoadDetailBytes go, and asks for the
+    // rest one account at a time.
+    static constexpr std::size_t kLoadDetailBytes = 3000;
+    json load_of(const json& processes, const json& sessions, bool everything);
+    // One account gets a limit of its own or a rest, or what is written down about it changes
+    // (label, note, home, launcher, workdir); the load as it is afterwards, with that account.
+    // A session stays within the operator's total; the operator may give any number.
+    json change_pool(const json& args, std::string_view by, bool by_session);
+    // One sentence for check_in when the limits are reached or passed; null otherwise.
+    json load_warning();
     // Entry-point command, not part of the tool contract: a session sets up, tests,
     // inspects or removes the signal that triggers it from outside. {op, url?, key?, include_text?}
     json own_wake_hook(const Session& session, const json& args);
@@ -109,6 +143,12 @@ private:
     Windows windows_;
     OperatorAccount operator_;
     Roles roles_;
+    AccountPools pools_;
+    // What was measured of each running process at the last look, to tell work from standstill.
+    ActivityWatch activity_;
+    // The last load summary and when it was made.
+    json load_;
+    TimePoint load_at_{};
     Clock clock_;
 };
 

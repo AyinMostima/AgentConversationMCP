@@ -41,6 +41,8 @@
 // session may mark urgent per hour.
 #pragma once
 
+#include <set>
+
 #include "common.hpp"
 #include "database.hpp"
 #include "event_log.hpp"
@@ -102,7 +104,8 @@ public:
     // windows that are idle and have no watcher. Each job counts as an attempt.
     // {clients?}: the clients the gateway has a command for; without it, all.
     // The list is remembered so the console can say which clients can be started.
-    json claim(const json& args = json::object());
+    // `unused`: accounts (as limit_key names them) the operator took out of use; nothing is started for their conversations.
+    json claim(const json& args = json::object(), const std::set<std::string>& unused = {});
 
     // Gateway: what became of a claimed job. {delivery_id, ok, detail?}
     json report(const json& args);
@@ -113,15 +116,19 @@ public:
     // The clients the gateway last said it can start; empty before its first claim.
     json command_clients();
 
-    // Gateway: a client has used up its quota (its own error said so), or has it
-    // again. {client, until?, detail?}: with `until` (RFC 3339, when the vendor
-    // says it can be used again) nothing is started for that client before then;
-    // without it the mark is cleared. Returns limits().
+    // Gateway: an account of a client has used up its quota (its own error said so), or
+    // has it again. {client, pool?, until?, detail?}: with `until` (RFC 3339, when the
+    // vendor says it can be used again) nothing is started for the conversations of that
+    // account before then; without it the mark is cleared. `pool` names the account when
+    // it is not the client's usual one. `source` says who read it when that was not the
+    // client itself (a multi-account tool). Returns limits().
     json set_limit(const json& args);
 
-    // The clients that are out of quota now: {client: {until, detail, noted_at}}.
-    // Marks whose time has passed are left out.
+    // The accounts that are out of quota now: {key: {until, detail, noted_at}}, where the
+    // key is limit_key(client, pool). Marks whose time has passed are left out.
     json limits();
+    // "codex" for the usual account of Codex, "codex/<folder>" for another one.
+    static std::string limit_key(std::string_view client, std::string_view pool);
 
     // The limit of one client, or null.
     json limit_of(std::string_view client);

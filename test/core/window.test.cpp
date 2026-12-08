@@ -746,3 +746,66 @@ TEST_CASE("a window known only from its tool calls can still be woken", "[window
     REQUIRE(jobs.at(0).at("client_session") == "thread-quiet");
     REQUIRE(f.windows.view(quiet.window_id).at("hooked") == false);
 }
+
+TEST_CASE("a conversation that switched the service off is shown nothing, not woken and not to be named", "[window][switch]") {
+    Fixture f;
+    acm::set_message_limits(f.database, {.per_minute = 0, .per_hour = 0, .duplicate_window_seconds = 0, .urgent_per_hour = 0});
+    const acm::Window lead = f.open(f.claude, "claude", "conv-lead");
+    f.hook(f.codex, "codex", "thread-old", "stop");
+    f.pass(60);
+    f.hook(f.codex, "codex", "thread-new", "stop");
+    const acm::Window fresh = f.open(f.codex, "codex", "thread-new");
+    f.windows.rename(f.codex, fresh, {{"name", "fresh"}});
+    f.pass(acm::Delivery::kSettleSeconds);
+
+    const auto before = f.events.watermark();
+    REQUIRE(f.database.transaction([&] { return f.windows.switch_acm(fresh.window_id, false, "tool"); }));
+    // Said twice, it is off once.
+    REQUIRE_FALSE(f.database.transaction([&] { return f.windows.switch_acm(fresh.window_id, false, "tool"); }));
+    REQUIRE(f.events.watermark() == before + 1);
+    REQUIRE(f.windows.off_since(fresh.window_id).has_value());
+    REQUIRE(f.windows.view(fresh.window_id).at("off_by") == "tool");
+    // Nobody can name it.
+    REQUIRE(error_code([&] { f.windows.lookup(f.codex.project_id, {"fresh"}); }) == "WINDOW_OFF");
+
+    // What is for its session as such goes to the conversation that is on, though this one was used last.
+    f.tell(f.claude, f.codex, "codex: one of you check the build", &lead);
+    const json jobs = f.delivery.claim({{"clients", {"codex"}}}).at("jobs");
+    REQUIRE(jobs.size() == 1);
+    REQUIRE(jobs.at(0).at("client_session") == "thread-old");
+    f.delivery.report({{"delivery_id", jobs.at(0).at("delivery_id")}, {"ok", true}});
+
+    // Its hooks list nothing, at any point of the conversation; a start reminds it in one line.
+    f.say(f.claude, &lead, "everyone: report status");
+    for (const char* event : {"prompt", "tool", "stop"}) {
+        CAPTURE(event);
+        const json quiet = f.hook(f.codex, "codex", "thread-new", event);
+        REQUIRE(quiet.at("acm") == "off");
+        REQUIRE(quiet.at("count") == 0);
+        REQUIRE(quiet.at("text") == "");
+    }
+    const json started = f.hook(f.codex, "codex", "thread-new", "start");
+    REQUIRE(started.at("text").get<std::string>().starts_with("[ACM] AGORA is off for this conversation (window \"fresh\") since "));
+    REQUIRE(started.at("count") == 0);
+    // The others see it in the roster as off; the conversation beside it is as before.
+    for (const auto& window : f.windows.of_session(f.codex.session_id, nullptr)) {
+        REQUIRE(window.contains("acm") == (window.at("name") == "fresh"));
+    }
+
+    // A line of the prompt switches it on again: it is told so, and the next prompt brings what waited.
+    const json on = f.hook(f.codex, "codex", "thread-new", "prompt", {{"acm", "on"}});
+    REQUIRE(on.at("switched") == true);
+    REQUIRE(on.at("text").get<std::string>().contains("on again"));
+    REQUIRE_FALSE(f.windows.off_since(fresh.window_id).has_value());
+    REQUIRE(f.hook(f.codex, "codex", "thread-new", "prompt").at("text").get<std::string>().contains("everyone: report status"));
+    REQUIRE(f.windows.lookup(f.codex.project_id, {"fresh"}).size() == 1);
+
+    // A client that takes no text at a prompt switches all the same; a look that changes nothing does not.
+    REQUIRE(f.hook(f.codex, "codex", "thread-new", "prompt", {{"acm", "off"}, {"silent", true}}).at("acm") == "off");
+    REQUIRE(f.windows.view(fresh.window_id).at("off_by") == "prompt");
+    f.hook(f.codex, "codex", "thread-new", "prompt", {{"acm", "on"}, {"peek", true}});
+    REQUIRE(f.windows.off_since(fresh.window_id).has_value());
+    // The operator has the last word.
+    REQUIRE(f.windows.admin_switch(fresh.window_id, {{"acm", "on"}}).at("acm") == "on");
+    REQUIRE(error_code([&] { f.windows.admin_switch(fresh.window_id, {{"acm", "perhaps"}}); }) == "INVALID_ARGUMENT");
+}

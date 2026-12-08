@@ -138,6 +138,62 @@ export function readInput(client, raw, event) {
 }
 
 /**
+ * Whether the person's prompt asks for the service to be off or on in this conversation:
+ * 'off', 'on' or undefined. Only a line that says nothing else counts ("acm off", "ACM: on",
+ * "/acm off", and the same in Chinese), so that a prompt which merely talks about the service
+ * switches nothing. The last such line decides. Nothing of the prompt leaves this program.
+ */
+export function switchOf(raw) {
+  let prompt;
+  try {
+    const input = JSON.parse(String(raw).replace(/^\uFEFF/, ''));
+    prompt = input?.prompt ?? input?.user_prompt;
+  } catch {
+    return undefined;
+  }
+  if (typeof prompt !== 'string') {
+    return undefined;
+  }
+  // "this conversation" (optional), then the name and the word, or the word and the name.
+  const here = '(?:\u672c\u5bf9\u8bdd|\u6b64\u5bf9\u8bdd|\u672c\u4f1a\u8bdd|\u8fd9\u4e2a\u5bf9\u8bdd|\u5f53\u524d\u5bf9\u8bdd|this conversation[:,]?)?';
+  const name = '(?:acm|agora|\u8bae\u575b)';
+  const offWords = 'off|\u5173\u95ed|\u5173|\u505c\u7528|\u4e0d\u4f7f\u7528|\u4e0d\u7528';
+  const onWords = 'on|\u5f00\u542f|\u5f00|\u542f\u7528|\u4f7f\u7528';
+  const line = new RegExp(`^${here}\\s*(?:${name}\\s*[:\uff1a]?\\s*(${offWords}|${onWords})|(${offWords}|${onWords})\\s*${name})$`, 'i');
+  const off = new RegExp(`^(?:${offWords})$`, 'i');
+  let wanted;
+  for (const entry of prompt.split(/\r?\n/).slice(0, 200)) {
+    const text = entry.trim().replace(/^[>#/[\u3010(\uff08\s]+|[\]\u3011)\uff09\u3002.!\uff01\s]+$/g, '');
+    if (text === '' || text.length > 40) {
+      continue;
+    }
+    const found = line.exec(text);
+    if (found !== null) {
+      wanted = off.test(found[1] ?? found[2]) ? 'off' : 'on';
+    }
+  }
+  return wanted;
+}
+
+// The variable that points an application at the folder of its account, and the folder it uses otherwise.
+const ACCOUNT_FOLDER = { codex: ['CODEX_HOME', '.codex'], claude: ['CLAUDE_CONFIG_DIR', '.claude'], 'grok-build': ['GROK_HOME', '.grok'], cursor: ['CURSOR_CONFIG_DIR', '.cursor'] };
+
+/**
+ * The account this conversation's application runs under: 'default' for its usual one, else
+ * the name of the folder a multi-account tool pointed it at (the hook inherits that from the
+ * application). The service tells accounts apart by it: one may be out of quota while another is not.
+ */
+export function accountOf(client, env = process.env) {
+  const [variable, usual] = ACCOUNT_FOLDER[client] ?? [];
+  const folder = variable === undefined ? undefined : env[variable];
+  if (typeof folder !== 'string' || folder.trim() === '') {
+    return 'default';
+  }
+  const last = folder.trim().replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() ?? '';
+  return last === '' || last === usual ? 'default' : last.slice(0, 64);
+}
+
+/**
  * Whether the client keeps this conversation, as far as its hook input tells.
  * Codex runs its hooks for helper threads as well (the one that names a new
  * conversation, for example) and stores no record of those: such a thread can
@@ -307,6 +363,8 @@ async function main() {
   }
 
   const input = readInput(client, raw, event);
+  // A line of the prompt may switch the service off or on for this conversation.
+  const wanted = event === 'prompt' ? switchOf(raw) : undefined;
 
   /** One call to the service; resolves to its result, or undefined when it cannot be reached or refuses. */
   async function ask(body) {
@@ -314,7 +372,7 @@ async function main() {
       const response = await fetch(`${coreUrl}/internal/v1/hook`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-        body: JSON.stringify({ client, client_session: input.clientSession, cwd: input.cwd, persistent: input.persistent, model: input.model, model_since: input.modelSince, ...body }),
+        body: JSON.stringify({ client, client_session: input.clientSession, cwd: input.cwd, persistent: input.persistent, model: input.model, model_since: input.modelSince, acm: wanted, pool: accountOf(client), ...body }),
         signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
       });
       const envelope = await response.json();
@@ -385,7 +443,7 @@ async function main() {
     }
     if (asked.silent) {
       remember(false);
-      note('at work');
+      note(result.switched ? `switched ${result.acm}` : result.acm === 'off' ? 'off for this conversation' : 'at work');
       finish('');
       return;
     }
@@ -404,7 +462,7 @@ async function main() {
       finish('');
       return;
     }
-    note(`shown ${result.count}${result.urgent > 0 ? ` (${result.urgent} urgent)` : ''}${result.held ? ' held' : ''}${result.rules ? ' +rules' : ''}${input.persistent === false ? ' [not a kept conversation]' : ''}`);
+    note(result.switched ? `switched ${result.acm}` : result.acm === 'off' ? 'off for this conversation' : `shown ${result.count}${result.urgent > 0 ? ` (${result.urgent} urgent)` : ''}${result.held ? ' held' : ''}${result.rules ? ' +rules' : ''}${input.persistent === false ? ' [not a kept conversation]' : ''}`);
     finish(result.text);
     return;
   }

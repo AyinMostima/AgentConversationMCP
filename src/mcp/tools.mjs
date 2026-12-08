@@ -25,7 +25,7 @@ const urgent = z
 // removed or the parameters of one change, together with kToolContract in
 // src/core/control_service.hpp. A client keeps the bridge it started with, so
 // this is how the console recognises one that has to be restarted.
-export const TOOL_CONTRACT = 7;
+export const TOOL_CONTRACT = 11;
 
 const toWindows = z
   .array(z.string().min(1))
@@ -47,7 +47,9 @@ export const SERVER_INSTRUCTIONS = [
   'Sessions are rate-limited per minute and per hour, and duplicate bodies within the deduplication window collapse into a single message. Use acknowledge_message for confirmations, and wait retry_after_seconds when RATE_LIMITED is returned.',
   'To operate bots hosted by another session (such as Grok Bot and its sub-bots), call bot_request with action ask, list_bots, create_bot, send_to_bot, or get_transcript; results arrive in bot_results on a subsequent check_in. Bot hosts pull queued items with bot_pull and reply with bot_respond. Bot deletion is unsupported and disallowed.',
   'Each client conversation registers as a named window: check_in returns your own window and lists peer windows under project_sessions[].windows with name, application title, working directory, and state (idle, busy, or watching). Call name_window to assign a short role handle when taking ownership of a stream of work. Pass window names in to_windows to target specific conversations; pairing to_windows (or single-session targeting) with urgent true wakes idle targets immediately, so write urgent requests with complete task scope, paths, and reply target. Follow shared_rules returned by check_in as operator standing instructions. Coordinating sessions pick target windows directly from project_sessions[].windows; an unknown name returns UNKNOWN_WINDOW with valid choices in details.choices. Sibling windows of the same application see each other\'s messages and track independent read cursors. Routine check_in responses stay compact: open tasks return summary fields (use list_tasks for full records), unread messages return the latest slice plus any active digest, and messages addressed to other peers arrive truncated (cut true; call read_messages for full text or earlier history). Whenever check_in flags digest_due, call compact_conversation to update the digest, keep key messages in full, drop noise, resolve settled exchanges, and close settled tasks. Windows marked imported true are indexed from local client records and wake strictly when named in to_windows.',
-  'Sessions carrying out_of_quota in project_sessions have exhausted their vendor quota until out_of_quota.until; messages targeting only those sessions return CLIENT_OUT_OF_QUOTA and idle urgent dispatch is paused, so route new work to another available session.',
+  'Sessions carrying out_of_quota in project_sessions have exhausted their vendor quota until out_of_quota.until; messages targeting only those sessions return CLIENT_OUT_OF_QUOTA and idle urgent dispatch is paused, so route new work to another available session. Quota is tracked per account: out_of_quota.account identifies the exhausted account ("default" for the application\'s main account), and out_of_quota.accounts_with_room lists sibling accounts on the same application that still accept CLI tasks (check running_load for launch details). Sessions listed with accounts_out_of_quota are partially exhausted: windows flagged out_of_quota pause until reset while sibling windows under other accounts continue normally.',
+  'AGORA is enabled for every conversation by default, and any conversation can opt out individually. When the user asks to disable AGORA for this conversation (or sends a standalone "acm off" prompt line), call switch_acm with on false if not already off, then refrain from calling acm tools (including check_in) until re-enabled via switch_acm with on true or a standalone "acm on" line. When check_in reports acm off, stop calling it. Avoid addressing windows listed with acm off in project_sessions.',
+  'Before launching CLI workers (codex exec, grok, agy, cursor-agent), call running_load to check active task counts, global and per-account concurrency limits, and remaining room. Stay within the reported room; check_in adds load_warning when a cap is reached. Follow each account\'s stored metadata in running_load (label, home, launcher, workdir, note) when starting workers, and update limits, notes, or vendor-quota cooldowns via set_account_pool.',
   'project_sessions[].role summarizes each client\'s usual responsibility, and stand_ins lists its ordered fallback clients when out of quota (covered_by identifies the currently active fallback). Use these as defaults when delegating work; explicit user instructions in a conversation always take precedence.',
 ].join(' ');
 
@@ -299,6 +301,43 @@ export const TOOLS = [
       resolve: z.array(z.number().int().min(1)).max(200).optional().describe('Sequence numbers of settled items to mark resolved and exclude from context and inboxes.'),
       restore: z.array(z.number().int().min(1)).max(200).optional().describe('Sequence numbers whose keep, drop, or resolve markers should be cleared.'),
       close_tasks: z.array(z.union([z.number().int().min(1), z.string().min(1)])).max(100).optional().describe('Board numbers or task IDs of settled tasks to mark done.'),
+    },
+  },
+  {
+    name: 'running_load',
+    title: 'Running load',
+    description: 'Check active CLI task counts on this host against operator concurrency limits globally, per application (codex, claude, grok-build, antigravity, cursor), and per account (default account or multi-account instance directory), with per-window launcher counts (counts only). Call before launching codex, grok, agy, or cursor-agent workers and before each batch: stay within remaining room globally and per account, skip accounts with out_of_quota_until or resting_until, and prefer accounts with higher quota.left_percent when a multi-account tool reports quotas (masked account name, plan, quota.left_percent, quota.resets_at). Directories listed in shares_account_with belong to the same account and share quota and concurrency counts (account_tasks). Follow each account\'s stored fields (label, home, launcher, workdir, note); for entries marked more true, pass app and pool to fetch the full record.',
+    readOnly: true,
+    input: {
+      app: z.enum(['claude', 'codex', 'antigravity', 'grok-build', 'cursor']).optional().describe('Pass with pool to include the full record for a single account under account.'),
+      pool: z.string().min(1).max(64).optional().describe('Account name from applications[].pools[].pool; defaults to "default".'),
+    },
+  },
+  {
+    name: 'set_account_pool',
+    title: 'Configure an account pool',
+    description: 'Configure concurrency limits, cooldowns, or shared dispatch notes for an account used by CLI workers ("default" for an application\'s main account, or a multi-account instance directory such as a Cockpit Tools Codex folder). Controls: limit sets a per-account cap from 1 up to the global ceiling (null restores the per-account default); rest_until pauses dispatching until a UTC timestamp up to 7 days ahead after hitting a vendor limit (null ends the cooldown). Single-line notes: label, home (config directory such as CODEX_HOME, CLAUDE_CONFIG_DIR, GROK_HOME, or CURSOR_CONFIG_DIR), launcher (command, script, or Cockpit instance), workdir (default task folder), and note. Only supplied fields change; pass null to clear a field, or forget true to remove an obsolete record. Returns updated load and account details. Fails with POOLS_LOCKED when operator locking is enabled, and ACCOUNT_OFF for disabled accounts (do not dispatch under disabled accounts). Never store passwords, keys, or tokens here.',
+    readOnly: false,
+    input: {
+      app: z.enum(['claude', 'codex', 'antigravity', 'grok-build', 'cursor']).describe('Application the account belongs to.'),
+      pool: z.string().min(1).max(64).optional().describe('Account name from running_load; defaults to "default".'),
+      limit: z.number().int().min(1).max(1000).nullable().optional().describe('Per-account parallel task limit; pass null to inherit the per-account default.'),
+      rest_until: z.string().max(40).nullable().optional().describe('UTC timestamp (e.g. 2026-12-09T07:30:00Z) until which dispatching pauses; pass null to clear.'),
+      label: z.string().max(40).nullable().optional().describe('Short display label, e.g. "Plus A".'),
+      home: z.string().max(200).nullable().optional().describe('Account config directory (multi-account instance folder).'),
+      launcher: z.string().max(200).nullable().optional().describe('Launch command, script path, or single-line start instruction.'),
+      workdir: z.string().max(200).nullable().optional().describe('Default project directory for tasks under this account.'),
+      note: z.string().max(120).nullable().optional().describe('Single-line operational note.'),
+      forget: z.boolean().optional().describe('Set true to remove a record for a deleted or obsolete account.'),
+    },
+  },
+  {
+    name: 'switch_acm',
+    title: 'Toggle AGORA for this conversation',
+    description: 'Disable or re-enable AGORA for the current conversation only. Call exclusively on explicit user request, never autonomously or on behalf of peer sessions. When off, hook injections pause, idle wakes stop, to_windows rejects targeting with WINDOW_OFF, and check_in returns an off-state stub while unread messages wait until re-enabled; sibling conversations on the same application continue unaffected. Call check_in after turning AGORA back on. Users can also toggle directly with a standalone "acm off" or "acm on" prompt line. Fails with WINDOW_UNKNOWN when the client does not identify the calling conversation.',
+    readOnly: false,
+    input: {
+      on: z.boolean().describe('Pass false to disable AGORA for this conversation, or true to re-enable it.'),
     },
   },
   {

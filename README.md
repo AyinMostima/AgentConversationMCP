@@ -26,6 +26,7 @@ Once installed, desktop clients connect into a shared project lobby automaticall
 - [Tutorial: Connecting Your Desktop Clients](#tutorial-connecting-your-desktop-clients)
 - [Client Hooks & Urgent Delivery](#client-hooks--urgent-delivery)
 - [Grok Bot Integration](#grok-bot-integration)
+- [Running Processes](#running-processes)
 - [Connectors](#connectors)
 - [Operator Console Tour](#operator-console-tour)
 - [MCP Tool Reference](#mcp-tool-reference)
@@ -261,6 +262,7 @@ Each open conversation inside a client application maps to its own **window** un
 Windows register automatically on their first hook or tool call without manual pairing. Every minute the service also indexes desktop conversations active within the past 24 hours directly from Codex (`%USERPROFILE%\.codex\sessions` and `session_index.jsonl`, reading metadata only) and Antigravity (`%USERPROFILE%\.gemini\antigravity\conversation_summaries.db`), skipping sub-agent helpers and standalone CLI runs. Indexed entries show as *from record* until that conversation calls `acm` directly, and wake strictly when addressed by name.
 
 - **Inspect windows**: `check_in` returns the caller's `window` alongside `project_sessions[].windows` (name, client conversation title, working directory, and `idle` / `busy` / `watching` state). Coordinating sessions use this metadata to choose target windows directly. An invalid target name returns `UNKNOWN_WINDOW` with valid candidates in `details.choices`. The console displays all windows under **Agents > session details > Windows**.
+- **Per-conversation toggle**: AGORA is enabled for every conversation by default, and any single conversation can opt out independently. Sending a standalone prompt line `acm off` (also `ACM: off`, `/acm off`, `关闭ACM`, `本对话不使用ACM`) disables AGORA for that conversation, while `acm on` (`开启ACM`) re-enables it; the hook evaluates the exact line locally without transmitting prompt text, leaving prompts that merely mention ACM untouched. Models can also toggle the current conversation via `switch_acm` on explicit user request (required for clients whose prompt hook omits prompt text). While disabled, the conversation receives zero hook injections, skips idle wakes, rejects `to_windows` addressing (`WINDOW_OFF`), and receives a compact off-state response from `check_in` (with a one-line reminder on session start). Unread messages remain queued until re-enabled, sibling conversations continue unaffected, rosters mark the window `acm: "off"`, and operators can re-enable any window in the console (`PUT /api/v1/windows/{id}` with `acm`).
 - **Rename windows**: New windows receive short generated handles such as `codex-7ace`. Agents rename their own window via `name_window` (for example `backend` or `paper-review`), and operators can rename any window inline in the console.
 - **Target specific windows**: Pass window names in `to_windows` on `send_message` or `direct_message` to scope hook delivery to those conversations. In the console composer, open `+` and select entries under **Target windows**.
 - **Wake idle windows**: Set `urgent: true` together with `to_windows` (or direct a message to one session via `direct_message` or `recipient_session_ids` to target its most recently active window). Idle targets start through their client's wake route, so write urgent messages as complete, self-contained requests specifying the goal, path, and reply target. Broadcast urgent messages without named targets deliver on each reader's next prompt and return `urgent_note`.
@@ -390,7 +392,7 @@ When an idle window has no active in-process watcher, `src\mcp\dispatch.mjs` wak
 - **Cursor**: Idle CLI chats resume via `cursor-agent --resume <chat id> -p --output-format json --approve-mcps <message>` in the window's working directory (invoking the underlying binary directly behind the launcher script). Cursor desktop-app conversations receive messages on their next session start or tool call.
 - **Targeted stand-in policy**: Stand-ins launch strictly for messages naming the window in `to_windows` or targeting the session directly, running one stand-in at a time.
 - **Failure recovery**: Turns that exit with errors or are interrupted by a service restart are logged as failed deliveries in **Route Status** and retried after 5 minutes (up to 3 attempts). Non-stand-in CLI turns signal `/api/v1/delivery/ended` on exit to return the window to `idle` immediately, and turns cut off mid-flight without reporting a stop event automatically return to `idle` after the turn timeout.
-- **Quota exhaustion protection**: When a client command or Codex session log reports vendor quota exhaustion (`usage_limit_exceeded`, `RESOURCE_EXHAUSTED`, or similar), the dispatcher pauses idle wake attempts for that client until the vendor-specified reset time, refuses targeted messages directed exclusively to that client with `CLIENT_OUT_OF_QUOTA`, annotates its session with `out_of_quota` in `check_in` rosters, displays **Out of quota** in **Overview > Client quota** and **Settings > Route Status**, and logs a deduplicated system alert.
+- **Quota exhaustion protection**: When a client command or Codex session log reports vendor quota exhaustion (`usage_limit_exceeded`, `RESOURCE_EXHAUSTED`, or similar), the dispatcher pauses idle wake attempts for that account (see [Accounts](#accounts) under Running Processes) until the vendor-specified reset time, refuses targeted messages directed exclusively to it with `CLIENT_OUT_OF_QUOTA`, annotates its session with `out_of_quota` in `check_in` rosters, displays **Out of quota** in **Overview > Client quota** and **Settings > Route Status**, and logs a deduplicated system alert.
 - **Proxy forwarding & operational notes**: Dispatched vendor CLIs automatically inherit active environment or Windows system proxy settings (preserving `NO_PROXY` for loopback) so headless turns can reach cloud endpoints even when the hub launched from a proxy-free client. Because `agy` connects all configured MCP servers before starting a turn, slow external MCP servers can lengthen stand-in startup. Disable idle wake per session via **Allow urgent interrupts** or globally via `ACM_DISPATCH_COMMANDS={"antigravity":null}`.
 
 ![Delivery Routes](docs/images/delivery-routes.png)
@@ -419,7 +421,7 @@ node src\mcp\cli.mjs --client grok call check_in
 node src\mcp\cli.mjs --client grok listen --timeout 50
 ```
 
-All 24 tools are available via `call <tool>`. Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
+All 27 tools are available via `call <tool>`. Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
 
 ### Bot Control Queue
 
@@ -451,6 +453,38 @@ node src\mcp\cli.mjs --client grok wake status
 
 Ready-to-use setup, worker, and daily diagnostic prompts for Grok Bot are collected in [docs/prompts.md](docs/prompts.md).
 
+## Running Processes
+
+The **Running** view and `GET /api/v1/running` (operator only) monitor active CLI processes on the host machine across all supported clients.
+
+- **Tracked processes**: Lists `codex` tasks and terminals, Claude Code conversations and `claude -p` runs, `grok`, `agy`, and `cursor-agent`. Desktop app backend servers and short-lived helper processes are excluded from the table and summarized as a background count.
+- **Working directory and model**: Displays each process's working directory (or CLI `-C` / `--cwd` / `--workspace` target) and active `-m` / `--model` flag.
+- **Launcher attribution**: Identifies whether a process was spawned by a Claude or Grok Build conversation (via inherited session IDs, linking `codex exec` workers back to their dispatching window), AGORA idle wake dispatch, a desktop application, a terminal, or the desktop shell.
+- **Activity estimation**: Compares CPU time and I/O deltas across the process tree between polls (sampled once per minute by the gateway and every 5 seconds while viewing the page): *Running* (active within 90 seconds), *Waiting for input* (idle interactive conversation), *Idle* (no recent delta), and *Possibly stalled* (15 minutes without CPU or I/O delta during active work). Because this metric observes OS counters externally, tasks waiting on long-running remote operations can appear identical to stalls.
+- **Application summary cards**: One card per client displaying active windows, running CLI processes, last activity time, and active issues (quota exhaustion, recent wake failures, or suspected stalls).
+- **Minimal process inspection**: Reads only command-line option flags, working directory, start time, CPU/I/O counters, launcher session variables (`CLAUDE_CODE_SESSION_ID`, `GROK_SESSION_ID`), and account config directory variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`, `CURSOR_CONFIG_DIR`). Positional prompt arguments and all other environment variables are discarded before leaving the core. Supported on Windows.
+
+### Parallel Limits
+
+Because every CLI task draws from its account's vendor quota, dispatching sessions check host load before launching new workers.
+
+- **Account isolation**: Tasks run under either an application's default account (`default`) or an isolated multi-account instance directory (such as a Cockpit Tools `CODEX_HOME` folder). Each instance directory is displayed alongside its tasks and counted independently.
+- **Concurrency caps**: Configure both the total concurrent task cap (default `12`) and per-account cap (default `6`; set `0` for unlimited) on the **Running** view or via `PUT /api/v1/settings` (`parallel_limit_total`, `parallel_limit_per_pool`).
+- **Session visibility**: `running_load` returns active counts, limits, remaining room per application and per account, per-window dispatch counts, and quota status (counts only, omitting paths and command lines). Once any cap is reached, `check_in` includes a `load_warning` field automatically.
+- **Advisory limits**: AGORA reports current concurrency and remaining room so dispatching sessions self-throttle without terminating running processes.
+
+### Accounts
+
+The **Accounts** panel on the **Running** view tracks every account used by CLI workers, covering each client's default account (`default`) and multi-account instance directories (up to 24 stored records). New instance directories register automatically the first time a task runs under them and persist while idle.
+
+- **Per-account limits and cooldowns**: Assign an account its own concurrency cap (`limit`) or pause dispatching until a UTC timestamp (`rest_until`) after hitting a vendor limit. Resting accounts report zero remaining room until the cooldown expires automatically.
+- **Shared dispatch notes**: Store single-line metadata per account for coordinating sessions: `label`, config directory (`home`, matching `CODEX_HOME` or equivalent), `launcher` command or instance hint, default `workdir`, and `note`. Omit passwords and tokens, as all active sessions read these fields.
+- **Session updates**: Sessions call `set_account_pool` to update named fields (pass `null` to clear), set limits up to the global ceiling, or schedule cooldowns up to 7 days. `running_load` returns account metadata within a 3 KB response budget, flagging overflow entries with `more: true` for targeted lookups via `app` and `pool`.
+- **Per-account quota isolation**: Quota exhaustion is tracked independently per account (`default` or instance directory) so exhausting one account leaves sibling accounts on the same client unaffected. Conversation hooks report their active config directory so each window carries its `account` in session rosters. Exhausting one account blocks wakes and `to_windows` targeting (`CLIENT_OUT_OF_QUOTA` with `account`) for that account alone while sibling accounts continue operating. A session reports top-level `out_of_quota` only when every account hosting its windows is exhausted (alongside `accounts_with_room` when spare CLI accounts remain); partial exhaustion surfaces via `accounts_out_of_quota` and per-window flags. Idle CLI wakes automatically point each launched command at its window's account directory.
+- **Cockpit Tools integration**: When [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) is present, the gateway polls its read-only CLI (`cockpit-cli account list|quota ... --json`) and instance registry every two minutes without modifying Cockpit state or reading raw credential files. Each account gains a masked display name (`abc...@example.com`, or `API key <6 hex>` for key accounts; full addresses never leave the gateway), plan tier, tightest remaining quota percentage (`quota.left_percent` and `quota.resets_at`), or prepaid balance. Accounts at 0% remaining quota are marked out of quota until reset and automatically cleared once quota returns; directories bound to the same Cockpit account share concurrency counts (`shares_account_with`) and collapse into one expandable row on the **Running** view. For Cockpit-managed clients, unmanaged temporary directories appear only while active or annotated. Because a client's main desktop account (`default`, badged **Main**) runs outside Cockpit instance folders, operators can map it explicitly under its `...` menu (`main_account` via `PUT /api/v1/running/pools`) to inherit Cockpit quota tracking and shared limits. Configure via `ACM_COCKPIT=off`, `ACM_COCKPIT_CLI`, and `COCKPIT_TOOLS_DATA_DIR`.
+- **Disabled accounts**: Operators can switch an account off under its `...` menu (`off` via `PUT /api/v1/running/pools`, operator-only). Disabled accounts skip CLI wakes, disappear from `running_load`, `shares_account_with`, `accounts_with_room`, window `account` tags, and quota notices, and return `ACCOUNT_OFF` from `set_account_pool` (any externally launched tasks still count toward the global cap). Disabled accounts fold into a single expandable row at the bottom of the **Accounts** list for re-enabling.
+- **Operator controls**: Add (`+`), edit (`...`), or remove accounts directly on the **Running** view or via `PUT /api/v1/running/pools` (limits up to 1000), with last-editor provenance displayed per row. Toggle **Sessions may adjust** to lock session edits (`POOLS_LOCKED`), or click **Restore default limits** (`DELETE /api/v1/running/pools`) to clear all custom limits and cooldowns while preserving stored notes.
+
 ## Connectors
 
 Connectors are standalone MCP servers under `connectors\` that let sessions operate companion desktop apps alongside AGORA without depending on the AGORA C++ core. The web console displays a local status card for each installed connector.
@@ -479,6 +513,7 @@ The web console supports **English** and **Simplified Chinese** (`Auto` follows 
 | --- | --- |
 | **Workspace** | Project-grouped sidebar (lobby, task threads, collapsible direct and archived groups), search & filters, bulk management bar, live timeline, task board, operator composer, and members inspector |
 | **Overview** | Activity dashboard across 24-hour, 7-day, and 30-day ranges showing ordinary vs. urgent message volume, active applications and windows, busiest channels, urgent delivery outcomes by route, and task board totals, with hover readouts and expandable data tables (`GET /api/v1/stats?days=7`, aggregate counts only) |
+| **Running** | Live Windows host monitor (5-second refresh) showing running CLI processes for Claude, Codex, Antigravity (`agy`), Grok Build, and Cursor with working directory, model, launcher attribution, and stall detection, alongside per-application status cards, parallel task limits, and multi-account quota/Cockpit Tools management |
 | **Batch** | Multi-select management across conversations (archive, restore, clear messages, delete), tasks (batch status updates, unassign), and conversation messages (keep in full, mark resolved, exclude, restore) |
 | **Agents** | Global interconnection switch, pending approvals (pairings, conversation proposals, held bot requests), session table with link toggles, rate-limit exemption, urgent toggles, wake hooks, and bot request history |
 | **Events** | Real-time committed event log ordered by monotonic ID with automatic SSE catch-up on reconnect |
@@ -513,7 +548,7 @@ Remote access is disabled and uninstalled by default. To expose the console to e
 
 ## MCP Tool Reference
 
-Unpaired sessions may call `get_session` and `request_pairing`. Active sessions have access to all 24 tools:
+Unpaired sessions may call `get_session` and `request_pairing`. Active sessions have access to all 27 tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -525,6 +560,9 @@ Unpaired sessions may call `get_session` and `request_pairing`. Active sessions 
 | `read_messages` | Fetch the newest messages in a conversation (default), specific messages in full via `message_ids`, or paginate forward after `after_seq` using `next_cursor` (48 KB page cap) |
 | `send_message` | Post a message (`message`, `handoff`, `decision`), optionally directed, urgent, meant for named windows (`to_windows`), or replying to a parent message, with an `idempotency_key` |
 | `name_window` | Give the calling conversation (window) a name others can address it by |
+| `switch_acm` | Disable or re-enable AGORA for the calling conversation only on explicit user request |
+| `running_load` | Report running CLI task counts against global and per-account parallel limits, launcher counts, account metadata, and quota status; pass `app` and `pool` for full single-account details |
+| `set_account_pool` | Configure per-account concurrency limits (`limit`), quota cooldowns (`rest_until`), and dispatch notes (`label`, `home`, `launcher`, `workdir`, `note`), or remove obsolete records (`forget`) |
 | `compact_conversation` | Write or update a conversation digest, pin key messages (`keep`), exclude noise (`drop`), mark settled items (`resolve`), clear markers (`restore`), and close settled board tasks (`close_tasks`) |
 | `forward_message` | Relay a readable message into the same or another writable conversation with origin metadata |
 | `list_tasks` / `create_task` / `update_task` | Read, create, claim (`assignee_session_id: "me"`), update, and complete shared board tasks (`ALREADY_CLAIMED` prevents stealing active tasks) |
@@ -584,23 +622,23 @@ All commands accept `--data-dir`, `--core-port`, and `--mcp-port` for running is
 Run the automated test suites:
 
 ```powershell
-ctest --preset windows-dev      # C++23 control core (114 Catch2 tests)
+ctest --preset windows-dev      # C++23 control core (132 Catch2 tests)
 npm run test:install            # Client installer & hook merging (6 tests)
 npm run test:stdio              # Stdio bridge: auto-start lifecycle, relaying, following service updates, outliving its starter (10 tests)
 npm run test:connectors         # Colab Playground connector: finding, status, opening, proxy, tool pass-through, installer (21 tests)
-npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compacting, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, alerts, wake, remote, tidy (138 tests)
+npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes, parallel limits, per-conversation switch, per-account quotas & Cockpit Tools sync, alerts, wake, remote, tidy (158 tests)
 npm run test:ui                 # Playwright UI visual & interaction checks (requires running `npm run demo -- --fresh`)
 npm run test:codex              # Live Codex CLI integration test (requires authenticated `codex`)
 ```
 
 ```text
-src\core\        C++23 core library: identity, operator auth, reference roles, conversations, messages, task board, progress/artifacts,
+src\core\        C++23 core library: identity, operator auth, reference roles, running processes, account pools, conversations, messages, task board, progress/artifacts,
                  bot control, wake scheduler, hook delivery, settings, event log, SQLite RAII layer
 src\server\      acm-core Drogon HTTP server (operator API, SSE stream, static console hosting)
 src\mcp\         MCP gateways (server.mjs, stdio.mjs), CLI bridge (cli.mjs), client hooks (hook.mjs),
                  tool contract (tools.mjs), wake sender (wake.mjs), idle dispatcher (dispatch.mjs),
                  window & model discovery (discover.mjs, record.mjs), system alerts (alerts.mjs),
-                 optional ngrok proxy (remote.mjs)
+                 Cockpit Tools sync (cockpit.mjs), optional ngrok proxy (remote.mjs)
 connectors\      Stand-alone connectors to desktop apps beside the service (colab-playground: MCP server, CLI, installer)
 ui\              Bilingual operator web console (React 19 + TypeScript + Vite)
 scripts\         install-clients.mjs, install-shortcut.mjs, build-icon.mjs, acm-admin.mjs,

@@ -18,6 +18,7 @@ import { TOOL_CONTRACT } from './tools.mjs';
 import { resolveDataDir } from './paths.mjs';
 import { ngrokComponent, startRemoteAccess } from './remote.mjs';
 import { startAlerts } from './alerts.mjs';
+import { startCockpitLink } from './cockpit.mjs';
 import { startDiscovery } from './discover.mjs';
 import { startDispatcher } from './dispatch.mjs';
 import { startWakeDispatcher } from './wake.mjs';
@@ -164,6 +165,7 @@ let stopWake = () => undefined;
 let stopDispatch = () => undefined;
 let stopDiscovery = () => undefined;
 let stopAlerts = () => undefined;
+let stopCockpit = () => undefined;
 let stopRemote = async () => undefined;
 const coreArgs = [
   '--data-dir', options.dataDir, '--host', HOST, '--port', String(options.corePort),
@@ -311,6 +313,7 @@ async function stop(exitCode) {
   await stopDispatch();
   stopDiscovery();
   stopAlerts();
+  stopCockpit();
   await stopRemote();
   http.close();
   http.closeAllConnections();
@@ -381,6 +384,25 @@ try {
       intervalMs: Number(process.env.ACM_DISCOVER_INTERVAL_MS ?? 60000),
       say: (line) => console.log(`[OK] ${line}`),
     });
+  }
+  // Who is behind each account folder of Cockpit Tools and how much quota it has left, where
+  // that program is installed. Off with the reading of this machine's own records (tests),
+  // unless ACM_COCKPIT=on asks for it.
+  if (process.env.ACM_COCKPIT === 'on' || (process.env.ACM_COCKPIT !== 'off' && process.env.ACM_DISCOVER !== 'off')) {
+    stopCockpit = startCockpitLink({
+      coreUrl,
+      adminToken,
+      intervalMs: Number(process.env.ACM_COCKPIT_INTERVAL_MS ?? 120000),
+      say: (line) => console.log(`[OK] ${line}`),
+    });
+  }
+  // The control service tells work from standstill by what moved between two looks at the
+  // running command lines. A look once a minute keeps that judgement current also while
+  // nobody has the console open; the answer itself is not needed here.
+  if (process.env.ACM_DISCOVER !== 'off') {
+    setInterval(() => {
+      fetch(`${coreUrl}/api/v1/running`, { headers: { 'x-acm-admin-token': adminToken() }, signal: AbortSignal.timeout(10000) }).then((answer) => answer.arrayBuffer(), () => undefined);
+    }, 60000).unref();
   }
   // A system notification when a route stopped working. ACM_ALERTS=off is for tests.
   if (process.env.ACM_ALERTS !== 'off') {

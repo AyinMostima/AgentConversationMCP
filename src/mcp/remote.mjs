@@ -26,7 +26,7 @@ import { dirname, join } from 'node:path';
 // The official ngrok SDK, pinned to the version this was checked against.
 const NGROK_PACKAGE = '@ngrok/ngrok@1.8.0';
 
-const NOT_FORWARDED = ['/api/v1/remote-access/config', '/api/v1/remote-access/report', '/api/v1/wake/claim', '/api/v1/wake/report', '/api/v1/delivery/claim', '/api/v1/delivery/report'];
+const NOT_FORWARDED = ['/api/v1/remote-access/config', '/api/v1/remote-access/report', '/api/v1/wake/claim', '/api/v1/wake/report', '/api/v1/delivery/claim', '/api/v1/delivery/report', '/api/v1/running/accounts'];
 const MAX_FAILURES = 20;
 const LOCKOUT_MS = 10 * 60 * 1000;
 

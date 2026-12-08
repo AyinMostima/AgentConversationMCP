@@ -29,7 +29,7 @@
     "admin": "node scripts/acm-admin.mjs",
     "demo": "node scripts/demo.mjs",
     "build:ui": "npm --prefix ui install --no-fund --no-audit && npm --prefix ui run build",
-    "test:mcp": "node --test --test-concurrency=1 test/mcp/transport.spec.mjs test/mcp/interconnect.spec.mjs test/mcp/cli.spec.mjs test/mcp/remote.spec.mjs test/mcp/hook.spec.mjs test/mcp/alerts.spec.mjs test/mcp/tidy.spec.mjs test/mcp/wake.spec.mjs test/mcp/startup.spec.mjs test/mcp/window.spec.mjs test/mcp/dispatch.spec.mjs test/mcp/discover.spec.mjs test/mcp/compact.spec.mjs test/mcp/appearance.spec.mjs test/mcp/history.spec.mjs test/mcp/waiting.spec.mjs test/mcp/bounds.spec.mjs test/mcp/account.spec.mjs test/mcp/grokbuild.spec.mjs test/mcp/cursor.spec.mjs test/mcp/roles.spec.mjs test/mcp/connectors.spec.mjs",
+    "test:mcp": "node --test --test-concurrency=1 test/mcp/transport.spec.mjs test/mcp/interconnect.spec.mjs test/mcp/cli.spec.mjs test/mcp/remote.spec.mjs test/mcp/hook.spec.mjs test/mcp/alerts.spec.mjs test/mcp/tidy.spec.mjs test/mcp/wake.spec.mjs test/mcp/startup.spec.mjs test/mcp/window.spec.mjs test/mcp/switch.spec.mjs test/mcp/accounts.spec.mjs test/mcp/dispatch.spec.mjs test/mcp/discover.spec.mjs test/mcp/compact.spec.mjs test/mcp/appearance.spec.mjs test/mcp/history.spec.mjs test/mcp/waiting.spec.mjs test/mcp/bounds.spec.mjs test/mcp/account.spec.mjs test/mcp/grokbuild.spec.mjs test/mcp/cursor.spec.mjs test/mcp/roles.spec.mjs test/mcp/connectors.spec.mjs test/mcp/running.spec.mjs",
     "test:stdio": "node --test test/mcp/stdio.spec.mjs",
     "test:connectors": "node --test test/connectors/colab-playground.spec.mjs test/connectors/colab-playground-install.spec.mjs",
     "install:colab-playground": "node connectors/colab-playground/install.mjs",

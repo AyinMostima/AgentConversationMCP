@@ -389,6 +389,66 @@ void Windows::note_model(const Session& session, const Window* window, const std
     }
 }
 
+std::optional<std::string> Windows::off_since(std::string_view window_id) {
+    Statement row = database_.query("SELECT off_at FROM windows WHERE window_id = ?", window_id);
+    return row.step() ? row.optional_text(0) : std::nullopt;
+}
+
+bool Windows::switch_acm(std::string_view window_id, bool on, std::string_view by) {
+    Statement row = database_.query(
+        "SELECT w.off_at, w.session_id, s.project_id, w.name FROM windows w JOIN agent_sessions s ON s.session_id = "
+        "w.session_id WHERE w.window_id = ?",
+        window_id);
+    if (!row.step()) {
+        fail("NOT_FOUND", std::format("window {} does not exist", window_id));
+    }
+    const bool is_on = !row.optional_text(0).has_value();
+    if (is_on == on) {
+        return false;
+    }
+    const std::string session_id = row.text(1);
+    const std::string project_id = row.text(2);
+    const std::string name = row.text(3);
+    if (on) {
+        database_.execute("UPDATE windows SET off_at = NULL, off_by = NULL WHERE window_id = ?", window_id);
+    } else {
+        // Nobody waits for it any more: a watcher of its own is let go as well.
+        database_.execute("UPDATE windows SET off_at = ?, off_by = ?, watch_id = NULL, watch_seen_at = NULL WHERE window_id = ?",
+                          to_rfc3339(clock_()), by, window_id);
+    }
+    events_.append("window.switched", {.project_id = project_id, .actor_id = session_id}, window_id,
+                   {{"window_id", window_id}, {"name", name}, {"acm", on ? "on" : "off"}, {"by", std::string(by)}});
+    return true;
+}
+
+json Windows::admin_switch(std::string_view window_id, const json& args) {
+    const auto wanted = require_string(args, "acm", 8);
+    if (wanted != "on" && wanted != "off") {
+        fail("INVALID_ARGUMENT", "acm must be on or off");
+    }
+    return database_.transaction([&] {
+        switch_acm(window_id, wanted == "on", "operator");
+        return view(window_id);
+    });
+}
+
+std::string Windows::switched_notice(std::string_view name, bool on) {
+    return on ? std::format("[ACM] AGORA is on again for this conversation (window \"{}\"). Call the acm check_in tool to see "
+                            "what was written meanwhile.",
+                            name)
+              : std::format("[ACM] AGORA is now off for this conversation (window \"{}\"), as asked. Nothing other sessions "
+                            "write is shown here and this conversation is not woken; what is written to it waits. Do not call "
+                            "check_in or other acm tools until it is switched on again: by a prompt line \"acm on\", or the "
+                            "acm switch_acm tool with on true when the user asks for it.",
+                            name);
+}
+
+std::string Windows::off_reminder(std::string_view name, std::string_view since) {
+    return std::format("[ACM] AGORA is off for this conversation (window \"{}\") since {}. Leave the acm tools alone unless "
+                       "the user asks for them; a prompt line \"acm on\", or switch_acm with on true, switches it on again.",
+                       name, since);
+}
+
 json Windows::admin_rename(std::string_view window_id, const json& args) {
     const auto name = require_string(args, "name", 48);
     return database_.transaction([&] {
@@ -402,7 +462,7 @@ std::vector<Window> Windows::lookup(std::string_view project_id, const std::vect
     const auto live_since = to_rfc3339(clock_() - std::chrono::seconds(kLiveSeconds));
     for (const auto& handle : handles) {
         Statement row = database_.query(
-            "SELECT w.window_id, w.session_id, w.name FROM windows w JOIN agent_sessions s ON s.session_id = "
+            "SELECT w.window_id, w.session_id, w.name, w.off_at FROM windows w JOIN agent_sessions s ON s.session_id = "
             "w.session_id WHERE s.project_id = ? AND s.status = 'active' AND w.seen_at > ? AND w.addressable = 1 "
             "AND (w.window_id = ? OR lower(w.name) = lower(?)) ORDER BY w.seen_at DESC LIMIT 1",
             project_id, live_since, handle, handle);
@@ -413,7 +473,7 @@ std::vector<Window> Windows::lookup(std::string_view project_id, const std::vect
             Statement all = database_.query(
                 "SELECT w.name, w.title, w.client, w.cwd FROM windows w JOIN agent_sessions s ON s.session_id = "
                 "w.session_id WHERE s.project_id = ? AND s.status = 'active' AND w.seen_at > ? AND w.addressable = 1 "
-                "ORDER BY w.name",
+                "AND w.off_at IS NULL ORDER BY w.name",
                 project_id, live_since);
             while (all.step()) {
                 names.push_back(all.text(0));
@@ -428,6 +488,14 @@ std::vector<Window> Windows::lookup(std::string_view project_id, const std::vect
                  {{"window", handle}, {"windows", names}, {"choices", choices}});
         }
         const Window window{row.text(0), row.text(1), row.text(2)};
+        if (const auto off = row.optional_text(3)) {
+            fail("WINDOW_OFF",
+                 std::format("window {} has AGORA switched off for its conversation since {}: it is shown nothing and is not "
+                             "woken until that conversation switches it on again. Choose another window, or write to its "
+                             "session as a whole",
+                             window.name, *off),
+                 {{"window", window.name}, {"off_since", *off}});
+        }
         if (std::ranges::none_of(found, [&](const Window& entry) { return entry.window_id == window.window_id; })) {
             found.push_back(window);
         }
@@ -464,7 +532,7 @@ std::string Windows::client_of(std::string_view window_id) {
 json Windows::of_session(std::string_view session_id, const Window* self, std::int64_t limit) {
     json windows = json::array();
     Statement rows = database_.query(
-        "SELECT window_id, name, event, seen_at, watch_seen_at, cwd, imported, title, model FROM windows WHERE session_id = ?1 "
+        "SELECT window_id, name, event, seen_at, watch_seen_at, cwd, imported, title, model, off_at, pool FROM windows WHERE session_id = ?1 "
         "AND seen_at > ?2 AND addressable = 1 ORDER BY (window_id = ?3) DESC, seen_at DESC LIMIT ?4",
         session_id, to_rfc3339(clock_() - std::chrono::seconds(kLiveSeconds)),
         self != nullptr ? self->window_id : std::string(), limit);
@@ -481,14 +549,54 @@ json Windows::of_session(std::string_view session_id, const Window* self, std::i
                            {"is_you", self != nullptr && self->window_id == rows.text(0)},
                            // Known from its client's record only: it is woken when named, not by a message to everybody.
                            {"imported", rows.integer(6) != 0}});
+        // Switched off by its own conversation: it takes no messages and is not woken.
+        if (const auto off = rows.optional_text(9)) {
+            windows.back()["acm"] = "off";
+            windows.back()["off_since"] = *off;
+        }
+        // Not its application's usual account: the instance of a multi-account tool it runs under.
+        if (const auto pool = rows.optional_text(10); pool && !pool->empty()) {
+            windows.back()["account"] = *pool;
+        }
     }
     return windows;
+}
+
+void Windows::note_account(std::string_view window_id, const std::optional<std::string>& pool) {
+    if (!pool || pool->size() > 64 ||
+        std::ranges::any_of(*pool, [](unsigned char letter) { return letter < 0x20 || letter == 0x7f; })) {
+        return;
+    }
+    const std::string name = *pool == "default" ? std::string() : *pool;
+    database_.execute("UPDATE windows SET pool = NULLIF(?1, '') WHERE window_id = ?2 AND COALESCE(pool, '') <> ?1", name, window_id);
+}
+
+std::pair<std::string, std::string> Windows::account_of(std::string_view window_id) {
+    Statement row = database_.query("SELECT COALESCE(client, ''), COALESCE(pool, '') FROM windows WHERE window_id = ?", window_id);
+    return row.step() ? std::pair{row.text(0), row.text(1)} : std::pair<std::string, std::string>{};
+}
+
+std::vector<std::pair<std::string, std::string>> Windows::accounts_of_session(std::string_view session_id) {
+    std::vector<std::pair<std::string, std::string>> accounts;
+    for (const std::string& since : {to_rfc3339(clock_() - std::chrono::seconds(kLiveSeconds)), std::string()}) {
+        Statement rows = database_.query(
+            "SELECT DISTINCT client, COALESCE(pool, '') FROM windows WHERE session_id = ? AND client <> '' AND seen_at > ? "
+            "ORDER BY 1, 2 LIMIT 32",
+            session_id, since);
+        while (rows.step()) {
+            accounts.emplace_back(rows.text(0), rows.text(1));
+        }
+        if (!accounts.empty()) {
+            break;
+        }
+    }
+    return accounts;
 }
 
 json Windows::view(std::string_view window_id) {
     Statement row = database_.query(
         "SELECT window_id, session_id, client, name, event, seen_at, watch_seen_at, cwd, runs, hooked, addressable, "
-        "created_at FROM windows WHERE window_id = ?",
+        "created_at, off_at, off_by, pool FROM windows WHERE window_id = ?",
         window_id);
     if (!row.step()) {
         fail("NOT_FOUND", std::format("window {} does not exist", window_id));
@@ -506,6 +614,12 @@ json Windows::view(std::string_view window_id) {
             // Whether its client ran a hook for it, and whether its client can still be handed a message for it.
             {"hooked", row.integer(9) != 0},
             {"addressable", row.integer(10) != 0},
+            // Whether the service is on for this conversation; since when and by whom it is off.
+            {"acm", row.optional_text(12) ? "off" : "on"},
+            {"off_since", nullable(row.optional_text(12))},
+            {"off_by", nullable(row.optional_text(13))},
+            // The account it runs under: "default" is its application's usual one.
+            {"account", row.optional_text(14).value_or("").empty() ? std::string("default") : *row.optional_text(14)},
             {"created_at", row.text(11)}};
 }
 

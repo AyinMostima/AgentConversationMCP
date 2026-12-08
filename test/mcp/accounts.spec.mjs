@@ -1,0 +1,437 @@
+// Test for accounts told apart, against the real service, the real bridge, the
+// real hook program and the real link to Cockpit Tools (with a stand-in for its
+// command line and a register of instances made for the test): one application
+// runs under several accounts, each with a quota of its own. The quota of one
+// being used up stops the conversations of that account and no other; who is
+// behind an account folder and how much it has left is read from the
+// multi-account tool, with names shortened before they leave the gateway.
+//
+// Run: node --test test/mcp/accounts.spec.mjs
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { instancesOf, poolOf, quotaOf, readAccounts, shortName } from '../../src/mcp/cockpit.mjs';
+import { accountOf } from '../../src/mcp/hook.mjs';
+import { freePort, repoRoot, startService } from '../support/service.mjs';
+
+const runId = randomBytes(4).toString('hex');
+const base = mkdtempSync(join(tmpdir(), `acm-accounts-${runId}-`));
+const dataDir = join(base, 'data');
+const queuedFile = join(base, 'queued.jsonl');
+const standIn = join(base, 'codex-stand-in.mjs');
+// Stands in for "codex queue": the conversation it was asked to continue, and the account folder it was pointed at.
+writeFileSync(standIn, `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(queuedFile)}, JSON.stringify({ thread: process.argv[2], home: process.env.CODEX_HOME ?? null }) + '\\n');\n`);
+
+// What Cockpit Tools has on this computer, as far as the link reads it.
+const cockpit = join(base, 'cockpit');
+const folder = (name) => join(cockpit, 'instances', 'codex', name);
+const INSTANCES = [
+  { platform: 'codex', instance: 'i-1', folder: folder('cli-aaa'), account_id: 'codex_a' },
+  { platform: 'codex', instance: 'i-2', folder: folder('cli-bbb'), account_id: 'codex_b' },
+  { platform: 'codex', instance: 'i-3', folder: folder('inst-ccc'), account_id: 'codex_b' },
+  { platform: 'codex', instance: 'i-4', folder: folder('cli-key'), account_id: 'codex_key' },
+  // The application's usual account, and a platform that is no application here: not the link's to speak for.
+  { platform: 'codex', instance: '__default__', folder: join(base, 'home', '.codex'), account_id: 'codex_a' },
+  { platform: 'windsurf', instance: 'i-9', folder: join(cockpit, 'instances', 'windsurf', 'w-1'), account_id: 'ws_1' },
+];
+const resetAt = Math.floor(Date.now() / 1000) + 2 * 86400;
+const state = join(base, 'cockpit-state');
+mkdirSync(state, { recursive: true });
+mkdirSync(cockpit, { recursive: true });
+// Stands in for cockpit-cli: answers "account list" and "account quota" as the real one does, and writes down what it was asked.
+const fakeCli = join(base, 'cockpit-cli.mjs');
+writeFileSync(fakeCli, `import { appendFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+const [state, ...asked] = process.argv.slice(2);
+appendFileSync(join(state, 'calls.log'), asked.join(' ') + '\\n');
+const now = Math.floor(Date.now() / 1000);
+const [group, verb, platform, id] = asked;
+if (group === 'account' && verb === 'codex-status') {
+  // Which account the tool itself has selected for the application: not thereby the usual one.
+  console.log(JSON.stringify({ boundAccountId: 'codex_a', instanceId: '__default__', launchMode: 'app', running: false }));
+  process.exit(0);
+}
+if (group !== 'account' || platform !== 'codex' || asked.at(-1) !== '--json') {
+  console.error('Error: unknown');
+  process.exit(2);
+}
+if (verb === 'list') {
+  console.log(JSON.stringify([
+    { id: 'codex_a', email: 'firstperson@example.com', name: null, plan: 'promax', tags: [] },
+    { id: 'codex_b', email: 'second@example.org', name: null, plan: 'plus', tags: [] },
+    { id: 'codex_key', email: 'api-key', name: 'api.reseller.example', plan: 'API_KEY', tags: [] },
+  ]));
+} else if (verb === 'quota') {
+  const data = id === 'codex_a' ? { hourly: { remainingPercent: existsSync(join(state, 'refilled')) ? 80 : 0, resetAt: ${resetAt}, windowMinutes: 10080 }, resetCreditsAvailable: 0 }
+    : id === 'codex_b' ? { hourly: { remainingPercent: 97, resetAt: now + 3600, windowMinutes: 300 }, weekly: { remainingPercent: 95, resetAt: ${resetAt + 5 * 86400}, windowMinutes: 10080 } }
+    : { providerUsage: { balance: 12.5, remaining: 12.5, todayCost: 1 } };
+  console.log(JSON.stringify({ accountId: id, platform, quota: { data, status: 'available', updatedAt: now - 60 } }));
+} else {
+  process.exit(2);
+}
+`);
+/** Writes Cockpit's register of instances: the SQLite file where this Node can, and the list beside it. */
+async function register(dir, rows) {
+  writeFileSync(join(dir, 'codex_instances.json'), JSON.stringify({ instances: rows.filter((row) => row.platform === 'codex' && row.instance !== '__default__').map((row) => ({ id: row.instance, userDataDir: row.folder, bindAccountId: row.account_id })) }));
+  const emit = process.emitWarning;
+  try {
+    process.emitWarning = () => undefined;
+    const { DatabaseSync } = await import('node:sqlite');
+    const database = new DatabaseSync(join(dir, 'instance_registry.sqlite'));
+    database.exec('CREATE TABLE instance_profiles (registry TEXT NOT NULL, position INTEGER NOT NULL, instance_id TEXT NOT NULL, user_data_dir TEXT NOT NULL, account_id TEXT, profile TEXT NOT NULL, PRIMARY KEY(registry, position))');
+    const insert = database.prepare('INSERT INTO instance_profiles VALUES (?, ?, ?, ?, ?, ?)');
+    rows.forEach((row, position) => insert.run(`${row.platform}_instances.json`, position, row.instance, row.folder, row.account_id, '{}'));
+    database.close();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    process.emitWarning = emit;
+  }
+}
+
+process.env.ACM_DISPATCH_INTERVAL_MS = '250';
+process.env.ACM_DISPATCH_COMMANDS = JSON.stringify({ codex: [process.execPath, standIn] });
+process.env.ACM_COCKPIT = 'on';
+process.env.ACM_COCKPIT_INTERVAL_MS = '700';
+process.env.ACM_COCKPIT_CLI = JSON.stringify([process.execPath, fakeCli, state]);
+process.env.COCKPIT_TOOLS_DATA_DIR = cockpit;
+
+let service;
+let instance;
+let codex;
+let claude;
+let lobby;
+let key = 0;
+const open = [];
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+async function waitFor(check, timeoutMs, what) {
+  for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; ) {
+    if (await check()) {
+      return;
+    }
+    await sleep(150);
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+async function bridge(client, env = {}) {
+  const sdk = new Client({ name: `${client}-stand-in`, version: '0.0.1' });
+  await sdk.connect(new StdioClientTransport({ command: process.execPath, args: [join(repoRoot, 'src', 'mcp', 'stdio.mjs'), '--client', client, ...instance, '--no-autostart'], env: { SystemRoot: process.env.SystemRoot ?? '', PATH: process.env.PATH ?? '', ...env } }));
+  open.push(sdk);
+  return sdk;
+}
+async function call(sdk, name, args = {}, meta = undefined) {
+  const response = await sdk.callTool({ name, arguments: args, ...(meta === undefined ? {} : { _meta: meta }) });
+  return response.isError ? { ok: false, error: response.structuredContent.error } : { ok: true, result: response.structuredContent };
+}
+const alpha = { threadId: 'thread-alpha', 'x-codex-turn-metadata': { thread_id: 'thread-alpha', thread_source: 'user' } };
+const beta = { threadId: 'thread-beta', 'x-codex-turn-metadata': { thread_id: 'thread-beta', thread_source: 'user' } };
+/** Runs the hook program as the client would for one conversation, with the environment its application gives it. */
+function hook(client, event, input, env = {}) {
+  return new Promise((done, fail) => {
+    const child = spawn(process.execPath, [join(repoRoot, 'src', 'mcp', 'hook.mjs'), '--client', client, '--event', event, '--data-dir', dataDir, '--core-port', instance[3]], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } });
+    let stdout = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
+    child.once('error', fail);
+    child.once('exit', () => done(stdout === '' ? '' : JSON.parse(stdout).hookSpecificOutput.additionalContext));
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+// The second conversation runs in an instance of the multi-account tool.
+const SECOND = { CODEX_HOME: folder('cli-bbb') };
+const queued = () => (existsSync(queuedFile) ? readFileSync(queuedFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
+const say = (body, extra = {}) => call(claude, 'send_message', { conversation_id: lobby, body, idempotency_key: `k${++key}`, ...extra });
+const rosterOf = async (sdk, name, meta) => (await call(sdk, 'check_in', {}, meta)).result.project_sessions.find((entry) => entry.display_name === name);
+const windowOf = (entry, name) => entry.windows.find((window) => window.name === name);
+const limit = (body) => service.admin('POST', '/api/v1/delivery/limit', body);
+const pools = async () => (await call(claude, 'running_load')).result.applications.find((entry) => entry.app === 'codex')?.pools ?? [];
+const pool = async (name) => (await pools()).find((entry) => entry.pool === name);
+const soon = () => new Date(Date.now() + 3600_000).toISOString();
+
+describe('accounts of one application, told apart', { concurrency: false }, () => {
+  before(async () => {
+    await register(cockpit, INSTANCES);
+    const ports = { mcpPort: await freePort(), corePort: await freePort() };
+    service = await startService({ dataDir, ...ports });
+    instance = ['--data-dir', dataDir, '--core-port', String(ports.corePort), '--mcp-port', String(ports.mcpPort)];
+    codex = await bridge('codex');
+    claude = await bridge('claude', { CLAUDE_CODE_SESSION_ID: 'conv-lead' });
+    lobby = (await call(claude, 'check_in')).result.conversations.find((entry) => entry.kind === 'lobby').conversation_id;
+    await call(codex, 'check_in', {}, alpha);
+    await call(codex, 'check_in', {}, beta);
+    await call(codex, 'name_window', { name: 'alpha' }, alpha);
+    await call(codex, 'name_window', { name: 'beta' }, beta);
+  });
+
+  after(async () => {
+    for (const sdk of open) {
+      await sdk.close().catch(() => undefined);
+    }
+    await service.stop();
+    await rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+
+  it('knows which account a conversation runs under, from where its application is pointed', async () => {
+    assert.equal(accountOf('codex', {}), 'default');
+    assert.equal(accountOf('codex', { CODEX_HOME: 'C:\\Users\\someone\\.codex\\' }), 'default');
+    assert.equal(accountOf('codex', SECOND), 'cli-bbb');
+    assert.equal(accountOf('claude', { CLAUDE_CONFIG_DIR: '/home/someone/.cockpit_tools/instances/claude/cli-1/' }), 'cli-1');
+    assert.equal(accountOf('antigravity', { CODEX_HOME: 'x' }), 'default');
+    await hook('codex', 'start', { session_id: 'thread-alpha' });
+    await hook('codex', 'start', { session_id: 'thread-beta' }, SECOND);
+    const entry = await rosterOf(claude, 'Codex');
+    assert.deepEqual([windowOf(entry, 'alpha').account, windowOf(entry, 'beta').account], [undefined, 'cli-bbb']);
+    // Back under the usual account: said as plainly.
+    await hook('codex', 'prompt', { session_id: 'thread-beta' });
+    assert.equal(windowOf(await rosterOf(claude, 'Codex'), 'beta').account, undefined);
+    await hook('codex', 'prompt', { session_id: 'thread-beta' }, SECOND);
+    assert.equal(windowOf(await rosterOf(claude, 'Codex'), 'beta').account, 'cli-bbb');
+  });
+
+  it('reads who is behind each account folder and how much it has left from the multi-account tool', async () => {
+    await waitFor(async () => (await pool('cli-key')) !== undefined, 20000, 'the link to tell the accounts');
+    const first = await pool('cli-aaa');
+    // Nothing left: out of quota until its window starts anew, and no room whatever its limit.
+    assert.deepEqual([first.account, first.plan, first.quota.left_percent, first.room], ['fir...@example.com', 'promax', 0, 0]);
+    assert.equal(first.out_of_quota_until, new Date(resetAt * 1000).toISOString());
+    assert.equal(first.quota.resets_at, first.out_of_quota_until);
+    // The tightest of its windows is told; two folders of one account are said to share it.
+    const second = await pool('cli-bbb');
+    assert.deepEqual([second.account, second.plan, second.quota.left_percent, second.shares_account_with, second.account_tasks], ['sec...@example.org', 'plus', 95, ['inst-ccc'], 0]);
+    assert.equal(second.out_of_quota_until, undefined);
+    assert.ok(second.room > 0 && second.home.endsWith('cli-bbb'));
+    assert.deepEqual((await pool('inst-ccc')).shares_account_with, ['cli-bbb']);
+    // A prepaid key: what is left on it, and a name that is no address.
+    const keyed = await pool('cli-key');
+    assert.match(keyed.account, /^API key [0-9a-f]{6}$/);
+    assert.deepEqual([keyed.plan, keyed.balance, keyed.quota], ['api_key', '12.50', undefined]);
+    // The usual account is listed, and is nobody's until the operator says whose: not what the tool
+    // has selected, nor a platform that is no application here.
+    // (Tasks that really run on this computer may add accounts of their own to the list.)
+    const listed = (await pools()).map((entry) => entry.pool);
+    assert.ok(['default', 'cli-aaa', 'cli-bbb', 'cli-key', 'inst-ccc'].every((name) => listed.includes(name)), listed.join(' '));
+    const usual = await pool('default');
+    assert.ok(!listed.includes('.codex') && !listed.includes('w-1') && usual.account === undefined && usual.account_key === undefined, listed.join(' '));
+    // Folders of one account carry the same key, which says nothing about the account.
+    assert.match(second.account_key, /^[0-9a-f]{6}$/);
+    assert.equal((await pool('inst-ccc')).account_key, second.account_key);
+    assert.notEqual(first.account_key, second.account_key);
+    // The operator is told where this comes from; nobody is told an address in full, or a key's provider.
+    const view = await service.admin('GET', '/api/v1/running');
+    assert.deepEqual([view.load.link.source, view.load.link.accounts, view.load.link.folders, view.load.link.fresh, view.load.link.problem], ['cockpit', 3, 4, true, null]);
+    const application = view.load.applications.find((entry) => entry.app === 'codex');
+    // What the operator can choose the usual account from: the three accounts the tool manages.
+    assert.deepEqual(application.tool_accounts.map((entry) => entry.account.replace(/[0-9a-f]{6}$/, '#')).sort(), ['API key #', 'fir...@example.com', 'sec...@example.org']);
+    assert.deepEqual(application.tool_accounts.filter((entry) => entry.current).map((entry) => entry.account), ['fir...@example.com']);
+    assert.equal(application.main_account, null);
+    const shared = (await call(claude, 'running_load')).result;
+    assert.ok(shared.link === undefined && shared.applications.every((entry) => entry.tool_accounts === undefined && entry.main_account === undefined), 'which accounts there are to choose from is the operator\'s to see');
+    assert.deepEqual([application.out_of_quota_until, application.accounts_out_of_quota], [null, 1]);
+    assert.deepEqual(application.pools.filter((entry) => entry.out_of_quota_until !== undefined).map((entry) => entry.pool), ['cli-aaa']);
+    const everything = JSON.stringify(view) + JSON.stringify((await call(claude, 'running_load')).result) + JSON.stringify(await service.admin('GET', '/api/v1/bootstrap'));
+    for (const secret of ['firstperson', 'second@', 'reseller', 'codex_a', 'codex_b', 'codex_key']) {
+      assert.ok(!everything.includes(secret), `${secret} stays with the gateway`);
+    }
+    // The tool was only asked to list, to tell quotas and to say which account it has selected.
+    const asked = new Set(readFileSync(join(state, 'calls.log'), 'utf8').trim().split('\n'));
+    assert.deepEqual([...asked].sort(), ['account codex-status --json', 'account list claude_manager --json', 'account list codex --json', 'account quota codex codex_a --json', 'account quota codex codex_b --json', 'account quota codex codex_key --json']);
+    // An account the tool reads as empty is marked like one whose client said so.
+    const marks = (await service.admin('GET', '/api/v1/bootstrap')).client_limits;
+    assert.deepEqual([marks['codex/cli-aaa'].until, marks['codex/cli-aaa'].source], [first.out_of_quota_until, 'cockpit']);
+    assert.equal(marks.codex, undefined);
+  });
+
+  it('stops the conversations of the account whose quota is used up, and no others', async () => {
+    const until = soon();
+    await limit({ client: 'codex', until, detail: 'You have hit your usage limit.' });
+    // The session is not out: one of its conversations runs under another account.
+    const entry = await rosterOf(claude, 'Codex');
+    assert.equal(entry.out_of_quota, undefined);
+    assert.deepEqual(entry.accounts_out_of_quota, [{ account: 'default', until }]);
+    assert.deepEqual([windowOf(entry, 'alpha').out_of_quota, windowOf(entry, 'beta').out_of_quota], [true, undefined]);
+    // Naming the conversation that is out is refused, with the account; naming the other, or both, is not.
+    const refused = await say('alpha: take the review', { to_windows: ['alpha'], urgent: true });
+    assert.equal(refused.error.code, 'CLIENT_OUT_OF_QUOTA');
+    assert.deepEqual([refused.error.details.account, refused.error.details.until], ['default', until]);
+    // Both sit idle; a message for both wakes the one that has quota, pointed at its account's folder.
+    await hook('codex', 'stop', { session_id: 'thread-alpha' });
+    await hook('codex', 'stop', { session_id: 'thread-beta' }, SECOND);
+    assert.equal((await say('alpha and beta: report status', { to_windows: ['alpha', 'beta'], urgent: true })).ok, true);
+    await waitFor(() => queued().length === 1, 15000, 'the conversation with quota to be handed its message');
+    assert.deepEqual(queued()[0], { thread: 'thread-beta', home: folder('cli-bbb') });
+    await sleep(1500);
+    assert.equal(queued().length, 1, 'the conversation without quota is left alone');
+    // The load says which account is out; the application is not.
+    await waitFor(async () => (await pool('default'))?.out_of_quota_until === until, 15000, 'the load to list the usual account as out');
+    assert.equal((await pool('default')).room, 0);
+    const load = (await call(claude, 'running_load')).result;
+    assert.equal(load.applications.find((application) => application.app === 'codex').out_of_quota_until, null);
+    assert.match(load.advice, /out_of_quota_until/);
+
+    // The other account runs out as well: now the session is out, and is told who still takes tasks.
+    await limit({ client: 'codex', pool: 'cli-bbb', until, detail: 'usage_limit_exceeded' });
+    await waitFor(async () => (await pool('inst-ccc'))?.out_of_quota_until === until, 15000, 'the folder of the same account to be out too');
+    const out = (await rosterOf(claude, 'Codex')).out_of_quota;
+    assert.deepEqual([out.until, out.account, out.client], [until, 'default', 'codex']);
+    // (Accounts of tasks that really run on this computer may be named as well.)
+    assert.ok(out.accounts_with_room.includes('cli-key') && !['default', 'cli-aaa', 'cli-bbb', 'inst-ccc'].some((name) => out.accounts_with_room.includes(name)), JSON.stringify(out.accounts_with_room));
+    assert.equal((await say('beta: one more', { to_windows: ['beta'] })).error.code, 'CLIENT_OUT_OF_QUOTA');
+    assert.equal((await service.admin('GET', '/api/v1/running')).sessions.find((session) => session.display_name === 'Codex').out_of_quota.until, until);
+
+    // The usual account has quota again: its conversation takes messages, the other still does not.
+    await limit({ client: 'codex' });
+    const back = await rosterOf(claude, 'Codex');
+    assert.equal(back.out_of_quota, undefined);
+    assert.deepEqual(back.accounts_out_of_quota, [{ account: 'cli-bbb', until }]);
+    assert.equal((await say('alpha: welcome back', { to_windows: ['alpha'] })).ok, true);
+    await limit({ client: 'codex', pool: 'cli-bbb' });
+    assert.equal((await rosterOf(claude, 'Codex')).accounts_out_of_quota, undefined);
+  });
+
+  it('lets the operator say which of the tool\'s accounts the usual one is', async () => {
+    const application = async () => (await service.admin('GET', '/api/v1/running')).load.applications.find((entry) => entry.app === 'codex');
+    const keyOf = async (name) => (await application()).tool_accounts.find((entry) => entry.account === name).key;
+    const marks = async () => (await service.admin('GET', '/api/v1/bootstrap')).client_limits;
+    const secondKey = await keyOf('sec...@example.org');
+    // A session writes down what it knows about the usual account, not whose it is.
+    await call(claude, 'set_account_pool', { app: 'codex', note: 'the desktop program itself', main_account: secondKey });
+    assert.equal((await application()).main_account, null);
+    assert.equal((await pool('default')).account, undefined);
+    // Nor is it said of a folder: whose that is, the tool says.
+    await assert.rejects(service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'cli-bbb', main_account: secondKey }), { code: 'INVALID_ARGUMENT' });
+    // Said: the usual account carries that account's name and quota, and shares it with the folders.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', main_account: secondKey });
+    const usual = await pool('default');
+    assert.deepEqual([usual.account, usual.plan, usual.quota.left_percent, usual.account_key, [...usual.shares_account_with].sort()], ['sec...@example.org', 'plus', 95, secondKey, ['cli-bbb', 'inst-ccc']]);
+    assert.equal(usual.out_of_quota_until, undefined);
+    assert.equal(usual.note, 'the desktop program itself');
+    assert.deepEqual([...(await pool('cli-bbb')).shares_account_with].sort(), ['default', 'inst-ccc']);
+    assert.equal((await application()).main_account, secondKey);
+    assert.equal((await marks()).codex, undefined);
+    // Said to be the one that has nothing left: out at once in the load, marked on the tool's next round,
+    // and its conversation is left alone like one whose client said so.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', main_account: await keyOf('fir...@example.com') });
+    const until = new Date(resetAt * 1000).toISOString();
+    assert.deepEqual([(await pool('default')).out_of_quota_until, (await pool('default')).room], [until, 0]);
+    await waitFor(async () => (await marks()).codex?.source === 'cockpit', 15000, 'the usual account to be marked');
+    assert.equal((await marks()).codex.until, until);
+    const entry = await rosterOf(claude, 'Codex');
+    assert.deepEqual(entry.accounts_out_of_quota, [{ account: 'default', until }]);
+    assert.deepEqual([windowOf(entry, 'alpha').out_of_quota, windowOf(entry, 'beta').out_of_quota], [true, undefined]);
+    assert.equal((await say('alpha: anything left?', { to_windows: ['alpha'] })).error.code, 'CLIENT_OUT_OF_QUOTA');
+  });
+
+  it('takes the mark away once the multi-account tool reads quota again', async () => {
+    const marks = async () => (await service.admin('GET', '/api/v1/bootstrap')).client_limits;
+    writeFileSync(join(state, 'refilled'), '');
+    await waitFor(async () => (await marks())['codex/cli-aaa'] === undefined && (await marks()).codex === undefined, 15000, 'the marks to be taken away');
+    await waitFor(async () => (await pool('cli-aaa')).quota.left_percent === 80, 15000, 'the load to tell what is left');
+    const first = await pool('cli-aaa');
+    assert.equal(first.out_of_quota_until, undefined);
+    assert.ok(first.room > 0);
+    // The usual account is the same account: back as well, and its conversation takes messages again.
+    assert.deepEqual([(await pool('default')).quota.left_percent, (await pool('default')).out_of_quota_until], [80, undefined]);
+    assert.equal((await say('alpha: welcome back again', { to_windows: ['alpha'] })).ok, true);
+    // Not said any more: the usual account is nobody's again, and still listed.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', main_account: null });
+    const usual = await pool('default');
+    assert.deepEqual([usual.account, usual.quota, usual.shares_account_with], [undefined, undefined, undefined]);
+    // A folder the tool does not manage is listed once somebody wrote about it.
+    assert.equal((await pool('by-hand')), undefined);
+    assert.equal((await call(claude, 'set_account_pool', { app: 'codex', pool: 'by-hand', note: 'started by hand, outside the tool' })).ok, true);
+    assert.equal((await pool('by-hand')).note, 'started by hand, outside the tool');
+    await sleep(1600);
+    assert.equal((await pool('by-hand')).note, 'started by hand, outside the tool', 'the tool telling its accounts again does not take it away');
+  });
+
+  it('leaves an account the operator switched off out of what sessions are told, and starts nothing under it', async () => {
+    const use = (name, used) => service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: name, off: !used });
+    const operators = async (name) => (await service.admin('GET', '/api/v1/running')).load.applications.find((entry) => entry.app === 'codex').pools.find((entry) => entry.pool === name);
+    // A third conversation, under the prepaid key: one that nothing was started for yet.
+    const gamma = { threadId: 'thread-gamma', 'x-codex-turn-metadata': { thread_id: 'thread-gamma', thread_source: 'user' } };
+    const KEYED = { CODEX_HOME: folder('cli-key') };
+    await call(codex, 'check_in', {}, gamma);
+    await call(codex, 'name_window', { name: 'gamma' }, gamma);
+    await hook('codex', 'start', { session_id: 'thread-gamma' }, KEYED);
+    assert.equal(windowOf(await rosterOf(claude, 'Codex'), 'gamma').account, 'cli-key');
+    // A session writes about an account; whether it is in use is not a session's to say.
+    assert.equal((await call(claude, 'set_account_pool', { app: 'codex', pool: 'cli-key', note: 'prepaid', off: true })).ok, true);
+    assert.deepEqual([(await pool('cli-key')).note, (await operators('cli-key')).off], ['prepaid', undefined]);
+    await use('cli-bbb', false);
+    await use('cli-key', false);
+    // Sessions are told nothing of them: not in the list, not by the folder that runs under the same account.
+    const listed = (await pools()).map((entry) => entry.pool);
+    assert.ok(!listed.includes('cli-bbb') && !listed.includes('cli-key') && listed.includes('inst-ccc') && listed.includes('default'), listed.join(' '));
+    assert.equal((await pool('inst-ccc')).shares_account_with, undefined);
+    const told = JSON.stringify((await call(claude, 'running_load')).result);
+    assert.ok(!told.includes('cli-bbb') && !told.includes('cli-key'), 'an account out of use is not named to a session');
+    // Asked for by name it is like one nobody knows, and it is not a session's to write about.
+    assert.deepEqual((await call(claude, 'running_load', { app: 'codex', pool: 'cli-bbb' })).result.account, { app: 'codex', pool: 'cli-bbb', on_record: false });
+    assert.equal((await call(claude, 'set_account_pool', { app: 'codex', pool: 'cli-bbb', note: 'mine now' })).error.code, 'ACCOUNT_OFF');
+    // The conversations that run under them are still there; their accounts are not named.
+    const named = await rosterOf(claude, 'Codex');
+    assert.deepEqual([windowOf(named, 'beta').account, windowOf(named, 'gamma').account], [undefined, undefined]);
+    // The operator sees it, as switched off and taking nothing.
+    const mine = await operators('cli-bbb');
+    assert.deepEqual([mine.off, mine.room, mine.account], [true, 0, 'sec...@example.org']);
+    // Its quota running out is nobody's news.
+    await limit({ client: 'codex', pool: 'cli-bbb', until: soon(), detail: 'usage_limit_exceeded' });
+    const entry = await rosterOf(claude, 'Codex');
+    assert.deepEqual([entry.out_of_quota, entry.accounts_out_of_quota, windowOf(entry, 'beta').out_of_quota], [undefined, undefined, undefined]);
+    assert.equal((await say('beta: a note for later', { to_windows: ['beta'] })).ok, true);
+    await limit({ client: 'codex', pool: 'cli-bbb' });
+    // Nothing is started for its conversation: an urgent message waits until the account is in use again.
+    // (Long enough for a conversation that sits idle to be started: the one under the usual account is.)
+    assert.equal((await say('gamma: are you there?', { to_windows: ['gamma'], urgent: true })).ok, true);
+    await sleep(9000);
+    assert.ok(queued().every((job) => job.thread !== 'thread-gamma'), 'nothing is started under an account that is out of use');
+    await use('cli-key', true);
+    await waitFor(() => queued().some((job) => job.thread === 'thread-gamma'), 20000, 'the conversation to be handed its message once its account is in use again');
+    assert.equal(queued().find((job) => job.thread === 'thread-gamma').home, folder('cli-key'));
+    await use('cli-bbb', true);
+    const back = (await pools()).map((item) => item.pool);
+    assert.ok(back.includes('cli-bbb') && back.includes('cli-key'), back.join(' '));
+    assert.equal(windowOf(await rosterOf(claude, 'Codex'), 'beta').account, 'cli-bbb');
+    assert.deepEqual([...(await pool('inst-ccc')).shares_account_with], ['cli-bbb']);
+  });
+
+  it('shortens names, reads quotas of any shape and falls back to the lists beside the register', async () => {
+    assert.equal(shortName('firstperson@example.com'), 'fir...@example.com');
+    assert.equal(shortName('ab@example.com'), 'ab...@example.com');
+    assert.equal(shortName('no address'), 'no address');
+    assert.equal(poolOf('C:\\Users\\someone\\.cockpit_tools\\instances\\codex\\cli-aaa\\'), 'cli-aaa');
+    const now = Date.parse('2026-12-08T12:00:00Z');
+    const at = Math.floor(now / 1000);
+    const answer = (data, status = 'available', updatedAt = at - 60) => ({ quota: { data, status, updatedAt } });
+    assert.deepEqual(quotaOf(answer({ hourly: { remainingPercent: 40.4, resetAt: at + 600 }, weekly: { remainingPercent: 12, resetAt: at + 86400 } }), now), { left: 12, resets_at: new Date((at + 86400) * 1000).toISOString() });
+    assert.deepEqual(quotaOf(answer({ models: [{ usedPercent: 100, resetTime: '2026-12-09T00:00:00Z' }] }), now), { left: 0, resets_at: '2026-12-09T00:00:00.000Z' });
+    assert.deepEqual(quotaOf(answer({ providerUsage: { remaining: 3 } }), now), { balance: '3.00' });
+    // Nothing usable: a failed reading, one that is long out of date, no answer at all.
+    assert.deepEqual(quotaOf(answer({ hourly: { remainingPercent: 0, resetAt: at + 600 } }, 'failed'), now), {});
+    assert.deepEqual(quotaOf(answer({ hourly: { remainingPercent: 0, resetAt: at + 600 } }, 'available', at - 7 * 3600), now), {});
+    assert.deepEqual(quotaOf(undefined, now), {});
+    // Without the register: the list Cockpit keeps beside it.
+    const plain = join(base, 'cockpit-plain');
+    mkdirSync(plain, { recursive: true });
+    writeFileSync(join(plain, 'codex_instances.json'), JSON.stringify({ instances: [{ id: 'i-1', userDataDir: folder('cli-aaa'), bindAccountId: 'codex_a' }] }));
+    assert.deepEqual(await instancesOf(plain), [{ platform: 'codex', instance: 'i-1', folder: folder('cli-aaa'), account_id: 'codex_a' }]);
+    // Without its command line the folders are still told, with the reason nothing more is.
+    const blind = await readAccounts({ env: { COCKPIT_TOOLS_DATA_DIR: plain, ACM_COCKPIT_CLI: join(base, 'nowhere.exe'), PATH: '' }, dataDir: plain, cli: undefined });
+    assert.match(blind.problem, /command line of Cockpit Tools was not found/);
+    assert.deepEqual(blind.accounts.map((entry) => [entry.app, entry.pool, entry.account]), [['codex', 'cli-aaa', undefined]]);
+    assert.deepEqual(blind.known, []);
+    // With it: every account the tool manages, whether a folder runs under it or not, and the one it has selected.
+    const seen = await readAccounts({ env: {}, dataDir: plain, cli: [process.execPath, fakeCli, state] });
+    assert.deepEqual(seen.known.map((entry) => [entry.app, entry.account.replace(/[0-9a-f]{6}$/, '#'), entry.plan, entry.current === true]), [['codex', 'fir...@example.com', 'promax', true], ['codex', 'sec...@example.org', 'plus', false], ['codex', 'API key #', 'api_key', false]]);
+    assert.deepEqual(seen.accounts.map((entry) => [entry.pool, entry.account, entry.key === seen.known[0].key, entry.current]), [['cli-aaa', 'fir...@example.com', true, undefined]]);
+    assert.equal(seen.problem, undefined);
+    assert.deepEqual(await readAccounts({ env: { COCKPIT_TOOLS_DATA_DIR: join(base, 'no-cockpit-here') } }), { accounts: [], known: [], problem: 'Cockpit Tools has no data on this computer' });
+  });
+});

@@ -11,11 +11,22 @@ export const HOST = '127.0.0.1';
  * Returns callCore(token, tool, args): POSTs one agent command to the control
  * service and resolves to {status, ok, result} or {status, ok: false, error}.
  */
-export function createCoreClient(coreUrl) {
+export function createCoreClient(coreUrl, { gateway } = {}) {
+  // Tools that work on this computer rather than in the store (TOOLS[].gateway) are carried
+  // out by the gateway process: `gateway` is its address, or, in that process itself, the
+  // function that carries one out. Who may is still the control service's to say.
+  const atGateway = new Set(TOOLS.filter((tool) => tool.gateway).map((tool) => tool.name));
   // `origin` is what the entry point knows about the conversation the call comes
   // from: {client, clientSession}. It lets the service tell an application's
   // conversations (its windows) apart.
   return async function callCore(token, tool, args, origin = {}) {
+    const local = atGateway.has(tool);
+    if (local && typeof gateway === 'function') {
+      return gateway(token, tool, args ?? {}, origin);
+    }
+    if (local && gateway === undefined) {
+      return { status: 503, ok: false, error: { code: 'GATEWAY_UNAVAILABLE', message: `tool ${tool} is carried out by the service's gateway, which this entry point was not told of`, details: {} } };
+    }
     let response;
     try {
       const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
@@ -25,7 +36,7 @@ export function createCoreClient(coreUrl) {
       if (origin.clientSession) {
         headers['x-acm-client-session'] = String(origin.clientSession).slice(0, 250);
       }
-      response = await fetch(`${coreUrl}/internal/v1/tools/${encodeURIComponent(tool)}`, {
+      response = await fetch(local ? `${gateway}/internal/v1/gateway/${encodeURIComponent(tool)}` : `${coreUrl}/internal/v1/tools/${encodeURIComponent(tool)}`, {
         method: 'POST',
         headers,
         body: JSON.stringify(args ?? {}),

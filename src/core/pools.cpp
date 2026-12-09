@@ -13,6 +13,8 @@ namespace acm {
 namespace {
 
 constexpr std::string_view kPrefix = "pool.";
+// The accounts of a multi-account tool that are out of use as a whole: ["<app>/<key>", ...].
+constexpr const char* kOffKeys = "accounts_off_keys";
 constexpr std::array<std::string_view, 5> kApps = {"claude", "codex", "antigravity", "grok-build", "cursor"};
 
 std::string key_of(std::string_view app, std::string_view pool) {
@@ -338,6 +340,14 @@ AccountPools::Pool AccountPools::change(const json& args, std::string_view by, s
         }
         changed.push_back("off");
         pool.off = off.is_boolean() && off.get<bool>();
+        // One folder taken back into use: its account is no longer out of use as a whole.
+        if (!pool.off) {
+            if (const auto known = linked(pool.app, pool.pool); known && key_off(pool.app, known->key)) {
+                std::set<std::string> keys = off_keys();
+                keys.erase(std::format("{}/{}", pool.app, known->key));
+                store_text_setting(database_, kOffKeys, json(keys).dump());
+            }
+        }
     }
     if (changed.empty()) {
         fail("INVALID_ARGUMENT", "name what to change: limit, rest_until, label, note, home, launcher, workdir, main_account, off, or forget");
@@ -464,7 +474,80 @@ json AccountPools::link(const json& args) {
         const std::size_t dot = rest.find('.');
         seen(rest.substr(0, dot), rest.substr(dot + 1), home);
     }
+    // A folder of an account that is out of use as a whole is out of use too: also one the
+    // tool made since, and the usual account once it is said to be that account.
+    if (const std::set<std::string> keys = off_keys(); !keys.empty()) {
+        for (const auto& [app, pool, known] : linked_all()) {
+            if (known.key.empty() || !keys.contains(std::format("{}/{}", app, known.key))) {
+                continue;
+            }
+            if (auto record = find(app, pool); record && !record->off) {
+                record->off = true;
+                store(*record);
+            }
+        }
+    }
     return link_state();
+}
+
+std::set<std::string> AccountPools::off_keys() {
+    std::set<std::string> keys;
+    const json stored = json::parse(text_setting(database_, kOffKeys).value_or("[]"), nullptr, false);
+    if (stored.is_array()) {
+        for (const json& entry : stored) {
+            if (entry.is_string()) {
+                keys.insert(entry.get<std::string>());
+            }
+        }
+    }
+    return keys;
+}
+
+bool AccountPools::key_off(std::string_view app, std::string_view key) {
+    return !key.empty() && off_keys().contains(std::format("{}/{}", app, key));
+}
+
+std::int64_t AccountPools::switch_account(std::string_view app, std::string_view key, bool off, std::string_view by) {
+    if (!known_app(app)) {
+        fail("INVALID_ARGUMENT", "app must be one of claude, codex, antigravity, grok-build, cursor");
+    }
+    if (key.empty() || key.size() > 16 || !std::ranges::all_of(key, [](unsigned char letter) { return std::isalnum(letter) != 0; })) {
+        fail("INVALID_ARGUMENT", "account_key must be the key of an account as tool_accounts lists it");
+    }
+    std::set<std::string> keys = off_keys();
+    const std::string name = std::format("{}/{}", app, key);
+    if (off) {
+        if (!keys.contains(name) && keys.size() >= kMaxOffKeys) {
+            fail("TOO_MANY_POOLS", std::format("{} accounts are out of use already; take one back first", kMaxOffKeys));
+        }
+        keys.insert(name);
+    } else {
+        keys.erase(name);
+    }
+    store_text_setting(database_, kOffKeys, json(keys).dump());
+    // Every folder that runs under it now, and the usual account when it is this one. Who
+    // changed a record last is left as it is: nothing was written down about the folder.
+    std::int64_t changed = 0;
+    for (const auto& [folder_app, pool, known] : linked_all()) {
+        if (folder_app != app || known.key != key) {
+            continue;
+        }
+        Pool target;
+        if (auto record = find(app, pool)) {
+            target = *record;
+        } else {
+            target.app = std::string(app);
+            target.pool = pool;
+        }
+        if (target.off != off) {
+            target.off = off;
+            store(target);
+            changed += 1;
+        }
+    }
+    events_.append("settings.changed", {}, "account_pool",
+                   {{"app", std::string(app)}, {"account_key", std::string(key)}, {"off", off}, {"by", std::string(by)}});
+    return changed;
 }
 
 bool AccountPools::spoken_for(std::string_view app) {
@@ -510,11 +593,15 @@ json AccountPools::known_accounts(std::string_view app) {
         return listed;
     }
     const std::string prefix = std::format("{}/", app);
+    const std::set<std::string> off = off_keys();
     for (const auto& [key, known] : directory_) {
         if (!key.starts_with(prefix)) {
             continue;
         }
         json entry = {{"key", known.key}, {"account", known.account}, {"plan", known.plan}};
+        if (off.contains(key)) {
+            entry["off"] = true;
+        }
         if (known.left) {
             entry["quota"] = {{"left_percent", *known.left}, {"resets_at", known.resets_at.empty() ? json(nullptr) : json(known.resets_at)}};
         }

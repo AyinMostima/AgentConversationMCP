@@ -4,7 +4,7 @@
 // heard from and what went wrong lately. Read again every few seconds while the
 // page is in view.
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import type { AccountPoolChange, RunningLoad, RunningPool, RunningProcess, RunningSession, RunningView as Running, ToolAccount } from './api';
+import type { AccountPoolChange, ColabAccount as ColabAccountState, ColabJob, ColabRuntime, ColabState, RunningLoad, RunningPool, RunningProcess, RunningSession, RunningView as Running, ToolAccount } from './api';
 import { ConfirmDialog, useConsole } from './App';
 import { ActionButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, formatFullTime, formatTime, useBusy } from './format';
 import { useI18n, type Messages } from './i18n';
@@ -162,7 +162,7 @@ function AccountForm({ account, perAccount, onDone }: { account: Account | null;
     main: account?.main ?? '',
   };
   // The usual account, where a multi-account tool manages accounts: which of them it is.
-  const choosable = account?.pool === 'default' && (account.tool?.length ?? 0) > 0 ? (account.tool ?? []) : [];
+  const choosable = account?.pool === 'default' && (account.tool?.length ?? 0) > 0 ? (account.tool ?? []).filter((entry) => !entry.off || entry.key === account.main) : [];
   const [draft, setDraft] = useState(known);
   const field = (name: keyof typeof known) => ({ value: draft[name], onChange: (event: { target: { value: string } }) => setDraft({ ...draft, [name]: event.target.value }) });
   const limit = draft.limit.trim() === '' ? null : Number(draft.limit);
@@ -276,17 +276,30 @@ function AccountForm({ account, perAccount, onDone }: { account: Account | null;
   );
 }
 
-/** Whether an account (all of its folders) is in use: one that is not gets no task and is told to no session. */
-function AccountUse({ accounts, name, onChanged, bare = false }: { accounts: Account[]; name: string; onChanged: () => void; bare?: boolean }) {
+/** The plan of an account, where it says more than the name does: two accounts of one name differ by it. */
+function planOf(name: string, plan: string | undefined): string {
+  return plan === undefined || plan === '' || plan.toLowerCase() === name.toLowerCase() || name.startsWith('API key') ? '' : plan;
+}
+
+/**
+ * Whether an account is in use: one that is not gets no task and is told to no session. An
+ * account of the multi-account tool is switched as a whole, by the tool's key of it (every
+ * folder it has or gets); anything else folder by folder.
+ */
+function AccountUse({ app, accountKey, accounts, used, name, onChanged, bare = false }: { app: string; accountKey?: string; accounts: Account[]; used: boolean; name: string; onChanged: () => void; bare?: boolean }) {
   const { api, run } = useConsole();
   const { t } = useI18n();
   const flip = (
     <Switch
-      checked={accounts.some((account) => !account.off)}
+      checked={used}
       label={t.running.accountUse(name)}
       onChange={(next) => run(async () => {
+        if (accountKey !== undefined) {
+          await api.setAccountPool({ app, account_key: accountKey, off: !next });
+          return;
+        }
         for (const account of accounts) {
-          await api.setAccountPool({ app: account.app, pool: account.pool, off: !next });
+          await api.setAccountPool({ app, pool: account.pool, off: !next });
         }
       }, next ? t.running.accountOn : t.running.accountOff).then(onChanged)}
     />
@@ -299,35 +312,46 @@ function AccountUse({ accounts, name, onChanged, bare = false }: { accounts: Acc
   );
 }
 
+/** One line of what is switched off: an account of the tool as a whole, or a single folder. */
+interface UnusedItem {
+  app: string;
+  key: string;
+  name: string;
+  plan: string;
+  /** Where it runs: a folder, how many folders, or that it has none yet. */
+  detail: string;
+  mono: boolean;
+  tasks: number;
+  accountKey?: string;
+  pools: Account[];
+}
+
 /** The accounts that are switched off: one folded line, opened to switch one on again. */
-function Unused({ accounts, onChanged }: { accounts: Account[]; onChanged: () => void }) {
+function Unused({ items, onChanged }: { items: UnusedItem[]; onChanged: () => void }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   return (
     <div className="run-unused">
       <div className="run-unused-head">
-        <span className="muted small">{t.running.accountsUnused(accounts.length)}</span>
+        <span className="muted small">{t.running.accountsUnused(items.length)}</span>
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountsUnusedAria} />
       </div>
       {open && (
         <ul className="run-accounts run-accounts-unused">
-          {accounts.map((account) => {
-            const name = account.pool === 'default' ? t.running.poolDefault : account.pool;
-            const shown = accountName(account, t);
-            return (
-              <li key={`${account.app}/${account.pool}`} className="run-account">
-                <div className="run-unused-line">
-                  <span className="run-account-name">
-                    <ProviderMark provider={PROVIDER_OF_APP[account.app] ?? account.app} size="sm" />
-                    <strong>{shown}</strong>
-                    {shown !== name && <span className="muted small mono" title={t.running.poolTitle(account.pool)}>{name}</span>}
-                  </span>
-                  <span className="muted small run-account-count">{account.tasks > 0 ? t.running.poolTasks(account.tasks) : ''}</span>
-                  <AccountUse accounts={[account]} name={shown} onChanged={onChanged} bare />
-                </div>
-              </li>
-            );
-          })}
+          {items.map((item) => (
+            <li key={`${item.app}/${item.key}`} className="run-account">
+              <div className="run-unused-line">
+                <span className="run-account-name">
+                  <ProviderMark provider={PROVIDER_OF_APP[item.app] ?? item.app} size="sm" />
+                  <strong>{item.name}</strong>
+                  {item.plan !== '' && <span className="muted small run-account-plan">{item.plan}</span>}
+                  {item.detail !== '' && <span className={`muted small ${item.mono ? 'mono' : 'run-account-plan'}`}>{item.detail}</span>}
+                </span>
+                <span className="muted small run-account-count">{item.tasks > 0 ? t.running.poolTasks(item.tasks) : ''}</span>
+                <AccountUse app={item.app} accountKey={item.accountKey} accounts={item.pools} used={false} name={item.name} onChanged={onChanged} bare />
+              </div>
+            </li>
+          ))}
         </ul>
       )}
       {open && <p className="muted small run-unused-hint">{t.running.accountUseHint}</p>}
@@ -353,6 +377,7 @@ function AccountGroup({ group, perAccount, onChanged }: { group: Account[]; perA
   const [open, setOpen] = useState(false);
   const first = group[0];
   const shown = first.account ?? first.account_key ?? first.pool;
+  const plan = planOf(shown, first.plan);
   const tasks = first.account_tasks ?? group.reduce((sum, entry) => sum + entry.tasks, 0);
   const full = group.every((entry) => entry.room === 0 && entry.resting_until === undefined && entry.out_of_quota_until === undefined);
   const names = group.map((entry) => (entry.pool === 'default' ? t.running.poolDefault : entry.pool)).join(' · ');
@@ -368,6 +393,7 @@ function AccountGroup({ group, perAccount, onChanged }: { group: Account[]; perA
           <ProviderMark provider={PROVIDER_OF_APP[first.app] ?? first.app} size="sm" />
           <strong>{shown}</strong>
           {group.some((entry) => entry.pool === 'default') && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
+          {plan !== '' && <span className="muted small run-account-plan">{plan}</span>}
           <span className="muted small run-account-folders">{t.running.accountFolders(group.filter((entry) => entry.pool !== 'default').length)}</span>
         </span>
         <span className="muted small mono run-account-where" title={names}>{names}</span>
@@ -376,7 +402,7 @@ function AccountGroup({ group, perAccount, onChanged }: { group: Account[]; perA
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(shown)} />
       </div>
       {open && linked.length > 0 && <p className="muted small run-account-linked">{linked.join(' · ')}</p>}
-      {open && <AccountUse accounts={group} name={shown} onChanged={onChanged} />}
+      {open && <AccountUse app={first.app} accountKey={first.account_key} accounts={group} used name={shown} onChanged={onChanged} />}
       {open && (
         <ul className="run-accounts run-accounts-nested">
           {group.map((entry) => <AccountRow key={entry.pool} account={entry} perAccount={perAccount} onChanged={onChanged} folder />)}
@@ -392,8 +418,12 @@ function AccountRow({ account, perAccount, onChanged, folder = false }: { accoun
   const name = account.pool === 'default' ? t.running.poolDefault : account.pool;
   // Inside its account's group a folder goes by its own name.
   const shown = folder ? (account.label ?? name) : accountName(account, t);
+  const plan = folder || account.account === undefined ? '' : planOf(shown, account.plan);
   const out = account.out_of_quota_until !== undefined;
   const full = account.room === 0 && account.resting_until === undefined && !out;
+  // Where it is started from, as written down; the usual account of an application whose accounts a tool manages says when nobody said whose it is.
+  const written = account.workdir ?? account.home ?? account.note;
+  const unsaid = written === undefined && !folder && account.pool === 'default' && account.account === undefined && (account.tool?.length ?? 0) > 0;
   // What the multi-account tool says, in one line: who, which plan, how much is left and until when, and who shares it.
   const linked = [
     account.account,
@@ -409,15 +439,18 @@ function AccountRow({ account, perAccount, onChanged, folder = false }: { accoun
           <ProviderMark provider={PROVIDER_OF_APP[account.app] ?? account.app} size="sm" />
           <strong>{shown}</strong>
           {account.pool === 'default' && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
+          {plan !== '' && <span className="muted small run-account-plan">{plan}</span>}
           {shown !== name && account.pool !== 'default' && <span className="muted small mono" title={t.running.poolTitle(account.pool)}>{name}</span>}
         </span>
-        <span className="muted small mono run-account-where" title={account.workdir ?? account.home}>{account.workdir ?? account.home ?? account.note ?? ''}</span>
+        {unsaid
+          ? <span className="muted small run-account-where">{t.running.mainUnset}</span>
+          : <span className="muted small mono run-account-where" title={account.workdir ?? account.home}>{written ?? ''}</span>}
         <span className={`small run-account-count ${full ? 'is-full' : ''}`}>{account.limit === null ? t.running.poolTasks(account.tasks) : t.running.poolTasksOf(account.tasks, account.limit)}</span>
         <span className="run-account-state"><AccountState account={account} full={full} /></span>
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(shown)} />
       </div>
       {open && !folder && linked.length > 0 && <p className="muted small run-account-linked">{linked.join(' · ')}</p>}
-      {open && <AccountUse accounts={[account]} name={shown} onChanged={onChanged} />}
+      {open && <AccountUse app={account.app} accountKey={folder ? undefined : account.account_key} accounts={[account]} used name={shown} onChanged={onChanged} />}
       {open && (
         <AccountForm
           account={account}
@@ -432,6 +465,211 @@ function AccountRow({ account, perAccount, onChanged, folder = false }: { accoun
   );
 }
 
+/** An account the multi-account tool manages that has no folder here yet: listed as the tool lists it; nothing can be started under it. */
+function SpareRow({ app, account, onChanged }: { app: string; account: ToolAccount; onChanged: () => void }) {
+  const { api, run } = useConsole();
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const plan = planOf(account.account, account.plan);
+  const empty = account.quota !== undefined && account.quota.left_percent <= 0 && account.quota.resets_at !== null;
+  return (
+    <li className={`run-account ${open ? 'is-open' : ''}`}>
+      <div className="run-account-line">
+        <span className="run-account-name">
+          <ProviderMark provider={PROVIDER_OF_APP[app] ?? app} size="sm" />
+          <strong>{account.account}</strong>
+          {plan !== '' && <span className="muted small run-account-plan">{plan}</span>}
+          {account.current && <span className="muted small run-account-plan">{t.running.aMainCurrent}</span>}
+        </span>
+        <span className="muted small run-account-where">{t.running.spareWhere}</span>
+        <span className="muted small run-account-count" />
+        <span className="run-account-state">
+          {empty ? <Pill tone="danger">{t.running.accountOutUntil(formatTime(account.quota?.resets_at ?? '', t.dateLocale))}</Pill>
+            : account.quota !== undefined ? <Pill tone={account.quota.left_percent <= 10 ? 'warn' : 'muted'}>{t.running.accountLeft(account.quota.left_percent)}</Pill>
+            : account.balance !== undefined ? <Pill tone="muted">{t.running.accountBalance(account.balance)}</Pill>
+            : null}
+        </span>
+        <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(account.account)} />
+      </div>
+      {open && <AccountUse app={app} accountKey={account.key} accounts={[]} used name={account.account} onChanged={onChanged} />}
+      {open && (
+        <div className="run-account-spare">
+          <span className="muted small">{t.running.spareHint}</span>
+          <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.setAccountPool({ app, pool: 'default', main_account: account.key }), t.running.mainSet).then(onChanged)}>{t.running.setMain}</ActionButton>
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** How an account's balance went, as a small line: [unix seconds, units] points, oldest first. */
+function Trend({ points, label }: { points: [number, number][]; label: string }) {
+  const width = 88;
+  const height = 22;
+  const values = points.map((point) => point[1]);
+  const low = Math.min(...values);
+  const high = Math.max(...values);
+  const from = points[0][0];
+  const span = Math.max(1, points[points.length - 1][0] - from);
+  const path = points
+    .map(([at, value], index) => `${index === 0 ? 'M' : 'L'}${(((at - from) / span) * (width - 2) + 1).toFixed(1)} ${(high === low ? height / 2 : height - 2 - ((value - low) / (high - low)) * (height - 4)).toFixed(1)}`)
+    .join(' ');
+  return (
+    <svg className="run-colab-trend" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={label}>
+      <title>{label}</title>
+      <path d={path} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** One account of Colab: what it has and spends in one line; its runtimes behind "...". */
+function ColabAccount({ account, runtimes }: { account: ColabAccountState; runtimes: ColabRuntime[] }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const count = account.runtimes ?? runtimes.length;
+  const kinds = new Map<string, number>();
+  for (const runtime of runtimes) {
+    kinds.set(runtime.hardware, (kinds.get(runtime.hardware) ?? 0) + 1);
+  }
+  const hardware = [...kinds].sort((left, right) => right[1] - left[1]).map(([kind, times]) => (times > 1 ? t.running.colabTimes(kind, times) : kind)).join(' · ');
+  const trend = account.trend !== undefined && account.trend.length > 1 ? account.trend : undefined;
+  const spent = account.spent !== undefined && account.spent.units !== null && account.spent.hours !== null ? { units: account.spent.units, hours: account.spent.hours } : undefined;
+  const now = Date.now();
+  return (
+    <li className={`run-account ${open ? 'is-open' : ''}`}>
+      <div className="run-colab-line">
+        <span className="run-account-name">
+          <span className="tag">Colab</span>
+          <strong>{account.account}</strong>
+          {account.active && <span className="muted small run-account-plan">{t.running.colabActive}</span>}
+        </span>
+        <span className="run-colab-trend-cell">{trend !== undefined && <Trend points={trend} label={t.running.colabTrendAria((trend[trend.length - 1][0] - trend[0][0]) / 3600, trend[0][1], trend[trend.length - 1][1])} />}</span>
+        <span className="small run-colab-rate">{account.per_hour !== null && account.per_hour > 0 ? t.running.colabRate(account.per_hour, account.hours_left ?? null) : <span className="muted">{t.running.colabIdle}</span>}</span>
+        <span className="small run-colab-count" title={hardware}>
+          {count > 0 ? t.running.colabRuntimes(count) : <span className="muted">{t.running.colabNoRuntimes}</span>}
+          {hardware !== '' && <span className="muted mono"> · {hardware}</span>}
+        </span>
+        <span className="run-account-state">{account.balance !== null && <Pill tone={account.balance <= 0 ? 'danger' : account.balance < 20 ? 'warn' : 'muted'}>{t.running.colabUnitsOf(account.balance)}</Pill>}</span>
+        {runtimes.length > 0 || spent !== undefined ? <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.colabRuntimesAria(account.account)} /> : <span />}
+      </div>
+      {open && (
+        <ul className="run-colab-runtimes">
+          {spent !== undefined && <li className="muted small">{t.running.colabSpent(spent.units, spent.hours)}</li>}
+          {runtimes.map((runtime) => (
+            <li key={runtime.endpoint}>
+              <span className="tag">{runtime.hardware}{runtime.high_mem ? '+' : ''}</span>
+              <span className="mono run-colab-name" title={runtime.endpoint}>{runtime.name}</span>
+              <span className="muted small run-colab-facts">
+                {[
+                  runtime.region,
+                  runtime.started_at !== null ? t.running.colabUp(t.running.duration(Math.max(0, Math.round((now - Date.parse(runtime.started_at)) / 1000)))) : null,
+                  runtime.per_hour !== null ? t.running.colabPerHour(runtime.per_hour) : null,
+                  runtime.spent !== undefined && runtime.spent !== null ? t.running.colabUsed(runtime.spent) : null,
+                  runtime.auto_stop_at !== null ? t.running.colabAutoStop(formatTime(runtime.auto_stop_at, t.dateLocale)) : t.running.colabNoAutoStop,
+                  runtime.managed ? t.running.colabManaged : null,
+                  runtime.forwards > 0 ? t.running.colabForwards(runtime.forwards) : null,
+                ].filter((part) => part !== null).join(' · ')}
+              </span>
+            </li>
+          ))}
+          {count > runtimes.length && <li className="muted small">{t.running.colabMore(count - runtimes.length)}</li>}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+/** Google Colab on this computer, to manage by: totals, accounts, standing work, and who operated it lately. */
+function Colab({ colab, onChanged }: { colab: ColabState; onChanged: () => void }) {
+  const { api, data, run } = useConsole();
+  const { t } = useI18n();
+  const [showRecent, setShowRecent] = useState(false);
+  const mcpUrl = data.service.mcp_url;
+  // The gateway is on another port: reachable from the machine the service runs on only.
+  const local = mcpUrl !== undefined && ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
+  const state = colab.app.running !== true ? { tone: 'warn', text: t.running.colabNotRunning }
+    : colab.app.control !== 'on' ? { tone: 'warn', text: t.running.colabControlOff }
+    // Read-only is what the app said; where it could not tell yet, the next reading does.
+    : colab.app.changes === 'off' ? { tone: 'muted', text: t.running.colabChangesOff }
+    : { tone: 'ok', text: t.running.colabReady };
+  const jobs = colab.jobs ?? [];
+  const accounts = colab.accounts ?? [];
+  const runtimes = colab.runtimes ?? [];
+  const recent = [...(colab.recent ?? [])].reverse();
+  const going = (job: ColabJob) => job.state === 'waiting' || job.state === 'trying';
+  const kinds = new Map<string, number>();
+  for (const runtime of runtimes) {
+    kinds.set(runtime.hardware, (kinds.get(runtime.hardware) ?? 0) + 1);
+  }
+  const hardware = [...kinds].sort((left, right) => right[1] - left[1]).map(([kind, times]) => (times > 1 ? t.running.colabTimes(kind, times) : kind)).join(' · ');
+  // What all accounts spent over the time the app has readings of (the longest of them).
+  const spends = accounts.flatMap((account) => (account.spent !== undefined && account.spent.units !== null && account.spent.hours !== null ? [{ units: account.spent.units, hours: account.spent.hours }] : []));
+  const spentHours = Math.max(0, ...spends.map((spend) => spend.hours));
+  const units = colab.units;
+  return (
+    <section className="run-section">
+      <div className="run-section-head">
+        <h2>{t.running.colabTitle}</h2>
+        <div className="run-accounts-tools">
+          <Pill tone={state.tone}>{state.text}</Pill>
+          {local && colab.app.running !== true && <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.colabPlayground(mcpUrl, true), t.running.colabOpened).then(onChanged)}>{t.running.colabOpen}</ActionButton>}
+          <span className="run-switch">
+            {t.running.colabSessions}
+            <Switch checked={colab.sessions_may_use} label={t.running.colabSessions} onChange={(next) => run(() => api.setColabSessions(next), next ? t.running.colabSessionsOn : t.running.colabSessionsOff).then(onChanged)} />
+          </span>
+        </div>
+      </div>
+      {units !== undefined && units.balance !== null && (
+        <dl className="run-colab-stats">
+          <div><dt>{t.running.colabBalance}</dt><dd>{units.balance.toFixed(1)} <span className="muted small">{t.running.colabUnit}</span></dd></div>
+          <div><dt>{t.running.colabBurn}</dt><dd>{units.per_hour !== null ? units.per_hour.toFixed(1) : '-'}</dd></div>
+          <div><dt>{t.running.colabLeft}</dt><dd>{units.hours_left !== null ? t.running.colabHours(units.hours_left) : '-'}</dd></div>
+          <div><dt>{t.running.colabCount}</dt><dd>{colab.runtimes_total ?? runtimes.length}{hardware !== '' && <span className="muted small mono" title={hardware}> {hardware}</span>}</dd></div>
+          {spends.length > 0 && spentHours > 0 && <div><dt>{t.running.colabSpentLabel(spentHours)}</dt><dd>{spends.reduce((sum, spend) => sum + spend.units, 0).toFixed(1)}</dd></div>}
+        </dl>
+      )}
+      {accounts.length > 0 && (
+        <ul className="run-accounts">
+          {accounts.map((account) => <ColabAccount key={account.id} account={account} runtimes={runtimes.filter((runtime) => runtime.account === account.id)} />)}
+        </ul>
+      )}
+      {jobs.length > 0 && (
+        <ul className="run-colab-jobs" aria-label={t.running.colabJobs}>
+          {jobs.map((job) => (
+            <li key={job.id} className={going(job) ? '' : 'is-over'} title={job.last?.note ?? job.last?.code}>
+              <strong>{job.kind === 'grab' ? t.running.colabGrab((job.hardware ?? []).join(' / '), job.name ?? '') : t.running.colabKeep(job.runtime ?? '')}</strong>
+              <span className="muted small run-colab-facts">{t.running.colabJobBy(job.by ?? '-', job.attempts, formatTime(job.until, t.dateLocale))}{going(job) && job.last !== undefined ? ` · ${job.last.code}` : ''}</span>
+              <Pill tone={job.state === 'got' ? 'ok' : going(job) ? 'muted' : job.state === 'failed' || job.state === 'ended' ? 'danger' : 'warn'}>{t.running.colabJobState[job.state] ?? job.state}</Pill>
+              {going(job) && local ? <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.stopColabJob(mcpUrl, job.id), t.running.colabJobStopped).then(onChanged)}>{t.running.colabJobStop}</ActionButton> : <span />}
+            </li>
+          ))}
+        </ul>
+      )}
+      {recent.length > 0 && (
+        <div className="run-colab-recent">
+          <div className="run-colab-recent-head">
+            <span className="muted small">{t.running.colabRecent(recent.length)}</span>
+            <MoreButton open={showRecent} onToggle={() => setShowRecent((value) => !value)} label={t.running.colabRecentAria} />
+          </div>
+          {showRecent && (
+            <ul>
+              {recent.map((entry, index) => (
+                <li key={`${entry.at}-${index}`}>
+                  <span className="muted small">{formatTime(entry.at, t.dateLocale)}</span>
+                  <span className="mono small">{entry.tool.replace(/^colab_call:/, '').replace(':', ' ')}</span>
+                  <span className="muted small run-colab-facts">{[entry.by, entry.detail].filter((part) => part !== undefined && part !== '').join(' · ')}</span>
+                  {entry.ok ? <span /> : <Pill tone="danger">{entry.code ?? t.running.colabRefused}</Pill>}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      <p className="muted small run-note">{colab.app.next_step ?? t.running.colabHint}</p>
+    </section>
+  );
+}
+
 /** The accounts tasks run under: what is in force for each, and what is written down about how it is started. */
 function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => void }) {
   const { api, run } = useConsole();
@@ -440,12 +678,41 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
   // One row per account: folders that run under the same account are one, the usual account of each application first.
   const everything: Account[][] = load.applications.map((entry) => entry.pools.map((pool) => ({ ...pool, app: entry.app, tool: entry.tool_accounts, main: entry.main_account ?? null })));
   const accounts: Account[][] = everything.flatMap((pools) => byAccount(pools.filter((pool) => !pool.off)));
-  // Switched off: out of the list, in one folded line below it.
-  const unused: Account[] = everything.flatMap((pools) => pools.filter((pool) => pool.off));
+  // Switched off: out of the list, in one folded line below it. An account of the tool that
+  // is off as a whole is one line, whatever folders it has; a single folder is one of its own.
+  const unused: UnusedItem[] = load.applications.flatMap((entry, index) => {
+    const whole = (entry.tool_accounts ?? []).filter((known) => known.off);
+    const keys = new Set(whole.map((known) => known.key));
+    return [
+      ...whole.map((known): UnusedItem => {
+        const own = everything[index].filter((pool) => pool.account_key === known.key);
+        const folders = own.filter((pool) => pool.pool !== 'default');
+        return {
+          app: entry.app,
+          key: `tool/${known.key}`,
+          name: known.account,
+          plan: planOf(known.account, known.plan),
+          detail: folders.length === 1 ? folders[0].pool : folders.length > 1 ? t.running.accountFolders(folders.length) : own.length > 0 ? t.running.poolDefault : t.running.spareWhere,
+          mono: folders.length === 1,
+          tasks: own.reduce((sum, pool) => sum + pool.tasks, 0),
+          accountKey: known.key,
+          pools: own,
+        };
+      }),
+      ...everything[index].filter((pool) => pool.off && (pool.account_key === undefined || !keys.has(pool.account_key))).map((pool): UnusedItem => {
+        const folder = pool.pool === 'default' ? t.running.poolDefault : pool.pool;
+        const name = accountName(pool, t);
+        return { app: entry.app, key: pool.pool, name, plan: '', detail: name === folder ? '' : folder, mono: pool.pool !== 'default', tasks: pool.tasks, pools: [pool] };
+      }),
+    ].sort((one, other) => one.name.localeCompare(other.name) || Number(one.pools.length === 0) - Number(other.pools.length === 0));
+  });
+  // Accounts the tool manages that no folder here runs under (the usual account included): listed as the tool lists them.
+  const spare: ToolAccount[][] = load.applications.map((entry) => (entry.tool_accounts ?? []).filter((known) => !known.off && !entry.pools.some((pool) => pool.account_key === known.key)));
+  const listed = accounts.length + spare.reduce((sum, entries) => sum + entries.length, 0);
   return (
     <section className="run-section">
       <div className="run-section-head">
-        <h2>{t.running.accountsTitle} <span className="muted small">{accounts.length}</span></h2>
+        <h2>{t.running.accountsTitle} <span className="muted small">{listed}</span></h2>
         <div className="run-accounts-tools">
           {load.accounts_adjusted && <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.restoreAccountPools(), t.running.accountsRestored).then(onChanged)}>{t.running.accountsRestore}</ActionButton>}
           <span className="run-switch">
@@ -457,16 +724,25 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
           </button>
         </div>
       </div>
-      {accounts.length === 0 ? (
+      {listed === 0 ? (
         unused.length === 0 && <p className="muted run-empty">{t.running.accountsEmpty}</p>
       ) : (
         <ul className="run-accounts">
-          {accounts.map((group) => group.length === 1
-            ? <AccountRow key={`${group[0].app}/${group[0].pool}`} account={group[0]} perAccount={load.per_account_limit} onChanged={onChanged} />
-            : <AccountGroup key={`${group[0].app}/${group[0].account_key}`} group={group} perAccount={load.per_account_limit} onChanged={onChanged} />)}
+          {load.applications.flatMap((entry, index) => [
+            // The usual account first; after it by name, so that two accounts of one name stand together, the one with folders first.
+            ...byAccount(everything[index].filter((pool) => !pool.off)).map((group) => ({
+              usual: group.some((pool) => pool.pool === 'default'),
+              name: group[0].account ?? accountName(group[0], t),
+              spare: false,
+              row: group.length === 1
+                ? <AccountRow key={`${group[0].app}/${group[0].pool}`} account={group[0]} perAccount={load.per_account_limit} onChanged={onChanged} />
+                : <AccountGroup key={`${group[0].app}/${group[0].account_key}`} group={group} perAccount={load.per_account_limit} onChanged={onChanged} />,
+            })),
+            ...spare[index].map((account) => ({ usual: false, name: account.account, spare: true, row: <SpareRow key={`${entry.app}/tool/${account.key}`} app={entry.app} account={account} onChanged={onChanged} /> })),
+          ].sort((one, other) => Number(other.usual) - Number(one.usual) || one.name.localeCompare(other.name) || Number(one.spare) - Number(other.spare)).map((item) => item.row))}
         </ul>
       )}
-      {unused.length > 0 && <Unused accounts={unused} onChanged={onChanged} />}
+      {unused.length > 0 && <Unused items={unused} onChanged={onChanged} />}
       {adding && (
         <div className="run-account-new">
           <AccountForm
@@ -742,6 +1018,8 @@ export function RunningView() {
         </section>
 
         <Accounts load={view.load} onChanged={() => setAsked((value) => value + 1)} />
+
+        {view.load.colab !== undefined && <Colab colab={view.load.colab} onChanged={() => setAsked((value) => value + 1)} />}
 
         <section className="run-section">
           <div className="run-section-head">

@@ -55,7 +55,9 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
         identity_.require_active(session);
         return own_wake_hook(session, args);
     }
-    if (std::ranges::find(agent_tools(), tool) == agent_tools().end()) {
+    // colab_use is the gateway's question on behalf of a session (the colab_* tools are
+    // carried out there); like the hook above it is not listed with the tools.
+    if (tool != "colab_use" && std::ranges::find(agent_tools(), tool) == agent_tools().end()) {
         fail("UNKNOWN_TOOL", std::format("tool {} is not available", tool));
     }
     const Session session = identity_.authenticate(token);
@@ -107,6 +109,9 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
         return view;
     }
     identity_.require_active(session);
+    if (tool == "colab_use") {
+        return colab_use(session, window, args);
+    }
     if (tool == "compact_conversation") {
         return compact(&session, args, window != nullptr ? window->name : session.label);
     }
@@ -287,7 +292,9 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 {"client_limits", delivery_.limits()},
                 {"remote_access", remote_view()},
                 // What a current bridge offers; a session reporting another number runs an older bridge.
-                {"tool_count", agent_tools().size()},
+                // The tools a bridge lists: the ones answered here, and the four that the gateway
+                // carries out on this computer (colab_status, colab_call, colab_grab, colab_keep_alive).
+                {"tool_count", agent_tools().size() + 4},
                 {"tool_contract", kToolContract},
                 {"event_watermark", events_.watermark()},
                 {"schema_version", database_.schema_version()}};
@@ -399,6 +406,14 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         if (args.contains("alerts_enabled") && !args.at("alerts_enabled").is_boolean()) {
             fail("INVALID_ARGUMENT", "alerts_enabled must be true or false");
         }
+        if (args.contains("colab_sessions") && !args.at("colab_sessions").is_boolean()) {
+            fail("INVALID_ARGUMENT", "colab_sessions must be true or false");
+        }
+        for (const char* field : {"autostart_colab", "autostart_cockpit"}) {
+            if (args.contains(field) && !args.at(field).is_boolean()) {
+                fail("INVALID_ARGUMENT", std::format("{} must be true or false", field));
+            }
+        }
         // The operator's standing rules for every session; empty removes them.
         // A text that may be given empty, which takes the setting away again.
         const auto text_or_empty = [&](const char* field, std::size_t limit) -> std::optional<std::string> {
@@ -455,6 +470,19 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
             if (grok_bot_id) {
                 grok_bot_id->empty() ? erase_setting(database_, "grok_bot_id")
                                      : store_text_setting(database_, "grok_bot_id", *grok_bot_id);
+            }
+            // Whether a program beside the service is started with it, where it is installed.
+            for (const char* field : {"autostart_colab", "autostart_cockpit"}) {
+                if (args.contains(field)) {
+                    store_text_setting(database_, field, args.at(field).get<bool>() ? "1" : "0");
+                    events_.append("settings.changed", {}, "autostart", {{field, args.at(field)}});
+                }
+            }
+            // Whether sessions may operate Colab on this computer (colab_* tools).
+            if (args.contains("colab_sessions")) {
+                store_text_setting(database_, "colab_sessions", args.at("colab_sessions").get<bool>() ? "1" : "0");
+                load_at_ = {};
+                events_.append("settings.changed", {}, "colab", {{"colab_sessions", args.at("colab_sessions")}});
             }
             if (args.contains("alerts_enabled")) {
                 store_text_setting(database_, "alerts_enabled", args.at("alerts_enabled").get<bool>() ? "1" : "0");
@@ -695,6 +723,9 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
             }
         }
         return claimed;
+    }
+    if (operation == "colab_state") {
+        return colab_state(args);
     }
     if (operation == "link_accounts") {
         json state = database_.transaction([&] { return pools_.link(args); });
@@ -1538,6 +1569,21 @@ json ControlService::change_pool(const json& args, std::string_view by, bool by_
             fail("ACCOUNT_OFF", "this account is not in use: the operator took it out of use. Start nothing under it; running_load lists the accounts that take tasks.");
         }
     }
+    // An account of a multi-account tool, as a whole: {app, account_key, off}.
+    if (args.is_object() && args.contains("account_key")) {
+        if (by_session) {
+            fail("INVALID_ARGUMENT", "whether an account is in use is the operator's to say");
+        }
+        if (!args.contains("app") || !args.at("app").is_string() || !args.at("account_key").is_string() || !args.contains("off") ||
+            !args.at("off").is_boolean()) {
+            fail("INVALID_ARGUMENT", "with account_key name the app, and off as true (out of use) or false");
+        }
+        database_.transaction([&] {
+            return pools_.switch_account(args.at("app").get<std::string>(), args.at("account_key").get<std::string>(), args.at("off").get<bool>(), by);
+        });
+        load_at_ = {};
+        return load_view();
+    }
     const std::int64_t total = settings_view().at("parallel_limit_total").get<std::int64_t>();
     const std::int64_t ceiling = by_session && total != 0 ? total : AccountPools::kMaxLimit;
     const AccountPools::Pool changed = database_.transaction([&] { return pools_.change(args, by, ceiling); });
@@ -1847,7 +1893,132 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     if (everything) {
         load["link"] = pools_.link_state();
     }
+    // Google Colab on this computer, where the app that manages it is installed.
+    if (json colab = colab_view(everything); !colab.is_null()) {
+        load["colab"] = std::move(colab);
+    }
     return load;
+}
+
+json ControlService::colab_use(const Session& session, const Window* window, const json& args) {
+    if (text_setting(database_, "colab_sessions").value_or("1") != "1") {
+        fail("COLAB_LOCKED", "the operator does not let sessions operate Colab from here; it is done at the console or in the app itself. Ask the operator.");
+    }
+    const std::string tool = require_string(args, "tool", 80);
+    const std::string by = window != nullptr ? window->name : session.label;
+    if (optional_bool(args, "changes", false)) {
+        database_.transaction([&] {
+            EventScope scope;
+            scope.project_id = session.project_id;
+            scope.actor_id = session.session_id;
+            events_.append("colab.used", scope, "colab",
+                           {{"tool", tool}, {"detail", optional_string(args, "detail", 200).value_or("")}, {"by", by}});
+        });
+    }
+    // Where the service writes to this session about work it left standing: its project's shared conversation.
+    json lobby = nullptr;
+    for (const auto& conversation : conversations_.list_for_session(session)) {
+        if (conversation.at("kind") == "lobby") {
+            lobby = conversation.at("conversation_id");
+            break;
+        }
+    }
+    return {{"session_id", session.session_id},
+            {"label", session.label},
+            {"window", window != nullptr ? json(window->name) : json(nullptr)},
+            {"conversation_id", std::move(lobby)}};
+}
+
+namespace {
+
+// A copy that is small whatever was handed in: few keys, short lists, short texts, little depth.
+json bounded_copy(const json& value, int depth) {
+    if (value.is_string()) {
+        const std::string& text = value.get_ref<const std::string&>();
+        return text.size() <= 500 ? value : json(text.substr(0, 500));
+    }
+    if (value.is_object()) {
+        json copy = json::object();
+        if (depth >= 5) {
+            return copy;
+        }
+        std::size_t kept = 0;
+        for (const auto& [key, entry] : value.items()) {
+            if (key.size() > 40 || ++kept > 32) {
+                continue;
+            }
+            copy[key] = bounded_copy(entry, depth + 1);
+        }
+        return copy;
+    }
+    if (value.is_array()) {
+        json copy = json::array();
+        if (depth >= 5) {
+            return copy;
+        }
+        for (const auto& entry : value) {
+            if (copy.size() >= 48) {
+                break;
+            }
+            copy.push_back(bounded_copy(entry, depth + 1));
+        }
+        return copy;
+    }
+    return value;
+}
+
+}  // namespace
+
+json ControlService::colab_state(const json& args) {
+    if (!args.is_object() || !args.contains("app") || !args.at("app").is_object()) {
+        fail("INVALID_ARGUMENT", "how Colab stands is an object with app");
+    }
+    json kept = bounded_copy(args, 0);
+    if (kept.dump().size() > kMaxColabBytes) {
+        // The lists are what grows: without them the rest still says how things stand.
+        kept.erase("runtimes");
+        kept.erase("jobs");
+        kept["cut"] = true;
+    }
+    colab_ = std::move(kept);
+    colab_at_ = clock_();
+    load_at_ = {};
+    return {{"kept", true}, {"bytes", colab_.dump().size()}};
+}
+
+json ControlService::colab_view(bool everything) {
+    if (!colab_.is_object() || clock_() - colab_at_ >= std::chrono::seconds(kColabSeconds)) {
+        return nullptr;
+    }
+    const json& app = colab_.at("app");
+    if (!app.contains("installed") || !app.at("installed").is_boolean() || !app.at("installed").get<bool>()) {
+        return nullptr;
+    }
+    json view = colab_;
+    view["sessions_may_use"] = text_setting(database_, "colab_sessions").value_or("1") == "1";
+    if (!everything) {
+        // The short form: how many runtimes of which hardware; colab_status lists them.
+        if (view.contains("runtimes") && view.at("runtimes").is_array()) {
+            json by_hardware = json::object();
+            for (const auto& runtime : view.at("runtimes")) {
+                const std::string hardware = runtime.is_object() && runtime.contains("hardware") && runtime.at("hardware").is_string() ? runtime.at("hardware").get<std::string>() : std::string("?");
+                by_hardware[hardware] = by_hardware.value(hardware, 0) + 1;
+            }
+            view["runtimes_by_hardware"] = std::move(by_hardware);
+            view.erase("runtimes");
+        }
+        // How the balance went and who did what lately is the operator's to look at.
+        view.erase("recent");
+        if (view.contains("accounts") && view.at("accounts").is_array()) {
+            for (auto& account : view.at("accounts")) {
+                if (account.is_object()) {
+                    account.erase("trend");
+                }
+            }
+        }
+        view["note"] = "colab_status reads this anew and lists every runtime; colab_call, colab_grab and colab_keep_alive operate it.";
+    }
+    return view;
 }
 
 json ControlService::settings_view() {
@@ -1859,6 +2030,11 @@ json ControlService::settings_view() {
             {"urgent_per_hour", limits.urgent_per_hour},
             // Whether a route that stopped working is announced with a system notification.
             {"alerts_enabled", text_setting(database_, "alerts_enabled").value_or("1") == "1"},
+            // Whether sessions may operate Colab on this computer through the service.
+            {"colab_sessions", text_setting(database_, "colab_sessions").value_or("1") == "1"},
+            // Whether Colab Playground and Cockpit Tools are started with the service, where installed.
+            {"autostart_colab", text_setting(database_, "autostart_colab").value_or("1") == "1"},
+            {"autostart_cockpit", text_setting(database_, "autostart_cockpit").value_or("1") == "1"},
             // Standing rules the operator set for every session, and when they last changed.
             {"shared_rules", text_setting(database_, "shared_rules").value_or("")},
             {"shared_rules_at", text_setting(database_, "shared_rules_at").value_or("")},

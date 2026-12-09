@@ -117,8 +117,16 @@ public:
     // Whether a fresh link names accounts or folders of this application.
     bool spoken_for(std::string_view app);
     // Operator: the accounts the tool manages for an application, [{key, account, plan,
-    // quota?, balance?, current?}], to choose the usual account from.
+    // quota?, balance?, current?, off?}], to choose the usual account from.
     json known_accounts(std::string_view app);
+    // Operator: an account the tool manages is taken out of use as a whole (or back), by
+    // the tool's key of it: every folder that runs under it, the usual account when it is
+    // this one, a folder the tool makes for it later, and the account itself while it has
+    // no folder. Says how many records changed. Must be called inside the caller's open
+    // transaction.
+    static constexpr std::size_t kMaxOffKeys = 64;
+    std::int64_t switch_account(std::string_view app, std::string_view key, bool off, std::string_view by);
+    bool key_off(std::string_view app, std::string_view key);
     // Everything that was told last, fresh or not: {app, pool, what is known}.
     struct LinkedAccount {
         std::string app;
@@ -138,6 +146,8 @@ public:
 private:
     void load();
     void store(const Pool& pool);
+    // "<app>/<key>" of the accounts that are out of use as a whole.
+    std::set<std::string> off_keys();
 
     Database& database_;
     EventLog& events_;

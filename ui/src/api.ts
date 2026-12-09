@@ -417,6 +417,83 @@ export interface RunningLoad {
   advice: string;
   /** Where the names and quotas of single accounts come from (a multi-account tool on this computer); null when none is linked. */
   link?: { source: string; read_at: string; accounts: number; fresh: boolean; problem: string | null } | null;
+  /** Google Colab on this computer, as the Colab Playground app says; absent where the app is not installed or nothing recent is known. */
+  colab?: ColabState;
+}
+
+/** A Colab runtime as the service tells it. */
+export interface ColabRuntime {
+  name: string;
+  endpoint: string;
+  account: string;
+  on_active_account: boolean;
+  hardware: string;
+  high_mem?: boolean;
+  region: string | null;
+  started_at: string | null;
+  auto_stop_at: string | null;
+  /** Started by the app (which watches its limits) rather than elsewhere. */
+  managed: boolean;
+  per_hour: number | null;
+  /** Units it has used so far, where the app can tell. */
+  spent?: number | null;
+  gpu?: string;
+  forwards: number;
+  stopping?: boolean;
+}
+
+/** Standing work of the service on Colab: asking for hardware until it is got, or keeping a runtime alive. */
+export interface ColabJob {
+  id: string;
+  kind: 'grab' | 'keep_alive';
+  state: 'waiting' | 'trying' | 'got' | 'gave_up' | 'failed' | 'stopped' | 'done' | 'ended';
+  hardware?: string[];
+  name?: string;
+  runtime?: string;
+  by: string | null;
+  started_at: string;
+  until: string;
+  every_seconds: number;
+  attempts: number;
+  last?: { at: string; code: string; note?: string };
+  got?: { hardware: string; account: string; name: string; auto_stop_at: string | null };
+  ended_at?: string;
+}
+
+export interface ColabAccount {
+  id: string;
+  /** The account's name, shortened. */
+  account: string;
+  active: boolean;
+  balance: number | null;
+  per_hour: number | null;
+  hours_left?: number | null;
+  runtimes: number | null;
+  /** What went over the time the app has readings of. */
+  spent?: { units: number | null; hours: number | null };
+  /** A few of the app's readings of the balance, oldest first: [unix seconds, units]. */
+  trend?: [number, number][];
+  stale?: boolean;
+}
+
+/** The desktop programs beside the service, as the gateway finds them on its machine. */
+export interface Companions {
+  colab: { installed: boolean; running: boolean };
+  cockpit: { installed: boolean; running: boolean };
+}
+
+export interface ColabState {
+  app: { installed: boolean; running: boolean | null; control: 'on' | 'off' | null; changes: 'on' | 'off' | null; version: string | null; next_step?: string };
+  read_at: string;
+  units?: { balance: number | null; per_hour: number | null; hours_left: number | null; unknown_accounts: number; stale: boolean };
+  accounts?: ColabAccount[];
+  runtimes?: ColabRuntime[];
+  runtimes_total?: number;
+  jobs?: ColabJob[];
+  /** The latest changes sessions asked for, oldest first. */
+  recent?: { at: string; tool: string; detail?: string; by: string; ok: boolean; code?: string }[];
+  /** Whether sessions may operate Colab through the service (colab_* tools). */
+  sessions_may_use: boolean;
 }
 
 /** An account as the multi-account tool manages it: what the usual account of an application can be said to be. */
@@ -428,6 +505,8 @@ export interface ToolAccount {
   balance?: string;
   /** The one the tool itself has selected for the application. */
   current?: boolean;
+  /** Switched off as a whole by the operator: every folder it has or gets, and itself while it has none. */
+  off?: boolean;
 }
 
 /** One account of an application: its usual one ("default") or an instance of a multi-account tool. */
@@ -466,7 +545,8 @@ export interface RunningPool {
 /** What may be changed about an account; null takes a value away. */
 export interface AccountPoolChange {
   app: string;
-  pool: string;
+  /** The account's folder name, or "default"; left out only together with account_key. */
+  pool?: string;
   limit?: number | null;
   rest_until?: string | null;
   label?: string | null;
@@ -478,6 +558,8 @@ export interface AccountPoolChange {
   main_account?: string | null;
   /** true takes the account out of use; false takes it back. */
   off?: boolean;
+  /** Instead of pool, with off: an account of the multi-account tool as a whole, by the tool's key of it. */
+  account_key?: string;
   forget?: boolean;
 }
 
@@ -513,7 +595,7 @@ export interface Bootstrap {
   conversations: Conversation[];
   sessions: Session[];
   proposals: Proposal[];
-  settings: { open_mode: boolean; message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number; shared_rules: string; shared_rules_at: string; avatars_enabled: boolean; operator_name: string; alerts_enabled: boolean; grok_bot_id: string };
+  settings: { open_mode: boolean; message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number; shared_rules: string; shared_rules_at: string; avatars_enabled: boolean; operator_name: string; alerts_enabled: boolean; grok_bot_id: string; autostart_colab?: boolean; autostart_cockpit?: boolean };
   bot_requests: BotRequest[];
   wake_hooks: WakeHook[];
   client_hooks: ClientHook[];
@@ -664,6 +746,14 @@ export interface Api {
   setParallelLimits(total: number, perAccount: number): Promise<Bootstrap['settings']>;
   /** Whether the sessions that dispatch work may tune and describe single accounts. */
   setAgentsAdjust(allowed: boolean): Promise<Bootstrap['settings']>;
+  /** Whether sessions may operate Colab on this computer through the service. */
+  setColabSessions(allowed: boolean): Promise<Bootstrap['settings']>;
+  /** Whether a program beside the service is started with it, where it is installed. */
+  setAutostart(program: 'colab' | 'cockpit', on: boolean): Promise<Bootstrap['settings']>;
+  /** Which programs beside the service are installed and run. Asked of the gateway: only from its own machine. */
+  companions(mcpUrl: string): Promise<Companions>;
+  /** Ends a grab or a keep-alive. Asked of the gateway, so only from the machine the service runs on. */
+  stopColabJob(mcpUrl: string, id: string): Promise<ColabJob>;
   /** One account: its own limit, a rest, and what is written down about how it is started. */
   setAccountPool(change: AccountPoolChange): Promise<RunningLoad>;
   /** Every limit and rest of single accounts is taken away; what is written down stays. */
@@ -708,6 +798,24 @@ export function createApi(token: string): Api {
     running: () => request('GET', '/api/v1/running'),
     setParallelLimits: (total, perAccount) => request('PUT', '/api/v1/settings', { parallel_limit_total: total, parallel_limit_per_pool: perAccount }),
     setAgentsAdjust: (allowed) => request('PUT', '/api/v1/settings', { parallel_agents_adjust: allowed }),
+    setColabSessions: (allowed) => request('PUT', '/api/v1/settings', { colab_sessions: allowed }),
+    setAutostart: (program, on) => request('PUT', '/api/v1/settings', { [`autostart_${program}`]: on }),
+    companions: async (mcpUrl) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/connectors/companions`, { headers: { 'x-acm-admin-token': token } });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result as Companions;
+    },
+    stopColabJob: async (mcpUrl, id) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/connectors/colab-playground/jobs/${encodeURIComponent(id)}/stop`, { method: 'POST', headers: { 'x-acm-admin-token': token } });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result as ColabJob;
+    },
     setAccountPool: (change) => request('PUT', '/api/v1/running/pools', change),
     restoreAccountPools: () => request('DELETE', '/api/v1/running/pools'),
     setRoles: (agents) => request('PUT', '/api/v1/roles', { agents }),

@@ -421,7 +421,7 @@ node src\mcp\cli.mjs --client grok call check_in
 node src\mcp\cli.mjs --client grok listen --timeout 50
 ```
 
-All 27 tools are available via `call <tool>`. Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
+All 31 tools are available via `call <tool>`. Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
 
 ### Bot Control Queue
 
@@ -481,8 +481,8 @@ The **Accounts** panel on the **Running** view tracks every account used by CLI 
 - **Shared dispatch notes**: Store single-line metadata per account for coordinating sessions: `label`, config directory (`home`, matching `CODEX_HOME` or equivalent), `launcher` command or instance hint, default `workdir`, and `note`. Omit passwords and tokens, as all active sessions read these fields.
 - **Session updates**: Sessions call `set_account_pool` to update named fields (pass `null` to clear), set limits up to the global ceiling, or schedule cooldowns up to 7 days. `running_load` returns account metadata within a 3 KB response budget, flagging overflow entries with `more: true` for targeted lookups via `app` and `pool`.
 - **Per-account quota isolation**: Quota exhaustion is tracked independently per account (`default` or instance directory) so exhausting one account leaves sibling accounts on the same client unaffected. Conversation hooks report their active config directory so each window carries its `account` in session rosters. Exhausting one account blocks wakes and `to_windows` targeting (`CLIENT_OUT_OF_QUOTA` with `account`) for that account alone while sibling accounts continue operating. A session reports top-level `out_of_quota` only when every account hosting its windows is exhausted (alongside `accounts_with_room` when spare CLI accounts remain); partial exhaustion surfaces via `accounts_out_of_quota` and per-window flags. Idle CLI wakes automatically point each launched command at its window's account directory.
-- **Cockpit Tools integration**: When [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) is present, the gateway polls its read-only CLI (`cockpit-cli account list|quota ... --json`) and instance registry every two minutes without modifying Cockpit state or reading raw credential files. Each account gains a masked display name (`abc...@example.com`, or `API key <6 hex>` for key accounts; full addresses never leave the gateway), plan tier, tightest remaining quota percentage (`quota.left_percent` and `quota.resets_at`), or prepaid balance. Accounts at 0% remaining quota are marked out of quota until reset and automatically cleared once quota returns; directories bound to the same Cockpit account share concurrency counts (`shares_account_with`) and collapse into one expandable row on the **Running** view. For Cockpit-managed clients, unmanaged temporary directories appear only while active or annotated. Because a client's main desktop account (`default`, badged **Main**) runs outside Cockpit instance folders, operators can map it explicitly under its `...` menu (`main_account` via `PUT /api/v1/running/pools`) to inherit Cockpit quota tracking and shared limits. Configure via `ACM_COCKPIT=off`, `ACM_COCKPIT_CLI`, and `COCKPIT_TOOLS_DATA_DIR`.
-- **Disabled accounts**: Operators can switch an account off under its `...` menu (`off` via `PUT /api/v1/running/pools`, operator-only). Disabled accounts skip CLI wakes, disappear from `running_load`, `shares_account_with`, `accounts_with_room`, window `account` tags, and quota notices, and return `ACCOUNT_OFF` from `set_account_pool` (any externally launched tasks still count toward the global cap). Disabled accounts fold into a single expandable row at the bottom of the **Accounts** list for re-enabling.
+- **Cockpit Tools integration**: When [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) is present, the gateway polls its read-only CLI (`cockpit-cli account list|quota ... --json`) and instance registry every two minutes without modifying Cockpit state or reading raw credential files. Each account gains a masked display name (`abc...@example.com`, or `API key <6 hex>` for key accounts; full addresses never leave the gateway), plan tier, tightest remaining quota percentage (`quota.left_percent` and `quota.resets_at`), or prepaid balance. Accounts at 0% remaining quota are marked out of quota until reset and automatically cleared once quota returns; directories bound to the same Cockpit account share concurrency counts (`shares_account_with`) and collapse into one expandable row on the **Running** view. For Cockpit-managed clients, unmanaged temporary directories appear only while active or annotated. Because a client's main desktop account (`default`, badged **Main**) runs outside Cockpit instance folders, operators can map it explicitly under its `...` menu (`main_account` via `PUT /api/v1/running/pools`) to inherit Cockpit quota tracking and shared limits. The **Running** view lists every Cockpit-managed account, including newly added accounts without an instance folder yet, displaying plan, quota or balance, and a **Set as main account** action under its `...` menu (operator view only; sessions receive only accounts backed by an instance folder). Configure via `ACM_COCKPIT=off`, `ACM_COCKPIT_CLI`, and `COCKPIT_TOOLS_DATA_DIR`.
+- **Disabled accounts**: Operators can switch an account off under its `...` menu (`off` via `PUT /api/v1/running/pools`, operator-only). Disabled accounts skip CLI wakes, disappear from `running_load`, `shares_account_with`, `accounts_with_room`, window `account` tags, and quota notices, and return `ACCOUNT_OFF` from `set_account_pool` (any externally launched tasks still count toward the global cap). Disabled accounts fold into a single expandable row at the bottom of the **Accounts** list for re-enabling. Cockpit-managed accounts toggle as a whole (`{app, account_key, off}` via `PUT /api/v1/running/pools`, operator-only), covering every existing or future instance folder, any mapped main account, and folderless accounts; re-enabling one folder clears the account-wide toggle while keeping sibling folders disabled. Accounts sharing a display name group together and show their plan tier to distinguish them.
 - **Operator controls**: Add (`+`), edit (`...`), or remove accounts directly on the **Running** view or via `PUT /api/v1/running/pools` (limits up to 1000), with last-editor provenance displayed per row. Toggle **Sessions may adjust** to lock session edits (`POOLS_LOCKED`), or click **Restore default limits** (`DELETE /api/v1/running/pools`) to clear all custom limits and cooldowns while preserving stored notes.
 
 ## Connectors
@@ -502,6 +502,17 @@ Connectors are standalone MCP servers under `connectors\` that let sessions oper
 npm run install:colab-playground                  # Add the "colab-playground" MCP server to Claude, Codex, Antigravity, Grok Build, and Cursor
 node connectors\colab-playground\cli.mjs status   # Print install, running, and permission status as JSON
 ```
+
+**Built-in Colab operations**: AGORA also exposes Colab Playground directly through its own gateway so dispatching sessions operate Google Colab without configuring a second MCP server while operators track usage in the console:
+
+- **Tools**: `colab_status`, `colab_call`, `colab_grab`, and `colab_keep_alive` execute through the gateway (`src\mcp\colab.mjs`) via `connectors\colab-playground\app.mjs`. The control core enforces the operator's **Sessions may operate** toggle (`COLAB_LOCKED`) and records each mutating call in the event log (`colab.used`).
+- **Hardware grabbing**: `colab_grab` polls ordered hardware preferences every `every_seconds` (minimum 30 s) on the active account or across specified accounts until a runtime starts or `for_minutes` elapses. Stopping a grab cancels any in-flight start request. Accounts with active port forwards remain pinned, and unsuccessful multi-account searches restore the starting account.
+- **Runtime keep-alive**: `colab_keep_alive` maintains a target runtime for up to 24 hours by extending auto-stop windows within 15 minutes and running periodic no-op checks (`true`), ending automatically after two consecutive polls without the runtime.
+- **Urgent notifications**: Job completions post to the requesting session's project lobby targeting its window with `urgent: true` so idle conversations wake immediately once hardware starts.
+- **Console monitoring**: The gateway syncs Colab state every minute (`ACM_COLAB_INTERVAL_MS`), attaches a compact `colab` summary to `running_load`, and populates the **Colab** section on the **Running** view (total balance, hourly burn rate, estimated remaining hours, runtime counts by hardware, recent spend, per-account balance trendlines, expandable runtime details with uptime, cost, auto-stop, and port forwards, active jobs with **Stop**, and recent session operations). Emails mask to `abc...@domain`, balance history stays local to the console, and long command outputs truncate to the trailing 16,000 characters (`cut: true`).
+- **Local guardrails & persistence**: Colab Playground's local switches (**Settings > Command line**) and spending limits apply to every call. Active jobs persist across service restarts in `<data-dir>\colab-jobs.json` (up to 4 concurrent grabs and 8 keep-alives). Set `ACM_COLAB=off` to disable built-in Colab integration.
+
+**Companion auto-start**: On initial startup, AGORA launches installed companion apps (Colab Playground and Cockpit Tools) when they are closed, without stealing focus from running instances or reopening on service restarts. Toggle per app under **Settings > Start with AGORA** (`autostart_colab`, `autostart_cockpit`; enabled by default). Set `ACM_COCKPIT_APP` to override Cockpit Tools' executable path, or `ACM_AUTOSTART=off` to disable companion auto-start globally.
 
 **Settings > Colab Playground** in the local console displays the same live status with a one-click **Open** button. See [connectors/colab-playground/README.md](connectors/colab-playground/README.md) for details.
 
@@ -548,7 +559,7 @@ Remote access is disabled and uninstalled by default. To expose the console to e
 
 ## MCP Tool Reference
 
-Unpaired sessions may call `get_session` and `request_pairing`. Active sessions have access to all 27 tools:
+Unpaired sessions may call `get_session` and `request_pairing`. Active sessions have access to all 31 tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -562,6 +573,10 @@ Unpaired sessions may call `get_session` and `request_pairing`. Active sessions 
 | `name_window` | Give the calling conversation (window) a name others can address it by |
 | `switch_acm` | Disable or re-enable AGORA for the calling conversation only on explicit user request |
 | `running_load` | Report running CLI task counts against global and per-account parallel limits, launcher counts, account metadata, and quota status; pass `app` and `pool` for full single-account details |
+| `colab_status` | Inspect host Google Colab state via Colab Playground: app permissions, compute unit totals, masked accounts, active runtimes, and grab/keep-alive jobs |
+| `colab_call` | Run a Colab Playground action (`open`, `start_runtime`, `stop_runtime`, `run_code`, `forward_port`, `switch_account`, `extend_auto_stop`, `get_operation`, etc.); mutating calls preview by default and execute with `args.yes: true` |
+| `colab_grab` | Continuously request scarce Colab hardware (`hardware` priority list, optional `accounts`) until provisioned or `for_minutes` expires, waking the requester urgently with the outcome |
+| `colab_keep_alive` | Keep a Colab runtime active for `for_hours` by extending approaching auto-stop deadlines and sending periodic no-op checks; notifies the requester on completion or runtime exit |
 | `set_account_pool` | Configure per-account concurrency limits (`limit`), quota cooldowns (`rest_until`), and dispatch notes (`label`, `home`, `launcher`, `workdir`, `note`), or remove obsolete records (`forget`) |
 | `compact_conversation` | Write or update a conversation digest, pin key messages (`keep`), exclude noise (`drop`), mark settled items (`resolve`), clear markers (`restore`), and close settled board tasks (`close_tasks`) |
 | `forward_message` | Relay a readable message into the same or another writable conversation with origin metadata |
@@ -622,11 +637,11 @@ All commands accept `--data-dir`, `--core-port`, and `--mcp-port` for running is
 Run the automated test suites:
 
 ```powershell
-ctest --preset windows-dev      # C++23 control core (132 Catch2 tests)
+ctest --preset windows-dev      # C++23 control core (133 Catch2 tests)
 npm run test:install            # Client installer & hook merging (6 tests)
 npm run test:stdio              # Stdio bridge: auto-start lifecycle, relaying, following service updates, outliving its starter (10 tests)
 npm run test:connectors         # Colab Playground connector: finding, status, opening, proxy, tool pass-through, installer (21 tests)
-npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes, parallel limits, per-conversation switch, per-account quotas & Cockpit Tools sync, alerts, wake, remote, tidy (158 tests)
+npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes, parallel limits, per-conversation switch, per-account quotas & Cockpit Tools sync, Colab tools & jobs, companion auto-start, alerts, wake, remote, tidy (169 tests)
 npm run test:ui                 # Playwright UI visual & interaction checks (requires running `npm run demo -- --fresh`)
 npm run test:codex              # Live Codex CLI integration test (requires authenticated `codex`)
 ```
@@ -638,8 +653,9 @@ src\server\      acm-core Drogon HTTP server (operator API, SSE stream, static c
 src\mcp\         MCP gateways (server.mjs, stdio.mjs), CLI bridge (cli.mjs), client hooks (hook.mjs),
                  tool contract (tools.mjs), wake sender (wake.mjs), idle dispatcher (dispatch.mjs),
                  window & model discovery (discover.mjs, record.mjs), system alerts (alerts.mjs),
-                 Cockpit Tools sync (cockpit.mjs), optional ngrok proxy (remote.mjs)
-connectors\      Stand-alone connectors to desktop apps beside the service (colab-playground: MCP server, CLI, installer)
+                 Cockpit Tools sync (cockpit.mjs), Colab jobs & sync (colab.mjs), companion auto-start (companions.mjs),
+                 optional ngrok proxy (remote.mjs)
+connectors\      Stand-alone connectors to desktop apps beside the service (colab-playground: app client, MCP server, CLI, installer)
 ui\              Bilingual operator web console (React 19 + TypeScript + Vite)
 scripts\         install-clients.mjs, install-shortcut.mjs, build-icon.mjs, acm-admin.mjs,
                  demo.mjs, capture-screens.mjs, dev-env.ps1

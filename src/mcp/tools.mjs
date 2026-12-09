@@ -25,7 +25,7 @@ const urgent = z
 // removed or the parameters of one change, together with kToolContract in
 // src/core/control_service.hpp. A client keeps the bridge it started with, so
 // this is how the console recognises one that has to be restarted.
-export const TOOL_CONTRACT = 11;
+export const TOOL_CONTRACT = 12;
 
 const toWindows = z
   .array(z.string().min(1))
@@ -50,6 +50,7 @@ export const SERVER_INSTRUCTIONS = [
   'Sessions carrying out_of_quota in project_sessions have exhausted their vendor quota until out_of_quota.until; messages targeting only those sessions return CLIENT_OUT_OF_QUOTA and idle urgent dispatch is paused, so route new work to another available session. Quota is tracked per account: out_of_quota.account identifies the exhausted account ("default" for the application\'s main account), and out_of_quota.accounts_with_room lists sibling accounts on the same application that still accept CLI tasks (check running_load for launch details). Sessions listed with accounts_out_of_quota are partially exhausted: windows flagged out_of_quota pause until reset while sibling windows under other accounts continue normally.',
   'AGORA is enabled for every conversation by default, and any conversation can opt out individually. When the user asks to disable AGORA for this conversation (or sends a standalone "acm off" prompt line), call switch_acm with on false if not already off, then refrain from calling acm tools (including check_in) until re-enabled via switch_acm with on true or a standalone "acm on" line. When check_in reports acm off, stop calling it. Avoid addressing windows listed with acm off in project_sessions.',
   'Before launching CLI workers (codex exec, grok, agy, cursor-agent), call running_load to check active task counts, global and per-account concurrency limits, and remaining room. Stay within the reported room; check_in adds load_warning when a cap is reached. Follow each account\'s stored metadata in running_load (label, home, launcher, workdir, note) when starting workers, and update limits, notes, or vendor-quota cooldowns via set_account_pool.',
+  'Operate Google Colab on this host through Colab Playground using the colab_* tools: colab_status inspects accounts, compute units, runtimes, and active jobs (running_load also includes a compact colab summary); colab_call runs any app operation (open, start_runtime, stop_runtime, run_code, forward_port, switch_account, and others; mutating calls return a preview until args.yes is true); colab_grab retries scarce hardware in the background and notifies you urgently when started; colab_keep_alive extends auto-stop and pings a runtime to keep it active. Runtimes bill compute units until stopped, so name each runtime for its task, check colab_status for existing runtimes first, and stop runtimes when finished. If the app refuses because control or changes are disabled, ask the user to enable them inside Colab Playground.',
   'project_sessions[].role summarizes each client\'s usual responsibility, and stand_ins lists its ordered fallback clients when out of quota (covered_by identifies the currently active fallback). Use these as defaults when delegating work; explicit user instructions in a conversation always take precedence.',
 ].join(' ');
 
@@ -329,6 +330,59 @@ export const TOOLS = [
       workdir: z.string().max(200).nullable().optional().describe('Default project directory for tasks under this account.'),
       note: z.string().max(120).nullable().optional().describe('Single-line operational note.'),
       forget: z.boolean().optional().describe('Set true to remove a record for a deleted or obsolete account.'),
+    },
+  },
+  {
+    name: 'colab_status',
+    title: 'Colab status',
+    description: 'Inspect host Google Colab status through Colab Playground: app state and permissions (with next_step if setup is incomplete), compute unit totals (balance, per_hour, hours_left), saved accounts (id, masked email, active flag, balance, runtimes), active runtimes (name, hardware, account, region, started_at, auto_stop_at, managed, forwards), and active grab/keep-alive jobs. Read-only and bounded; never launches the app or starts runtimes.',
+    readOnly: true,
+    gateway: true,
+    input: {},
+  },
+  {
+    name: 'colab_call',
+    title: 'Call Colab Playground operation',
+    description: 'Run one Colab Playground operation. Pass tool "open" to launch or focus the app, or any native app tool with its arguments in args: get_status, list_accounts, list_runtimes, get_usage, get_operation {id, wait?}, refresh {yes?}, start_runtime {hardware?, name, yes?}, stop_runtime {runtime, account?, yes?}, switch_account {account, yes?}, set_auto_stop {runtime, account?, yes?}, extend_auto_stop {runtime, account?, yes?}, run_code {runtime, code, language?, account?, yes?}, forward_port {runtime, port?, local_port?, health?, account?, yes?}, close_forward {local_port, yes?}, cancel_operation {id, yes?}. Mutating calls preview estimated hardware, rate, and impact by default and execute only when args.yes is true, returning an operation handle to track via get_operation. Supported hardware: CPU, T4, L4, G4, A100, H100, V5E1, V6E1; start_runtime requires a descriptive task name. Long outputs truncate to the trailing section (cut true). Fails with COLAB_REFUSED (details.code carries the app error; control_off and changes_off require user action inside the app) or COLAB_LOCKED when operator settings restrict session Colab access.',
+    readOnly: false,
+    gateway: true,
+    input: {
+      tool: z.string().min(1).max(40).describe('"open" or a native Colab Playground tool name, e.g. start_runtime'),
+      args: z.record(z.string(), z.any()).optional().describe('Arguments for the target tool; set yes true to execute a mutating call after reviewing its preview'),
+    },
+  },
+  {
+    name: 'colab_grab',
+    title: 'Grab scarce Colab hardware',
+    description: 'Retry scarce Colab hardware in the background without blocking your turn. Tries each hardware type in priority order on the active account or across listed accounts every every_seconds until a runtime starts or for_minutes expires, then sends an urgent message (waking an idle window) with the result. Starts execute through Colab Playground under its configured spending, runtime, and session limits, and billing starts immediately on launch. Use action "list" to inspect active and recent grabs, or "stop" with job_id to cancel a grab and any in-flight start. Set keep_alive_hours to automatically maintain the provisioned runtime. Accounts with active port forwards remain pinned so open forwards are preserved.',
+    readOnly: false,
+    gateway: true,
+    input: {
+      action: z.enum(['start', 'stop', 'list']).optional().describe('Defaults to start when hardware is provided, stop when job_id is provided, and list otherwise'),
+      hardware: z.array(z.enum(['CPU', 'T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1'])).min(1).max(8).optional().describe('Ordered hardware preferences (highest priority first), e.g. ["A100", "L4"]'),
+      name: z.string().min(1).max(63).optional().describe('Descriptive runtime name (letters, digits, ".", "_", or "-")'),
+      accounts: z.array(z.string().min(1).max(120)).max(16).optional().describe('Ordered account IDs from colab_status to try; omit to stay on the active account'),
+      every_seconds: z.number().int().min(1).max(3600).optional().describe('Retry interval in seconds (minimum 30, default 60)'),
+      for_minutes: z.number().min(0.05).max(1440).optional().describe('Maximum retry duration in minutes (default 60)'),
+      keep_alive_hours: z.number().min(0).max(24).optional().describe('Hours to keep the runtime alive after provisioning (default 0, disabled)'),
+      job_id: z.string().min(1).max(40).optional().describe('Grab job ID (cj_...) to cancel when action is stop'),
+    },
+  },
+  {
+    name: 'colab_keep_alive',
+    title: 'Keep Colab runtime alive',
+    description: 'Keep a Colab runtime running for for_hours (up to 24, default 2) by periodically extending approaching auto-stop deadlines (extend, default true, when auto-stop is configured) and sending a lightweight no-op check (ping, default true, requires the runtime on the active account). Runtimes accrue compute units throughout the keep-alive window, so keep durations scoped to the task. Sends a notification when the runtime exits or the window ends. Calling again for the same runtime resets the duration. Use action "list" to view active jobs, or "stop" with job_id to stop keeping alive while leaving the runtime running (stop runtimes via colab_call stop_runtime).',
+    readOnly: false,
+    gateway: true,
+    input: {
+      action: z.enum(['start', 'stop', 'list']).optional().describe('Defaults to start when runtime is provided, stop when job_id is provided, and list otherwise'),
+      runtime: z.string().min(1).max(120).optional().describe('Runtime name or endpoint from colab_status'),
+      account: z.string().min(1).max(120).optional().describe('Account ID to disambiguate matching runtime names across accounts'),
+      for_hours: z.number().min(0.1).max(24).optional().describe('Keep-alive duration in hours (default 2, max 24)'),
+      every_minutes: z.number().min(0.01).max(60).optional().describe('Check interval in minutes (minimum 0.5, default 10)'),
+      ping: z.boolean().optional().describe('Run a periodic no-op check to maintain activity (default true)'),
+      extend: z.boolean().optional().describe('Extend approaching auto-stop deadlines automatically (default true)'),
+      job_id: z.string().min(1).max(40).optional().describe('Keep-alive job ID (cj_...) to cancel when action is stop'),
     },
   },
   {

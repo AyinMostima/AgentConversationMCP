@@ -14,7 +14,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, win32 } from 'node:path';
-import { ctl, probe, runningExe, stateFile } from './locate.mjs';
+import { commandOf, ctl, probe, runningExe, stateFile } from './locate.mjs';
 
 /** Normalize any proxy address (including socks5h:// or bare host:port) to http://host:port. */
 function asHttpProxy(raw) {
@@ -78,6 +78,15 @@ export function launcherScript(exe, proxy) {
  * environment on, so with a proxy it is handed a small script that sets it for the app.
  */
 export function launch(exe, proxy, env = process.env) {
+  // A copy that is a script (a stand-in in a test) is run by the runtime that runs scripts.
+  const [command, leading] = commandOf(exe);
+  if (leading.length > 0) {
+    const through = proxy === undefined ? {} : { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, ALL_PROXY: proxy };
+    const script = spawn(command, leading, { detached: true, stdio: 'ignore', windowsHide: true, env: { ...env, ...through } });
+    script.on('error', () => undefined);
+    script.unref();
+    return;
+  }
   let target = process.platform === 'win32' ? win32.normalize(exe) : exe;
   let options = { detached: true, stdio: 'ignore' };
   if (process.platform === 'win32' && proxy !== undefined) {

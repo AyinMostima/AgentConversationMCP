@@ -375,3 +375,67 @@ TEST_CASE("an account is taken out of use and back; that stays through everythin
     REQUIRE_FALSE(f.change({{"app", "claude"}, {"off", nullptr}}).off);
     REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"pool", "cli-a"}, {"off", "yes"}}); }) == "INVALID_ARGUMENT");
 }
+
+TEST_CASE("an account of a multi-account tool is taken out of use as a whole, with every folder it has or gets", "[pools]") {
+    Fixture f;
+    const auto told = [&](json folders) {
+        return json{{"source", "cockpit"},
+                    {"known",
+                     json::array({{{"app", "codex"}, {"key", "aaa111"}, {"account", "one"}},
+                                  {{"app", "codex"}, {"key", "bbb222"}, {"account", "two"}},
+                                  {{"app", "codex"}, {"key", "ccc333"}, {"account", "three"}}})},
+                    {"accounts", std::move(folders)}};
+    };
+    const json first = json::array({{{"app", "codex"}, {"pool", "cli-b1"}, {"key", "bbb222"}}, {{"app", "codex"}, {"pool", "cli-a1"}, {"key", "aaa111"}}});
+    f.database.transaction([&] { return f.pools.link(told(first)); });
+    REQUIRE_FALSE(f.pools.key_off("codex", "bbb222"));
+    // Out of use: its folder, not another account's; and the list of accounts says so.
+    REQUIRE(f.database.transaction([&] { return f.pools.switch_account("codex", "bbb222", true, "operator"); }) == 1);
+    REQUIRE(f.pools.key_off("codex", "bbb222"));
+    REQUIRE(f.pools.is_off("codex", "cli-b1"));
+    REQUIRE_FALSE(f.pools.is_off("codex", "cli-a1"));
+    const json known = f.pools.known_accounts("codex");
+    REQUIRE(known.at(0).contains("off") == false);
+    REQUIRE(known.at(1).at("off") == true);
+    // Nothing was written down about the folder: who changed it last stays empty.
+    REQUIRE(f.find("codex", "cli-b1")->changed_by.empty());
+    REQUIRE(acm_test::event_types(f.events) == std::vector<std::string>{"settings.changed"});
+    // A folder the tool makes for it later is out of use from the start.
+    json second = first;
+    second.push_back({{"app", "codex"}, {"pool", "cli-b2"}, {"key", "bbb222"}});
+    f.database.transaction([&] { return f.pools.link(told(second)); });
+    REQUIRE(f.pools.is_off("codex", "cli-b2"));
+    // An account without any folder can be out of use as well: nothing to change but the list.
+    REQUIRE(f.database.transaction([&] { return f.pools.switch_account("codex", "ccc333", true, "operator"); }) == 0);
+    REQUIRE(f.pools.known_accounts("codex").at(2).at("off") == true);
+    // The usual account, once it is said to be an account that is out of use, is too.
+    f.change({{"app", "codex"}, {"main_account", "ccc333"}}, "operator");
+    REQUIRE_FALSE(f.pools.is_off("codex", "default"));
+    f.database.transaction([&] { return f.pools.link(told(second)); });
+    REQUIRE(f.pools.is_off("codex", "default"));
+    // Back into use as a whole: every folder, and the usual account.
+    REQUIRE(f.database.transaction([&] { return f.pools.switch_account("codex", "ccc333", false, "operator"); }) == 1);
+    REQUIRE_FALSE(f.pools.is_off("codex", "default"));
+    REQUIRE(f.database.transaction([&] { return f.pools.switch_account("codex", "bbb222", false, "operator"); }) == 2);
+    REQUIRE_FALSE(f.pools.is_off("codex", "cli-b1"));
+    REQUIRE_FALSE(f.pools.is_off("codex", "cli-b2"));
+    f.database.transaction([&] { return f.pools.link(told(second)); });
+    REQUIRE_FALSE(f.pools.is_off("codex", "cli-b2"));
+    // One folder taken back by itself: the account is no longer out of use as a whole, the other folder still is.
+    f.database.transaction([&] { return f.pools.switch_account("codex", "bbb222", true, "operator"); });
+    REQUIRE_FALSE(f.change({{"app", "codex"}, {"pool", "cli-b1"}, {"off", false}}, "operator").off);
+    REQUIRE_FALSE(f.pools.key_off("codex", "bbb222"));
+    f.database.transaction([&] { return f.pools.link(told(second)); });
+    REQUIRE_FALSE(f.pools.is_off("codex", "cli-b1"));
+    REQUIRE(f.pools.is_off("codex", "cli-b2"));
+    // A folder of an account out of use that the tool no longer has is not kept.
+    f.database.transaction([&] { return f.pools.switch_account("codex", "aaa111", true, "operator"); });
+    REQUIRE(f.pools.is_off("codex", "cli-a1"));
+    f.database.transaction([&] { return f.pools.link(told(json::array({{{"app", "codex"}, {"pool", "cli-b1"}, {"key", "bbb222"}}}))); });
+    REQUIRE_FALSE(f.find("codex", "cli-a1"));
+    REQUIRE(f.pools.key_off("codex", "aaa111"));
+    // What is asked for is checked.
+    REQUIRE(error_code([&] { f.pools.switch_account("notepad", "aaa111", true, "operator"); }) == "INVALID_ARGUMENT");
+    REQUIRE(error_code([&] { f.pools.switch_account("codex", "", true, "operator"); }) == "INVALID_ARGUMENT");
+    REQUIRE(error_code([&] { f.pools.switch_account("codex", "not a key", true, "operator"); }) == "INVALID_ARGUMENT");
+}

@@ -19,6 +19,8 @@ import { resolveDataDir } from './paths.mjs';
 import { ngrokComponent, startRemoteAccess } from './remote.mjs';
 import { startAlerts } from './alerts.mjs';
 import { startCockpitLink } from './cockpit.mjs';
+import { startColab } from './colab.mjs';
+import { companionsState, startCompanions } from './companions.mjs';
 import { startDiscovery } from './discover.mjs';
 import { startDispatcher } from './dispatch.mjs';
 import { startWakeDispatcher } from './wake.mjs';
@@ -59,7 +61,10 @@ const launchArgs = process.argv.slice(2).filter((value) => value !== '--takeover
 const takeover = launchArgs.length !== process.argv.length - 2;
 const options = parseOptions(launchArgs);
 const coreUrl = `http://${HOST}:${options.corePort}`;
-const callCore = createCoreClient(coreUrl);
+// Colab on this computer, for the sessions: started once the control service answers.
+let colab;
+const colabOff = { status: 503, ok: false, error: { code: 'COLAB_UNAVAILABLE', message: 'Colab is not served by this service (ACM_COLAB is off, or the service is still starting)', details: {} } };
+const callCore = createCoreClient(coreUrl, { gateway: (token, tool, args, origin) => (colab === undefined ? colabOff : colab.handle(token, tool, args, origin)) });
 const consoleBuilt = existsSync(join(options.uiDir, 'index.html'));
 
 function sendJson(response, status, body, headers = {}) {
@@ -240,6 +245,53 @@ const http = createServer((request, response) => {
       sendJson(response, 200, { ok: true, result: { restarting: true } }, consoleCors);
       restart().catch(fail);
     });
+  } else if (path.startsWith('/internal/v1/gateway/') && request.method === 'POST') {
+    // A tool that is carried out here rather than in the store, asked by a bridge that
+    // talks to the control service directly. The credential is the session's own.
+    const header = request.headers.authorization ?? '';
+    const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+    const said = (name) => (typeof request.headers[name] === 'string' && request.headers[name] !== '' ? request.headers[name].slice(0, 250) : undefined);
+    readJsonBody(request)
+      .then((args) => callCore(token, decodeURIComponent(path.slice('/internal/v1/gateway/'.length)), args ?? {}, { client: /^[a-z0-9-]{1,32}$/.test(said('x-acm-client') ?? '') ? said('x-acm-client') : undefined, clientSession: said('x-acm-client-session') }))
+      .then((envelope) => {
+        const { status, ...body } = envelope;
+        sendJson(response, status ?? (body.ok ? 200 : 400), body);
+      })
+      .catch(fail);
+  } else if (/^\/connectors\/colab-playground\/jobs\/[A-Za-z0-9_]{1,40}\/stop$/.test(path) && request.method === 'POST') {
+    // The operator ends a grab or a keep-alive from the console.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        if (colab === undefined) {
+          sendJson(response, 503, { ok: false, error: colabOff.error }, consoleCors);
+          return;
+        }
+        try {
+          const result = colab.stopJob(path.split('/')[4]);
+          // The control service is told before the answer, so that the page that asks next sees it ended.
+          await Promise.race([colab.told(), new Promise((done) => setTimeout(done, 4000))]);
+          sendJson(response, 200, { ok: true, result }, consoleCors);
+        } catch (error) {
+          sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 200) } }, consoleCors);
+        }
+      })
+      .catch(fail);
+  } else if (path === '/connectors/companions' && request.method === 'GET') {
+    // Which of the programs beside the service are installed and run: the console offers
+    // to start with the service only those that are there.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        sendJson(response, 200, { ok: true, result: await companionsState({ dataDir: options.dataDir }) }, consoleCors);
+      })
+      .catch(fail);
   } else if ((path === '/connectors/colab-playground' && request.method === 'GET') || (path === '/connectors/colab-playground/open' && request.method === 'POST')) {
     // A desktop app beside this service, shown and opened from the console. The connector
     // is a module of its own (connectors/colab-playground) that knows nothing of this
@@ -314,6 +366,7 @@ async function stop(exitCode) {
   stopDiscovery();
   stopAlerts();
   stopCockpit();
+  await colab?.stop().catch(() => undefined);
   await stopRemote();
   http.close();
   http.closeAllConnections();
@@ -393,6 +446,32 @@ try {
       coreUrl,
       adminToken,
       intervalMs: Number(process.env.ACM_COCKPIT_INTERVAL_MS ?? 120000),
+      say: (line) => console.log(`[OK] ${line}`),
+    });
+  }
+  // The programs beside the service (Colab Playground, Cockpit Tools) are started with it
+  // where they are installed and the operator did not switch that off. Not on a restart of
+  // the service alone, which is no reason to bring back a program the user closed, and
+  // not in tests (ACM_AUTOSTART=on asks for it there).
+  if (!takeover && (process.env.ACM_AUTOSTART === 'on' || (process.env.ACM_AUTOSTART !== 'off' && process.env.ACM_DISCOVER !== 'off'))) {
+    fetch(`${coreUrl}/api/v1/bootstrap`, { headers: { 'x-acm-admin-token': adminToken() }, signal: AbortSignal.timeout(10000) })
+      .then((answer) => answer.json())
+      .then((envelope) => startCompanions({ settings: envelope.result?.settings ?? {}, dataDir: options.dataDir, say: (line) => console.log(`[OK] ${line}`) }))
+      .catch((error) => console.error(`[WARN] programs beside the service were not started: ${error.message}`));
+  }
+  // Google Colab through the Colab Playground app, where that is installed: told to the
+  // control service at intervals, and operated for the sessions (colab_* tools). Off with
+  // the reading of this machine's own records (tests), unless ACM_COLAB=on asks for it.
+  if (process.env.ACM_COLAB === 'on' || (process.env.ACM_COLAB !== 'off' && process.env.ACM_DISCOVER !== 'off')) {
+    colab = startColab({
+      coreUrl,
+      adminToken,
+      dataDir: options.dataDir,
+      callCore,
+      intervalMs: Number(process.env.ACM_COLAB_INTERVAL_MS ?? 60000),
+      tickMs: Number(process.env.ACM_COLAB_TICK_MS ?? 5000),
+      minSeconds: Number(process.env.ACM_COLAB_MIN_SECONDS ?? 30),
+      operationWait: Number(process.env.ACM_COLAB_OPERATION_WAIT ?? 20),
       say: (line) => console.log(`[OK] ${line}`),
     });
   }

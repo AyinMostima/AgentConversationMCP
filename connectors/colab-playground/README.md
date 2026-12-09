@@ -2,7 +2,7 @@
 
 Standalone MCP server that lets AI agents locate, launch, and operate [Colab Playground](https://github.com/scarletkc/colab-playground) on the host computer. Agents act against your open desktop window so every runtime action stays visible.
 
-The connector requires only Node.js and `@modelcontextprotocol/sdk`, with no dependency on the AGORA C++ core. AGORA links to it optionally through a status card under **Settings > Colab Playground**.
+The connector requires only Node.js and `@modelcontextprotocol/sdk`, with no dependency on the AGORA C++ core. AGORA integrates with it optionally via **Settings > Colab Playground** and built-in `colab_*` tools backed by this connector's app client (`app.mjs`).
 
 ## Capabilities
 

@@ -191,7 +191,7 @@ export function createBridge(options, say) {
   const { autostart, dataDir, client, mcpPort, corePort, label, project, identityFile, relays = false } = options;
   const coreUrl = `http://${HOST}:${corePort}`;
   const mcpUrl = `http://${HOST}:${mcpPort}/mcp`;
-  const callCore = createCoreClient(coreUrl);
+  const callCore = createCoreClient(coreUrl, { gateway: `http://${HOST}:${mcpPort}` });
   // Claude starts one bridge per conversation and names the conversation in its
   // environment. Only Claude's own bridge takes that for its conversation: any
   // other entry point started from inside a Claude conversation inherits the variable.

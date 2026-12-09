@@ -67,7 +67,7 @@ public:
     // Version of the tool contract: raised whenever a tool is added or removed or
     // the parameters of one change. Must equal TOOL_CONTRACT in src/mcp/tools.mjs;
     // a bridge that reports another number was started before the change.
-    static constexpr int kToolContract = 11;
+    static constexpr int kToolContract = 12;
     int schema_version();
 
 private:
@@ -124,6 +124,18 @@ private:
     // Entry-point command, not part of the tool contract: a session sets up, tests,
     // inspects or removes the signal that triggers it from outside. {op, url?, key?, include_text?}
     json own_wake_hook(const Session& session, const json& args);
+    // Gateway, with a session's own credential: may this session operate Colab on this
+    // computer, and who is it. {tool, changes?, detail?}; a change is written to the event
+    // log. Answers {session_id, label, window, conversation_id} (where it is written to).
+    json colab_use(const Session& session, const Window* window, const json& args);
+    // Gateway: how Colab stands (app, units, accounts, runtimes, jobs), kept in memory for
+    // kColabSeconds and bounded in size whatever is handed in.
+    json colab_state(const json& args);
+    // What the load says about Colab: null while nothing recent is known or the app is not
+    // installed. Sessions get the short form (no list of runtimes).
+    json colab_view(bool everything);
+    static constexpr std::int64_t kColabSeconds = 300;
+    static constexpr std::size_t kMaxColabBytes = 32 * 1024;
     // Remote access to the console through a tunnel: the operator's settings and
     // the state the gateway last reported. Never contains the tunnel credential.
     json remote_view();
@@ -148,6 +160,8 @@ private:
     ActivityWatch activity_;
     // The last load summary and when it was made.
     json load_;
+    json colab_;
+    TimePoint colab_at_{};
     TimePoint load_at_{};
     Clock clock_;
 };

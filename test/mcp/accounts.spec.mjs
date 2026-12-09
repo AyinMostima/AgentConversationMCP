@@ -67,10 +67,13 @@ if (verb === 'list') {
     { id: 'codex_a', email: 'firstperson@example.com', name: null, plan: 'promax', tags: [] },
     { id: 'codex_b', email: 'second@example.org', name: null, plan: 'plus', tags: [] },
     { id: 'codex_key', email: 'api-key', name: 'api.reseller.example', plan: 'API_KEY', tags: [] },
+    // Added in the tool a moment ago: no instance folder runs under it yet.
+    { id: 'codex_new', email: 'newcomer@example.net', name: null, plan: 'plus', tags: [] },
   ]));
 } else if (verb === 'quota') {
   const data = id === 'codex_a' ? { hourly: { remainingPercent: existsSync(join(state, 'refilled')) ? 80 : 0, resetAt: ${resetAt}, windowMinutes: 10080 }, resetCreditsAvailable: 0 }
     : id === 'codex_b' ? { hourly: { remainingPercent: 97, resetAt: now + 3600, windowMinutes: 300 }, weekly: { remainingPercent: 95, resetAt: ${resetAt + 5 * 86400}, windowMinutes: 10080 } }
+    : id === 'codex_new' ? { hourly: { remainingPercent: 60, resetAt: now + 7200, windowMinutes: 300 } }
     : { providerUsage: { balance: 12.5, remaining: 12.5, todayCost: 1 } };
   console.log(JSON.stringify({ accountId: id, platform, quota: { data, status: 'available', updatedAt: now - 60 } }));
 } else {
@@ -225,10 +228,10 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.notEqual(first.account_key, second.account_key);
     // The operator is told where this comes from; nobody is told an address in full, or a key's provider.
     const view = await service.admin('GET', '/api/v1/running');
-    assert.deepEqual([view.load.link.source, view.load.link.accounts, view.load.link.folders, view.load.link.fresh, view.load.link.problem], ['cockpit', 3, 4, true, null]);
+    assert.deepEqual([view.load.link.source, view.load.link.accounts, view.load.link.folders, view.load.link.fresh, view.load.link.problem], ['cockpit', 4, 4, true, null]);
     const application = view.load.applications.find((entry) => entry.app === 'codex');
     // What the operator can choose the usual account from: the three accounts the tool manages.
-    assert.deepEqual(application.tool_accounts.map((entry) => entry.account.replace(/[0-9a-f]{6}$/, '#')).sort(), ['API key #', 'fir...@example.com', 'sec...@example.org']);
+    assert.deepEqual(application.tool_accounts.map((entry) => entry.account.replace(/[0-9a-f]{6}$/, '#')).sort(), ['API key #', 'fir...@example.com', 'new...@example.net', 'sec...@example.org']);
     assert.deepEqual(application.tool_accounts.filter((entry) => entry.current).map((entry) => entry.account), ['fir...@example.com']);
     assert.equal(application.main_account, null);
     const shared = (await call(claude, 'running_load')).result;
@@ -236,12 +239,12 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.deepEqual([application.out_of_quota_until, application.accounts_out_of_quota], [null, 1]);
     assert.deepEqual(application.pools.filter((entry) => entry.out_of_quota_until !== undefined).map((entry) => entry.pool), ['cli-aaa']);
     const everything = JSON.stringify(view) + JSON.stringify((await call(claude, 'running_load')).result) + JSON.stringify(await service.admin('GET', '/api/v1/bootstrap'));
-    for (const secret of ['firstperson', 'second@', 'reseller', 'codex_a', 'codex_b', 'codex_key']) {
+    for (const secret of ['firstperson', 'second@', 'reseller', 'newcomer', 'codex_a', 'codex_b', 'codex_key', 'codex_new']) {
       assert.ok(!everything.includes(secret), `${secret} stays with the gateway`);
     }
     // The tool was only asked to list, to tell quotas and to say which account it has selected.
     const asked = new Set(readFileSync(join(state, 'calls.log'), 'utf8').trim().split('\n'));
-    assert.deepEqual([...asked].sort(), ['account codex-status --json', 'account list claude_manager --json', 'account list codex --json', 'account quota codex codex_a --json', 'account quota codex codex_b --json', 'account quota codex codex_key --json']);
+    assert.deepEqual([...asked].sort(), ['account codex-status --json', 'account list claude_manager --json', 'account list codex --json', 'account quota codex codex_a --json', 'account quota codex codex_b --json', 'account quota codex codex_key --json', 'account quota codex codex_new --json']);
     // An account the tool reads as empty is marked like one whose client said so.
     const marks = (await service.admin('GET', '/api/v1/bootstrap')).client_limits;
     assert.deepEqual([marks['codex/cli-aaa'].until, marks['codex/cli-aaa'].source], [first.out_of_quota_until, 'cockpit']);
@@ -402,6 +405,46 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.deepEqual([...(await pool('inst-ccc')).shares_account_with], ['cli-bbb']);
   });
 
+  it('switches an account of the tool off as a whole: every folder it has, and one that has no folder yet', async () => {
+    const application = async () => (await service.admin('GET', '/api/v1/running')).load.applications.find((entry) => entry.app === 'codex');
+    const known = async (name) => (await application()).tool_accounts.find((entry) => entry.account === name);
+    const use = (key, used) => service.admin('PUT', '/api/v1/running/pools', { app: 'codex', account_key: key, off: !used });
+    const off = (view) => view.pools.filter((entry) => entry.off).map((entry) => entry.pool).sort();
+    const second = await known('sec...@example.org');
+    const newcomer = await known('new...@example.net');
+    // The account that has no folder yet is listed for the operator all the same, with what is left on it;
+    // sessions, who could start nothing under it, are not told of it.
+    assert.deepEqual([newcomer.plan, newcomer.quota.left_percent, newcomer.off], ['plus', 60, undefined]);
+    assert.ok(!(await application()).pools.some((entry) => entry.account_key === newcomer.key));
+    assert.ok(!JSON.stringify((await call(claude, 'running_load')).result).includes('new...@example.net'));
+    await use(second.key, false);
+    await use(newcomer.key, false);
+    const mine = await application();
+    assert.deepEqual(off(mine), ['cli-bbb', 'inst-ccc']);
+    assert.deepEqual(mine.tool_accounts.filter((entry) => entry.off).map((entry) => entry.account).sort(), ['new...@example.net', 'sec...@example.org']);
+    const listed = (await pools()).map((entry) => entry.pool);
+    assert.ok(!listed.includes('cli-bbb') && !listed.includes('inst-ccc') && listed.includes('cli-aaa'), listed.join(' '));
+    // The tool telling its accounts again changes nothing about it.
+    await sleep(1600);
+    assert.deepEqual(off(await application()), ['cli-bbb', 'inst-ccc']);
+    // One folder taken back by itself: the account is no longer off as a whole, its other folder still is.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'cli-bbb', off: false });
+    await sleep(1600);
+    const after = await application();
+    assert.deepEqual(off(after), ['inst-ccc']);
+    assert.equal(after.tool_accounts.find((entry) => entry.key === second.key).off, undefined);
+    assert.equal(after.tool_accounts.find((entry) => entry.key === newcomer.key).off, true);
+    // Back as a whole.
+    await use(second.key, true);
+    await use(newcomer.key, true);
+    const back = await application();
+    assert.deepEqual([off(back), back.tool_accounts.filter((entry) => entry.off).length], [[], 0]);
+    assert.deepEqual([...(await pool('inst-ccc')).shares_account_with], ['cli-bbb']);
+    // What is asked for is checked.
+    await assert.rejects(service.admin('PUT', '/api/v1/running/pools', { app: 'codex', account_key: 'not a key', off: true }), { code: 'INVALID_ARGUMENT' });
+    await assert.rejects(service.admin('PUT', '/api/v1/running/pools', { app: 'codex', account_key: second.key }), { code: 'INVALID_ARGUMENT' });
+  });
+
   it('shortens names, reads quotas of any shape and falls back to the lists beside the register', async () => {
     assert.equal(shortName('firstperson@example.com'), 'fir...@example.com');
     assert.equal(shortName('ab@example.com'), 'ab...@example.com');
@@ -429,7 +472,7 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.deepEqual(blind.known, []);
     // With it: every account the tool manages, whether a folder runs under it or not, and the one it has selected.
     const seen = await readAccounts({ env: {}, dataDir: plain, cli: [process.execPath, fakeCli, state] });
-    assert.deepEqual(seen.known.map((entry) => [entry.app, entry.account.replace(/[0-9a-f]{6}$/, '#'), entry.plan, entry.current === true]), [['codex', 'fir...@example.com', 'promax', true], ['codex', 'sec...@example.org', 'plus', false], ['codex', 'API key #', 'api_key', false]]);
+    assert.deepEqual(seen.known.map((entry) => [entry.app, entry.account.replace(/[0-9a-f]{6}$/, '#'), entry.plan, entry.current === true]), [['codex', 'fir...@example.com', 'promax', true], ['codex', 'sec...@example.org', 'plus', false], ['codex', 'API key #', 'api_key', false], ['codex', 'new...@example.net', 'plus', false]]);
     assert.deepEqual(seen.accounts.map((entry) => [entry.pool, entry.account, entry.key === seen.known[0].key, entry.current]), [['cli-aaa', 'fir...@example.com', true, undefined]]);
     assert.equal(seen.problem, undefined);
     assert.deepEqual(await readAccounts({ env: { COCKPIT_TOOLS_DATA_DIR: join(base, 'no-cockpit-here') } }), { accounts: [], known: [], problem: 'Cockpit Tools has no data on this computer' });

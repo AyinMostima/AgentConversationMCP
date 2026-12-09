@@ -106,13 +106,22 @@ export function findExe({ env = process.env, running = runningExe } = {}) {
 }
 
 /**
+ * How the program is run: itself, or, for a copy that is a script (a stand-in in a test),
+ * the runtime that runs scripts with it as the first argument. [command, leading arguments].
+ */
+export function commandOf(exe) {
+  return /\.(mjs|cjs|js)$/i.test(exe) ? [process.execPath, [exe]] : [exe, []];
+}
+
+/**
  * One question to the running app through its own `ctl`. Resolves to what it printed
  * ({ok, backend, data | error}), or to {ok: false, error: {code: 'no_answer'}} when the
  * program printed nothing that can be read.
  */
 export function ctl(exe, args, { timeoutMs = 20000, env = process.env } = {}) {
   return new Promise((done) => {
-    execFile(exe, ['ctl', ...args], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env, maxBuffer: 8 * 1024 * 1024 }, (failure, stdout) => {
+    const [command, leading] = commandOf(exe);
+    execFile(command, [...leading, 'ctl', ...args], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env, maxBuffer: 8 * 1024 * 1024 }, (failure, stdout) => {
       // The answer is one line of JSON, whatever the exit code says.
       const line = String(stdout ?? '').trim().split(/\r?\n/).filter((entry) => entry.trim().startsWith('{')).at(-1);
       try {

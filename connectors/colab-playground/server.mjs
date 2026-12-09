@@ -26,7 +26,8 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { pathToFileURL } from 'node:url';
-import { SETTINGS_PATH, ctl, findExe, probe, runningExe } from './locate.mjs';
+import { HINTS, createUpstream } from './app.mjs';
+import { ctl, probe, runningExe } from './locate.mjs';
 import { launch, open } from './open.mjs';
 
 export const VERSION = '0.1.0';
@@ -56,15 +57,6 @@ const OWN_TOOLS = [
 const text = (value) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value });
 const refused = (code, message) => ({ ...text({ ok: false, error: { code, message } }), isError: true });
 
-/** What to tell an agent after the app refused, by the app's own code. */
-const HINTS = {
-  not_running: 'Colab Playground is not running: call playground_open, then try again.',
-  control_off: `Control from the command line is off in the app. Only the user can turn it on (${SETTINGS_PATH}: "Allow control from the command line"). Ask the user; do not try to change it yourself.`,
-  changes_off: `Changes from the command line are off in the app. Only the user can allow them (${SETTINGS_PATH}: "Also allow changes"). Ask the user; do not try to change it yourself.`,
-  unsupported_version: 'The app was updated while it ran. Ask the user to restart Colab Playground (or call playground_open after it was quit).',
-  wrong_backend: 'The app was updated while it ran. Ask the user to restart Colab Playground.',
-};
-
 /**
  * The connector as an MCP server that is not yet connected to a transport.
  * `deps` lets a test stand in for the program: findExe, probe, open, and `connect(exe)`,
@@ -75,47 +67,11 @@ export function createConnector({ env = process.env, deps = {} } = {}) {
   const find = deps.findExe ?? (() => findExe({ env, running: runningExe }));
   const look = deps.probe ?? (() => probe({ env, running: runningExe, ask: ctl }));
   const start = deps.open ?? (() => open({ env, running: runningExe, ask: ctl, start: launch }));
-  const connect = deps.connect ?? (async (exe) => {
-    const client = new Client({ name: 'colab-playground-connector', version: VERSION });
-    await client.connect(new StdioClientTransport({ command: exe, args: ['mcp'], env: { ...env }, stderr: 'ignore' }));
-    return client;
-  });
+  // The app's own MCP server, started when the program is there: {exe, client, tools}.
+  const upstream = createUpstream({ env, deps, skip: OWN_TOOLS.map((own) => own.name), version: VERSION });
+  const app = () => upstream.get();
 
   const server = new Server({ name: 'colab-playground-connector', version: VERSION }, { capabilities: { tools: { listChanged: true } }, instructions: INSTRUCTIONS });
-  let upstream; // {exe, client, tools} of the app's own MCP server, once it could be started
-  let pending;
-
-  /**
-   * The app's own MCP server, started when the program is there: {exe, client, tools}. When
-   * the program is not found it is {missing: true}, and when its tool server could not be
-   * started or asked, {failed: why}; neither is kept, so the next call tries again.
-   */
-  async function app() {
-    if (upstream !== undefined) {
-      return upstream;
-    }
-    pending ??= (async () => {
-      const { exe } = find();
-      if (exe === undefined) {
-        return { missing: true };
-      }
-      const client = await connect(exe);
-      const drop = () => {
-        if (upstream?.client === client) {
-          upstream = undefined;
-        }
-      };
-      client.onclose = drop;
-      client.onerror = () => undefined;
-      const listed = await client.listTools();
-      upstream = { exe, client, tools: listed.tools.filter((tool) => !OWN_TOOLS.some((own) => own.name === tool.name)) };
-      return upstream;
-    })().catch((failure) => ({ failed: String(failure?.message ?? failure).slice(0, 200) })).finally(() => {
-      pending = undefined;
-    });
-    return pending;
-  }
-
   /** After the program was found for the first time, the client is told that there are more tools now. */
   async function announceIfNew(hadTools) {
     if (!hadTools && (await app()).tools !== undefined) {
@@ -128,7 +84,7 @@ export function createConnector({ env = process.env, deps = {} } = {}) {
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args = {} } = request.params;
     if (name === 'playground_status' || name === 'playground_open') {
-      const hadTools = upstream !== undefined;
+      const hadTools = upstream.known();
       const report = await (name === 'playground_status' ? look() : start());
       await announceIfNew(hadTools);
       return text(report);
@@ -150,7 +106,7 @@ export function createConnector({ env = process.env, deps = {} } = {}) {
     try {
       result = await target.client.callTool({ name, arguments: args });
     } catch (failure) {
-      upstream = undefined;
+      upstream.drop();
       return refused('no_answer', `Colab Playground's own tool server did not answer (${String(failure?.message ?? failure).slice(0, 200)}). Call playground_status.`);
     }
     const hint = result.isError ? HINTS[result.structuredContent?.error?.code] : undefined;
@@ -160,7 +116,7 @@ export function createConnector({ env = process.env, deps = {} } = {}) {
   return {
     server,
     async close() {
-      await upstream?.client.close().catch(() => undefined);
+      await upstream.close();
       await server.close().catch(() => undefined);
     },
   };

@@ -1,0 +1,852 @@
+// Colab Playground for the sessions of this service: the Colab accounts, compute units and
+// runtimes on this computer, read and operated through the desktop app the user has open
+// (connectors/colab-playground), so that the sessions that dispatch work can see them,
+// start and stop runtimes, and leave two kinds of standing work to the service:
+//
+//   grab         keep asking Colab for a runtime on one of the wanted kinds of hardware
+//                until it gives one, or until the time given is up
+//   keep alive   keep a runtime from stopping by itself for a given time: its auto-stop is
+//                moved later when it comes close, and a no-op is run on it so that it is in use
+//
+// What programs may do stays the user's to say, in the app (Settings > Command line), and
+// the app's own limits (spending cap, runtime limit, session limit) apply to every start.
+// Whether sessions may use any of this is the operator's to say (the control service
+// knows); every change a session makes is written to the event log there.
+//
+// How things stand is told to the control service at intervals, shortened: account names
+// leave this process as "abc...@domain", never whole, and no history is passed on.
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { shortName } from './cockpit.mjs';
+
+export const COLAB_TOOLS = new Set(['colab_status', 'colab_call', 'colab_grab', 'colab_keep_alive']);
+export const HARDWARE = ['CPU', 'T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1'];
+
+const MAX_ACCOUNTS = 16;
+// How many points of an account's past balances are passed on: enough for a line, not a history.
+const TREND_POINTS = 16;
+const MAX_RUNTIMES = 48;
+// How many of the latest changes sessions asked for are kept to be shown: who, what, when.
+const MAX_RECENT = 12;
+const MAX_GRABS = 4;
+const MAX_KEEPS = 8;
+const MAX_DONE = 12;
+const DONE_KEPT_MS = 3600_000;
+// The longest text one answer of the app is passed on with; a longer one keeps its end.
+const MAX_TEXT = 16_000;
+// How long one start is followed before it is cancelled and the next is tried.
+const START_FOLLOW_MS = 10 * 60_000;
+// Codes of the app after which asking again changes nothing.
+const FATAL = /^(control_off|changes_off|not_installed|unknown_tool|unsupported_version|wrong_backend|invalid.*)$/;
+
+const iso = (seconds) => (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000).toISOString() : null);
+const round = (value, digits = 2) => (typeof value === 'number' && Number.isFinite(value) ? Number(value.toFixed(digits)) : null);
+const short = (value, limit) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
+
+class Refusal extends Error {
+  constructor(code, message, details = {}, status = 409) {
+    super(message);
+    this.code = code;
+    this.details = details;
+    this.status = status;
+  }
+}
+
+/** The app's own words for an agent of this service: its tools go by other names here. */
+const reworded = (text) => String(text ?? '').replaceAll('playground_open', 'colab_call with tool "open"').replaceAll('playground_status', 'colab_status');
+
+/** An answer of the app with every long text cut to its end, and whether anything was cut. */
+export function bounded(value) {
+  let cut = false;
+  const walk = (entry, depth) => {
+    if (typeof entry === 'string') {
+      if (entry.length > MAX_TEXT) {
+        cut = true;
+        return entry.slice(-MAX_TEXT);
+      }
+      return entry;
+    }
+    if (Array.isArray(entry)) {
+      if (entry.length > 200) {
+        cut = true;
+      }
+      return entry.slice(-200).map((item) => walk(item, depth + 1));
+    }
+    if (entry !== null && typeof entry === 'object') {
+      const copy = {};
+      for (const [key, item] of Object.entries(entry)) {
+        // Past balances are a long list nobody dispatches by: the last few say the trend.
+        if (key === 'history' && Array.isArray(item) && item.length > 6) {
+          cut = true;
+          copy[key] = item.slice(-6);
+        } else {
+          copy[key] = depth > 12 ? null : walk(item, depth + 1);
+        }
+      }
+      return copy;
+    }
+    return entry;
+  };
+  return { value: walk(value, 0), cut };
+}
+
+/**
+ * How Colab stands, as the control service and its sessions are told: what the app lets
+ * programs do, the compute units, the accounts (names shortened) and the runtimes.
+ * `status` is the connector's probe; the others are the data of the app's get_status,
+ * list_runtimes and get_usage, or undefined where that could not be read.
+ */
+export function shapeColab({ status, overview, runtimes, usage }, now = Date.now()) {
+  const view = {
+    app: {
+      installed: status?.installed === true,
+      running: status?.running ?? null,
+      control: status?.control ?? null,
+      changes: status?.changes ?? null,
+      version: status?.version ?? null,
+    },
+    read_at: new Date(now).toISOString(),
+  };
+  const ready = status?.next_step === 'Ready.';
+  if (!ready && status?.next_step) {
+    view.app.next_step = reworded(status.next_step).slice(0, 500);
+  }
+  const total = usage?.total ?? overview?.usage;
+  if (total !== undefined && total !== null) {
+    const perHour = round(total.rate_cu_per_hour);
+    view.units = {
+      balance: round(total.balance_cu),
+      per_hour: perHour,
+      hours_left: perHour !== null && perHour > 0 && typeof total.balance_cu === 'number' ? round(total.balance_cu / perHour, 1) : null,
+      unknown_accounts: total.unknown_accounts ?? 0,
+      stale: total.stale === true,
+    };
+  }
+  const listed = Array.isArray(runtimes?.runtimes) ? runtimes.runtimes : undefined;
+  const active = overview?.accounts?.active?.id ?? usage?.accounts?.find((entry) => entry.active)?.account ?? null;
+  if (Array.isArray(usage?.accounts)) {
+    view.accounts = usage.accounts.slice(0, MAX_ACCOUNTS).map((entry) => {
+      const balance = entry.snapshot?.balance_cu;
+      const perHour = entry.snapshot?.rate_cu_per_hour;
+      // The app's past readings of the balance: what was spent over them, and a few points of the line.
+      const history = (Array.isArray(entry.history) ? entry.history : []).filter((point) => typeof point?.at === 'number' && typeof point?.balance_cu === 'number');
+      const first = history[0];
+      const last = history.at(-1);
+      const step = Math.max(1, (history.length - 1) / (TREND_POINTS - 1));
+      const trend = history.length < 2 ? [] : Array.from({ length: Math.min(TREND_POINTS, history.length) }, (_, index) => history[Math.min(history.length - 1, Math.round(index * step))]).map((point) => [point.at, round(point.balance_cu, 1)]);
+      return {
+        id: short(entry.account, 40),
+        account: shortName(entry.email ?? entry.account),
+        active: entry.active === true || entry.account === active,
+        balance: round(balance),
+        per_hour: round(perHour),
+        hours_left: typeof entry.eta_secs === 'number' && entry.eta_secs > 0 ? round(entry.eta_secs / 3600, 1) : typeof perHour === 'number' && perHour > 0 && typeof balance === 'number' ? round(balance / perHour, 1) : null,
+        runtimes: listed === undefined ? (entry.snapshot?.assignments ?? null) : listed.filter((runtime) => runtime.id?.account === entry.account).length,
+        ...(first !== undefined && last !== undefined && last.at > first.at ? { spent: { units: round(Math.max(0, first.balance_cu - last.balance_cu)), hours: round((last.at - first.at) / 3600, 1) } } : {}),
+        ...(trend.length > 1 ? { trend } : {}),
+        ...(entry.stale === true || entry.error ? { stale: true } : {}),
+      };
+    });
+  }
+  if (listed !== undefined) {
+    view.runtimes = listed.slice(0, MAX_RUNTIMES).map((runtime) => ({
+      // What it is named by in every tool: its session name, or its label in the Colab CLI.
+      name: short(runtime.id?.name ?? runtime.label ?? runtime.id?.endpoint, 80),
+      endpoint: short(runtime.id?.endpoint, 80),
+      account: short(runtime.id?.account, 40),
+      on_active_account: runtime.on_active_account === true,
+      hardware: short(runtime.hardware ?? runtime.accelerator, 16),
+      ...(runtime.high_mem === true ? { high_mem: true } : {}),
+      region: short(runtime.region, 32) || null,
+      started_at: iso(runtime.started_at),
+      auto_stop_at: iso(runtime.auto_stop_at),
+      // Started by the app (it watches its limits) or elsewhere (the Colab CLI, a browser).
+      managed: runtime.managed === true,
+      per_hour: round(runtime.estimated_rate_cu_per_hour),
+      ...(typeof runtime.estimated_spend_cu === 'number' ? { spent: round(runtime.estimated_spend_cu) } : {}),
+      ...(typeof runtime.gpu === 'string' && runtime.gpu !== '' ? { gpu: short(runtime.gpu, 24) } : {}),
+      forwards: Array.isArray(runtime.tunnels) ? runtime.tunnels.length : 0,
+      ...(runtime.stopping === true ? { stopping: true } : {}),
+    }));
+    view.runtimes_total = listed.length;
+    if (Array.isArray(runtimes.unlisted_accounts) && runtimes.unlisted_accounts.length > 0) {
+      view.unlisted_accounts = runtimes.unlisted_accounts.length;
+    }
+  }
+  return view;
+}
+
+/**
+ * Starts the Colab side of the service. Returns:
+ *
+ *   handle(token, tool, args, origin)   one colab_* tool of a session: a control-service envelope
+ *   jobs()                              the standing work, as it is told
+ *   stopJob(id, by)                     the operator ends one
+ *   stop()                              ends the timers; standing work is kept for the next start
+ *
+ * `callCore(token, tool, args, origin)` is the service's own client; `connector` stands in
+ * for connectors/colab-playground/app.mjs in a test.
+ */
+export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs = 60_000, tickMs = 5000, minSeconds = 30, operationWait = 20, say = () => undefined, env = process.env, connector }) {
+  let app; // undefined until the connector could be loaded; null when it is not there
+  const jobsFile = join(dataDir, 'colab-jobs.json');
+  const jobs = new Map();
+  // The latest changes sessions asked for, oldest first; kept in memory only.
+  const recent = [];
+  let stopped = false;
+  let lastSaid = '';
+  let syncing = false;
+  let syncSoon;
+
+  async function theApp() {
+    if (app === undefined) {
+      try {
+        const module = connector ?? (await import('../../connectors/colab-playground/app.mjs'));
+        app = module.createApp({ env });
+      } catch {
+        app = null;
+      }
+    }
+    if (app === null) {
+      throw new Refusal('CONNECTOR_UNAVAILABLE', 'the Colab Playground connector is not part of this installation', {}, 501);
+    }
+    return app;
+  }
+
+  // ---- standing work, kept across restarts ----------------------------------------------
+
+  const active = (job) => job.state === 'waiting' || job.state === 'trying';
+  function save() {
+    try {
+      mkdirSync(dataDir, { recursive: true });
+      writeFileSync(jobsFile, `${JSON.stringify([...jobs.values()].filter(active), null, 1)}\n`);
+    } catch {
+      // Kept in memory all the same; only a restart would lose it.
+    }
+  }
+  function load() {
+    try {
+      if (!existsSync(jobsFile)) {
+        return;
+      }
+      for (const job of JSON.parse(readFileSync(jobsFile, 'utf8'))) {
+        if (typeof job?.id === 'string' && (job.kind === 'grab' || job.kind === 'keep_alive') && active(job) && job.until > Date.now()) {
+          jobs.set(job.id, { ...job, state: 'waiting', next_at: Date.now() + 2000, resumed: true });
+        }
+      }
+    } catch {
+      // A file that cannot be read holds nothing to go on with.
+    }
+  }
+  const viewOf = (job) => ({
+    id: job.id,
+    kind: job.kind,
+    state: job.state,
+    ...(job.kind === 'grab' ? { hardware: job.hardware, name: job.name, ...(job.accounts.length > 0 ? { accounts: job.accounts.length } : {}) } : { runtime: job.runtime, ping: job.ping, extend: job.extend }),
+    by: job.owner?.window ?? job.owner?.label ?? null,
+    started_at: new Date(job.created_at).toISOString(),
+    until: new Date(job.until).toISOString(),
+    every_seconds: job.every_seconds,
+    attempts: job.attempts,
+    ...(job.last === undefined ? {} : { last: job.last }),
+    ...(job.got === undefined ? {} : { got: job.got }),
+    ...(job.ended_at === undefined ? {} : { ended_at: new Date(job.ended_at).toISOString() }),
+  });
+  function listJobs() {
+    const now = Date.now();
+    for (const [id, job] of jobs) {
+      if (!active(job) && now - (job.ended_at ?? now) > DONE_KEPT_MS) {
+        jobs.delete(id);
+      }
+    }
+    const done = [...jobs.values()].filter((job) => !active(job)).sort((one, other) => other.ended_at - one.ended_at);
+    for (const job of done.slice(MAX_DONE)) {
+      jobs.delete(job.id);
+    }
+    return [...jobs.values()].sort((one, other) => Number(active(other)) - Number(active(one)) || other.created_at - one.created_at).map(viewOf);
+  }
+  const note = (job, code, text) => {
+    job.last = { at: new Date().toISOString(), code: short(code, 60), ...(text ? { note: short(text, 200) } : {}) };
+  };
+
+  /** Tells the session that asked for the work how it went, in its project's shared conversation, for it alone. */
+  async function tell(job, body, urgent) {
+    const owner = job.owner;
+    if (!owner?.conversation_id || !owner.session_id) {
+      return;
+    }
+    const send = (extra) => fetch(`${coreUrl}/api/v1/conversations/${encodeURIComponent(owner.conversation_id)}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
+      body: JSON.stringify({ body: `[Colab] ${body}`.slice(0, 1800), recipient_session_ids: [owner.session_id], idempotency_key: `colab-${job.id}-${job.state}`, ...extra }),
+      signal: AbortSignal.timeout(10_000),
+    }).then((response) => response.json(), () => ({ ok: false }));
+    // The window that asked is named when it still is one; otherwise the session reads it at its next check.
+    const named = owner.window ? await send({ to_windows: [owner.window], urgent }) : { ok: false };
+    if (!named.ok) {
+      await send({});
+    }
+  }
+
+  function end(job, state, text, urgent = true) {
+    job.state = state;
+    job.ended_at = Date.now();
+    delete job.next_at;
+    save();
+    say(`Colab ${job.kind} ${job.id} ${state}: ${text}`);
+    void tell(job, text, urgent).catch(() => undefined);
+    soon();
+  }
+
+  // ---- reading -----------------------------------------------------------------------------
+
+  /** How things stand now, read from the app. */
+  async function read() {
+    const target = await theApp();
+    const status = await target.status();
+    const parts = { status };
+    if (status.running === true && status.control === 'on') {
+      const [overview, runtimes, usage] = await Promise.all([target.call('get_status'), target.call('list_runtimes'), target.call('get_usage')]);
+      parts.overview = overview.ok ? overview.data : undefined;
+      parts.runtimes = runtimes.ok ? runtimes.data : undefined;
+      parts.usage = usage.ok ? usage.data : undefined;
+    }
+    return { ...shapeColab(parts), jobs: listJobs(), ...(recent.length > 0 ? { recent: [...recent] } : {}) };
+  }
+
+  /** Tells the control service how things stand; quiet where the app was never installed. */
+  let installed = true;
+  let lookedAt = 0;
+  async function sync(force = false) {
+    if (syncing || stopped) {
+      return;
+    }
+    // Where the app is not installed, looking for it once in a while is enough.
+    if (!force && !installed && jobs.size === 0 && Date.now() - lookedAt < 10 * 60_000) {
+      return;
+    }
+    syncing = true;
+    try {
+      lookedAt = Date.now();
+      const state = await read();
+      const wasInstalled = installed;
+      installed = state.app.installed;
+      if (!installed && !wasInstalled && !force) {
+        return;
+      }
+      const response = await fetch(`${coreUrl}/api/v1/running/colab`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
+        body: JSON.stringify(state),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new Error(`${envelope.error.code}: ${envelope.error.message}`);
+      }
+      const line = !state.app.installed ? 'Colab Playground is not installed' : state.app.running !== true ? 'Colab Playground is not running' : state.app.control !== 'on' ? 'Colab Playground runs; control from programs is off' : `Colab Playground: ${state.accounts?.length ?? 0} account(s), ${state.runtimes_total ?? 0} runtime(s), changes ${state.app.changes ?? 'unknown'}`;
+      if (line !== lastSaid) {
+        lastSaid = line;
+        say(line);
+      }
+    } catch (error) {
+      const line = `Colab Playground link failed: ${error.message}`;
+      if (!(error instanceof Refusal) && line !== lastSaid) {
+        lastSaid = line;
+        say(line);
+      }
+    } finally {
+      syncing = false;
+    }
+  }
+  function soon() {
+    clearTimeout(syncSoon);
+    syncSoon = setTimeout(() => void sync(true), 400);
+    syncSoon.unref();
+  }
+
+  // ---- the two kinds of standing work ----------------------------------------------------------
+
+  const sameAccount = (one, other) => String(one ?? '').toLowerCase() === String(other ?? '').toLowerCase();
+  const isIt = (runtime, name) => runtime.id?.name === name || runtime.label === name || runtime.id?.endpoint === name || `${runtime.id?.account}.${runtime.id?.name ?? runtime.id?.endpoint}` === name;
+
+  /** Follows a change until it ended or the time is up: the operation as the app tells it last. */
+  async function follow(target, id, job, maxMs) {
+    const until = Date.now() + maxMs;
+    let operation = { id, state: 'running' };
+    while (operation.state === 'running') {
+      if (job.state === 'stopped' || stopped || Date.now() > until) {
+        await target.call('cancel_operation', { id, yes: true });
+        return { ...operation, state: job.state === 'stopped' ? 'cancelled' : stopped ? 'left' : 'timeout' };
+      }
+      const answer = await target.call('get_operation', { id, wait: operationWait });
+      if (!answer.ok) {
+        return { id, state: 'failed', error: answer.error };
+      }
+      operation = answer.data?.operation ?? { id, state: 'failed', error: { code: 'no_answer', message: 'the app told nothing about the operation' } };
+    }
+    return operation;
+  }
+
+  async function grabOnce(job) {
+    const target = await theApp();
+    if (Date.now() >= job.until) {
+      await home(target, job);
+      end(job, 'gave_up', `No ${job.hardware.join(' / ')} runtime could be had for "${job.name}" in the time given (${job.attempts} start(s) tried${job.last ? `, last answer: ${job.last.code}` : ''}). Nothing runs for it; ask again with colab_grab if it is still wanted.`);
+      return;
+    }
+    let status = await target.status();
+    if (!status.installed) {
+      end(job, 'failed', `Colab Playground is not installed on this computer, so no runtime can be asked for ("${job.name}").`);
+      return;
+    }
+    if (status.running === false) {
+      await target.open();
+      status = await target.status();
+    }
+    if (status.control === 'off' || status.changes === 'off') {
+      end(job, 'failed', `Colab Playground does not let programs ${status.control === 'off' ? 'control it' : 'make changes'}, so "${job.name}" cannot be started. Only the user can allow that, in the app under Settings > Command line; ask the user, then ask again with colab_grab.`);
+      return;
+    }
+    if (status.running !== true || status.changes !== 'on') {
+      note(job, 'not_ready', status.next_step);
+      return;
+    }
+    const listed = await target.call('list_runtimes');
+    if (!listed.ok) {
+      note(job, listed.error.code, listed.error.message);
+      return;
+    }
+    const runtimes = listed.data?.runtimes ?? [];
+    // Also after a restart in the middle of a start: a runtime of that name is the one asked for.
+    const there = runtimes.find((runtime) => runtime.id?.name === job.name || runtime.label === job.name);
+    if (there !== undefined) {
+      got(job, there, job.attempts === 0);
+      return;
+    }
+    const saved = await target.call('list_accounts');
+    let current = saved.ok ? saved.data?.active : undefined;
+    const known = saved.ok ? (saved.data?.accounts ?? []) : [];
+    const idOf = (named) => known.find((entry) => sameAccount(entry.id, named) || sameAccount(entry.email, named))?.id ?? named;
+    job.home_account ??= current;
+    for (const wanted of job.accounts.length > 0 ? job.accounts.map(idOf) : [current]) {
+      if (job.state !== 'trying') {
+        return;
+      }
+      if (wanted !== undefined && current !== undefined && !sameAccount(wanted, current)) {
+        // Switching closes the port forwards of the account that is left.
+        if (runtimes.some((runtime) => runtime.on_active_account && (runtime.tunnels?.length ?? 0) > 0)) {
+          note(job, 'forwards_open', 'the active account has port forwards open, so no other account was tried');
+          continue;
+        }
+        const switched = await target.call('switch_account', { account: wanted, yes: true });
+        if (!switched.ok) {
+          note(job, switched.error.code, switched.error.message);
+          if (FATAL.test(switched.error.code)) {
+            end(job, 'failed', `"${job.name}" cannot be started: ${switched.error.message}${switched.hint ? ` ${reworded(switched.hint)}` : ''}`);
+            return;
+          }
+          continue;
+        }
+        current = wanted;
+      }
+      for (const hardware of job.hardware) {
+        if (job.state !== 'trying') {
+          return;
+        }
+        job.attempts += 1;
+        const started = await target.call('start_runtime', { hardware, name: job.name, yes: true });
+        if (!started.ok) {
+          note(job, started.error.code, `${hardware}: ${started.error.message}`);
+          if (FATAL.test(started.error.code)) {
+            await home(target, job);
+            end(job, 'failed', `"${job.name}" cannot be started: ${started.error.message}${started.hint ? ` ${reworded(started.hint)}` : ''}`);
+            return;
+          }
+          continue;
+        }
+        const operation = await follow(target, started.data?.operation?.id, job, START_FOLLOW_MS);
+        if (operation.state === 'succeeded') {
+          const again = await target.call('list_runtimes');
+          const mine = again.ok ? (again.data?.runtimes ?? []).find((runtime) => runtime.id?.name === job.name || runtime.label === job.name) : undefined;
+          got(job, mine ?? { hardware, id: { account: current, name: job.name } }, false);
+          return;
+        }
+        if (operation.state === 'cancelled' || operation.state === 'left') {
+          return;
+        }
+        note(job, operation.error?.code ?? operation.state, `${hardware}: ${operation.error?.message ?? `the start ended ${operation.state}`}`);
+      }
+    }
+  }
+
+  function got(job, runtime, wasThere) {
+    job.got = { hardware: short(runtime.hardware ?? runtime.accelerator, 16), account: short(runtime.id?.account, 40), name: job.name, auto_stop_at: iso(runtime.auto_stop_at) };
+    const kept = job.keep_alive_hours > 0 ? startKeepAlive({ runtime: job.name, account: job.got.account || undefined, for_hours: job.keep_alive_hours }, job.owner, false) : undefined;
+    end(job, 'got', `${wasThere ? 'A runtime named' : 'Got a runtime:'} "${job.name}" ${wasThere ? 'already runs' : 'runs'} on ${job.got.hardware || 'the hardware asked for'}${job.got.auto_stop_at ? `, stopping by itself at ${job.got.auto_stop_at}` : ''}. It bills compute units from now until it is stopped (colab_call with tool "stop_runtime")${kept ? `; it is kept alive for ${job.keep_alive_hours} h (${kept.id})` : ''}. Run code on it with colab_call, tool "run_code".`);
+  }
+
+  /** After a search that went through other accounts ended without a runtime: back to the account it began on. */
+  async function home(target, job) {
+    if (job.home_account === undefined || job.accounts.length === 0) {
+      return;
+    }
+    const saved = await target.call('list_accounts');
+    if (saved.ok && saved.data?.active !== undefined && !sameAccount(saved.data.active, job.home_account)) {
+      await target.call('switch_account', { account: job.home_account, yes: true });
+    }
+  }
+
+  async function keepOnce(job) {
+    const target = await theApp();
+    if (Date.now() >= job.until) {
+      end(job, 'done', `Keeping "${job.runtime}" alive has ended as asked. It keeps running and billing until it is stopped or stops by itself; ask again with colab_keep_alive if it is still needed.`, false);
+      return;
+    }
+    let status = await target.status();
+    if (status.installed && status.running === false) {
+      await target.open();
+      status = await target.status();
+    }
+    const listed = await target.call('list_runtimes');
+    if (!listed.ok) {
+      note(job, listed.error.code, listed.error.message);
+      if (FATAL.test(listed.error.code)) {
+        end(job, 'failed', `"${job.runtime}" can no longer be kept alive: ${listed.error.message}${listed.hint ? ` ${reworded(listed.hint)}` : ''}`);
+      }
+      return;
+    }
+    const runtime = (listed.data?.runtimes ?? []).find((entry) => isIt(entry, job.runtime) && (job.account === undefined || sameAccount(entry.id?.account, job.account) || sameAccount(entry.account_email, job.account)));
+    if (runtime === undefined) {
+      // An account whose runtimes could not be listed says nothing about this one.
+      if ((listed.data?.unlisted_accounts?.length ?? 0) > 0) {
+        note(job, 'unlisted', 'the runtimes of an account could not be listed');
+        return;
+      }
+      job.misses = (job.misses ?? 0) + 1;
+      if (job.misses >= 2) {
+        end(job, 'ended', `The runtime "${job.runtime}" is gone: it stopped, was stopped or was taken back by Colab. What was on it is lost; nothing is billed for it any more.`);
+      } else {
+        note(job, 'not_listed', 'the runtime is not listed; looked at once more before it is taken as gone');
+      }
+      return;
+    }
+    job.misses = 0;
+    job.attempts += 1;
+    const done = [];
+    const account = runtime.id?.account;
+    if (job.extend && typeof runtime.auto_stop_at === 'number' && runtime.auto_stop_at * 1000 - Date.now() < Math.max(2 * job.every_seconds * 1000, 15 * 60_000)) {
+      const extended = await target.call('extend_auto_stop', { runtime: job.runtime, ...(account ? { account } : {}), yes: true });
+      done.push(extended.ok ? 'auto-stop moved later' : `extend: ${extended.error.code}`);
+    }
+    if (job.ping) {
+      if (runtime.on_active_account === false) {
+        done.push('not on the active account: no code can be run on it');
+      } else {
+        const ran = await target.call('run_code', { runtime: job.runtime, ...(account ? { account } : {}), language: 'bash', code: 'true', yes: true });
+        done.push(ran.ok ? 'in use' : `ping: ${ran.error.code}`);
+        if (!ran.ok && FATAL.test(ran.error.code)) {
+          end(job, 'failed', `"${job.runtime}" can no longer be kept alive: ${ran.error.message}${ran.hint ? ` ${reworded(ran.hint)}` : ''}`);
+          return;
+        }
+      }
+    }
+    note(job, 'kept', done.join('; ') || 'listed');
+  }
+
+  let chain = Promise.resolve();
+  function tick() {
+    const now = Date.now();
+    for (const job of jobs.values()) {
+      if (job.state !== 'waiting' || (job.next_at ?? 0) > now) {
+        continue;
+      }
+      job.state = 'trying';
+      // One at a time: two changes at once in one app would get in each other's way.
+      chain = chain.then(async () => {
+        if (job.state !== 'trying' || stopped) {
+          return;
+        }
+        try {
+          await (job.kind === 'grab' ? grabOnce(job) : keepOnce(job));
+        } catch (error) {
+          note(job, error.code ?? 'error', error.message);
+        }
+        if (job.state === 'trying') {
+          job.state = 'waiting';
+          job.next_at = Date.now() + job.every_seconds * 1000;
+        } else if (job.state === 'stopped' && job.kind === 'grab') {
+          // Ended in the middle of a search through other accounts: back to where it began.
+          await home(await theApp(), job).catch(() => undefined);
+        }
+        save();
+        soon();
+      });
+    }
+  }
+
+  const newId = () => `cj_${randomBytes(3).toString('hex')}`;
+  const count = (kind) => [...jobs.values()].filter((job) => job.kind === kind && active(job)).length;
+  const within = (value, least, most, otherwise) => (typeof value === 'number' && Number.isFinite(value) ? Math.min(most, Math.max(least, value)) : otherwise);
+
+  function startKeepAlive(args, owner, strict = true) {
+    const runtime = short(args.runtime, 120);
+    if (runtime === '') {
+      throw new Refusal('INVALID_ARGUMENT', 'name the runtime to keep alive (runtime): its name as colab_status lists it', {}, 400);
+    }
+    const same = [...jobs.values()].find((job) => job.kind === 'keep_alive' && active(job) && job.runtime === runtime);
+    const until = Date.now() + within(args.for_hours, 0.1, 24, 2) * 3600_000;
+    if (same !== undefined) {
+      // Asked again for the same runtime: the time and the manner are set anew.
+      same.until = until;
+      same.ping = args.ping !== false;
+      same.extend = args.extend !== false;
+      if (args.every_minutes !== undefined) {
+        same.every_seconds = Math.round(within(args.every_minutes, minSeconds / 60, 60, 10) * 60);
+      }
+      if (same.state === 'waiting') {
+        same.next_at = Date.now();
+      }
+      save();
+      return same;
+    }
+    if (count('keep_alive') >= MAX_KEEPS) {
+      if (!strict) {
+        return undefined;
+      }
+      throw new Refusal('TOO_MANY_JOBS', `${MAX_KEEPS} runtimes are kept alive already; stop one first (colab_keep_alive with action "stop")`);
+    }
+    const job = {
+      id: newId(),
+      kind: 'keep_alive',
+      state: 'waiting',
+      runtime,
+      ...(args.account ? { account: short(args.account, 120) } : {}),
+      ping: args.ping !== false,
+      extend: args.extend !== false,
+      every_seconds: Math.round(within(args.every_minutes, minSeconds / 60, 60, 10) * 60),
+      created_at: Date.now(),
+      until,
+      next_at: Date.now(),
+      attempts: 0,
+      owner,
+    };
+    jobs.set(job.id, job);
+    save();
+    return job;
+  }
+
+  function stopJob(id, by, sessionId) {
+    const job = jobs.get(String(id ?? ''));
+    if (job === undefined || !active(job)) {
+      throw new Refusal('UNKNOWN_JOB', `no standing Colab work with id ${short(id, 40)} is under way`, { choices: [...jobs.values()].filter(active).map((entry) => entry.id) }, 404);
+    }
+    if (sessionId !== undefined && job.owner?.session_id !== sessionId) {
+      throw new Refusal('NOT_YOURS', `${job.id} was asked for by ${job.owner?.window ?? 'another session'}; it or the operator ends it`, {}, 403);
+    }
+    job.state = 'stopped';
+    job.ended_at = Date.now();
+    note(job, 'stopped', `ended by ${by}`);
+    save();
+    say(`Colab ${job.kind} ${job.id} stopped by ${by}`);
+    soon();
+    return viewOf(job);
+  }
+
+  // ---- the tools ------------------------------------------------------------------------------
+
+  async function run(tool, args, who) {
+    const target = await theApp();
+    const owner = { session_id: who.session_id, label: who.label, window: who.window ?? undefined, conversation_id: who.conversation_id ?? undefined };
+    if (tool === 'colab_status') {
+      const state = await read();
+      void sync(true);
+      return state;
+    }
+    if (tool === 'colab_call') {
+      const name = String(args.tool ?? '');
+      const given = args.args !== undefined && args.args !== null && typeof args.args === 'object' && !Array.isArray(args.args) ? args.args : {};
+      if (name === 'open') {
+        const opened = await target.open();
+        soon();
+        return { tool: 'open', ok: true, data: { ...opened, next_step: reworded(opened.next_step) } };
+      }
+      const offered = await target.tools();
+      if (!offered.includes(name)) {
+        const status = offered.length === 0 ? await target.status() : undefined;
+        throw new Refusal(offered.length === 0 ? 'COLAB_UNAVAILABLE' : 'UNKNOWN_COLAB_TOOL', offered.length === 0 ? `Colab Playground cannot be asked now. ${reworded(status?.next_step ?? '')}`.trim() : `Colab Playground has no tool named ${short(name, 40)}`, { choices: ['open', ...offered] }, 400);
+      }
+      if (name === 'start_runtime' && (typeof given.name !== 'string' || given.name.trim() === '' || /^(unknown|unnamed|untitled)$/i.test(given.name.trim()))) {
+        throw new Refusal('NAME_REQUIRED', 'give the runtime a name that says what it is for (args.name), also for a preview: one without a meaningful name is not started here', {}, 400);
+      }
+      const answer = await target.call(name, given);
+      if (!answer.ok) {
+        throw new Refusal('COLAB_REFUSED', `${answer.error.message}${answer.hint ? ` ${reworded(answer.hint)}` : ''}`, { code: answer.error.code, tool: name });
+      }
+      if (given.yes === true) {
+        soon();
+      }
+      const { value, cut } = bounded(answer.data);
+      return { tool: name, ok: true, data: value, ...(cut ? { cut: true } : {}) };
+    }
+    if (tool === 'colab_grab') {
+      const action = args.action ?? (args.job_id !== undefined ? 'stop' : args.hardware !== undefined ? 'start' : 'list');
+      if (action === 'list') {
+        return { jobs: listJobs().filter((job) => job.kind === 'grab') };
+      }
+      if (action === 'stop') {
+        return { stopped: stopJob(args.job_id, who.window ?? who.label, who.session_id), jobs: listJobs().filter((job) => job.kind === 'grab') };
+      }
+      const hardware = [...new Set((Array.isArray(args.hardware) ? args.hardware : [args.hardware]).map((entry) => String(entry ?? '').toUpperCase()))];
+      if (hardware.length === 0 || hardware.length > HARDWARE.length || hardware.some((entry) => !HARDWARE.includes(entry))) {
+        throw new Refusal('INVALID_ARGUMENT', `hardware is one or several of ${HARDWARE.join(', ')}, most wanted first`, {}, 400);
+      }
+      const name = String(args.name ?? '').trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(name) || /^(unknown|unnamed|untitled)$/i.test(name)) {
+        throw new Refusal('NAME_REQUIRED', 'name the runtime (name): 1 to 63 letters, digits, ".", "_" or "-", starting with a letter or digit, saying what it is for', {}, 400);
+      }
+      if ([...jobs.values()].some((job) => job.kind === 'grab' && active(job) && job.name === name)) {
+        throw new Refusal('ALREADY_ASKED', `a runtime named ${name} is being asked for already; colab_grab with action "list" shows it`);
+      }
+      if (count('grab') >= MAX_GRABS) {
+        throw new Refusal('TOO_MANY_JOBS', `${MAX_GRABS} runtimes are being asked for already; stop one first (colab_grab with action "stop")`);
+      }
+      // What a start would be, as the app sees it now: a name or a setting it refuses is told at once.
+      const preview = await target.call('start_runtime', { hardware: hardware[0], name });
+      if (!preview.ok && preview.error.code !== 'not_running') {
+        throw new Refusal('COLAB_REFUSED', `${preview.error.message}${preview.hint ? ` ${reworded(preview.hint)}` : ''}`, { code: preview.error.code, tool: 'start_runtime' });
+      }
+      const job = {
+        id: newId(),
+        kind: 'grab',
+        state: 'waiting',
+        hardware,
+        name,
+        accounts: (Array.isArray(args.accounts) ? args.accounts : []).slice(0, MAX_ACCOUNTS).map((entry) => short(entry, 120)).filter((entry) => entry !== ''),
+        every_seconds: Math.round(within(args.every_seconds, minSeconds, 3600, Math.max(60, minSeconds))),
+        keep_alive_hours: within(args.keep_alive_hours, 0, 24, 0),
+        created_at: Date.now(),
+        until: Date.now() + within(args.for_minutes, 0.05, 24 * 60, 60) * 60_000,
+        next_at: Date.now(),
+        attempts: 0,
+        owner,
+      };
+      jobs.set(job.id, job);
+      save();
+      say(`Colab grab ${job.id} for ${owner.window ?? owner.label}: ${hardware.join(' / ')} as ${name}`);
+      tick();
+      soon();
+      const shown = preview.ok ? bounded(preview.data?.preview ?? {}).value : undefined;
+      if (shown?.account?.email !== undefined) {
+        shown.account = { id: shown.account.id, account: shortName(shown.account.email) };
+      }
+      return {
+        job: viewOf(job),
+        ...(shown === undefined ? {} : { preview: shown }),
+        note: 'The service keeps asking and writes to you (urgently, so an idle conversation is woken) once a runtime runs or the time is up. Do not wait in this turn; colab_grab with action "list" shows how it goes. A runtime that was got bills compute units until it is stopped.',
+      };
+    }
+    if (tool === 'colab_keep_alive') {
+      const action = args.action ?? (args.job_id !== undefined ? 'stop' : args.runtime !== undefined ? 'start' : 'list');
+      if (action === 'list') {
+        return { jobs: listJobs().filter((job) => job.kind === 'keep_alive') };
+      }
+      if (action === 'stop') {
+        return { stopped: stopJob(args.job_id, who.window ?? who.label, who.session_id), jobs: listJobs().filter((job) => job.kind === 'keep_alive') };
+      }
+      const listed = await target.call('list_runtimes');
+      if (!listed.ok) {
+        throw new Refusal('COLAB_REFUSED', `${listed.error.message}${listed.hint ? ` ${reworded(listed.hint)}` : ''}`, { code: listed.error.code, tool: 'list_runtimes' });
+      }
+      const matches = (listed.data?.runtimes ?? []).filter((entry) => isIt(entry, String(args.runtime ?? '')) && (args.account === undefined || sameAccount(entry.id?.account, args.account) || sameAccount(entry.account_email, args.account)));
+      if (matches.length !== 1) {
+        throw new Refusal(matches.length === 0 ? 'UNKNOWN_RUNTIME' : 'AMBIGUOUS_RUNTIME', matches.length === 0 ? `no runtime named ${short(args.runtime, 80)} runs; colab_status lists them` : `${matches.length} runtimes go by ${short(args.runtime, 80)}: name it by its endpoint, or say the account`, { choices: (listed.data?.runtimes ?? []).slice(0, 20).map((entry) => entry.id?.name ?? entry.id?.endpoint) }, 404);
+      }
+      const job = startKeepAlive(args, owner);
+      tick();
+      soon();
+      return {
+        job: viewOf(job),
+        note: `Kept alive until ${new Date(job.until).toISOString()}: ${job.extend ? 'an auto-stop that comes close is moved later' : 'its auto-stop is left as it is'}${job.ping ? ', and a no-op is run on it at intervals so that it counts as in use' : ''}. It bills compute units all that time. You are written to when it is gone or the time is up; stop the runtime itself with colab_call, tool "stop_runtime".`,
+      };
+    }
+    throw new Refusal('UNKNOWN_TOOL', `tool ${tool} is not available`, {}, 404);
+  }
+
+  /** Whether a call changes anything, and what is written down about it. */
+  function useOf(tool, args) {
+    if (tool === 'colab_call') {
+      const name = short(args?.tool, 40);
+      const given = args?.args ?? {};
+      const about = [given.runtime, given.name, given.hardware, given.account === undefined ? undefined : shortName(given.account), given.port === undefined ? undefined : `port ${given.port}`, given.id].filter((part) => part !== undefined && part !== null).map((part) => short(part, 60)).join(' ');
+      return { tool: `colab_call:${name}`, changes: name === 'open' || given.yes === true, detail: about };
+    }
+    const action = args?.action ?? (args?.job_id !== undefined ? 'stop' : tool === 'colab_grab' ? (args?.hardware !== undefined ? 'start' : 'list') : args?.runtime !== undefined ? 'start' : 'list');
+    if (tool === 'colab_status' || action === 'list') {
+      return { tool, changes: false, detail: '' };
+    }
+    return { tool: `${tool}:${action}`, changes: true, detail: short(tool === 'colab_grab' ? `${[].concat(args?.hardware ?? []).join('/')} ${args?.name ?? ''} ${args?.job_id ?? ''}` : `${args?.runtime ?? ''} ${args?.job_id ?? ''}`, 120) };
+  }
+
+  async function handle(token, tool, args, origin) {
+    // What is plainly not a request is not put to anyone, nor written down as one.
+    if (tool === 'colab_call' && args?.tool === 'start_runtime' && (typeof args.args?.name !== 'string' || args.args.name.trim() === '' || /^(unknown|unnamed|untitled)$/i.test(args.args.name.trim()))) {
+      return { status: 400, ok: false, error: { code: 'NAME_REQUIRED', message: 'give the runtime a name that says what it is for (args.name), also for a preview: one without a meaningful name is not started here', details: {} } };
+    }
+    // Who asks, and whether sessions may: the control service says, and writes a change down.
+    const use = useOf(tool, args ?? {});
+    if (use.detail.trim() === '') {
+      delete use.detail;
+    }
+    const who = await callCore(token, 'colab_use', use, origin);
+    if (!who.ok) {
+      return who;
+    }
+    // A change is kept for the operator to see: who asked for what, and whether it was taken.
+    const noted = (outcome) => {
+      if (use.changes === true) {
+        recent.push({ at: new Date().toISOString(), tool: use.tool, ...(use.detail ? { detail: short(use.detail, 80) } : {}), by: short(who.result.window ?? who.result.label ?? '', 40), ...outcome });
+        recent.splice(0, Math.max(0, recent.length - MAX_RECENT));
+        soon();
+      }
+    };
+    try {
+      const result = await run(tool, args ?? {}, who.result);
+      noted({ ok: true });
+      return { status: 200, ok: true, result };
+    } catch (error) {
+      if (error instanceof Refusal) {
+        noted({ ok: false, code: short(error.code === 'COLAB_REFUSED' ? (error.details?.code ?? error.code) : error.code, 40) });
+        return { status: error.status, ok: false, error: { code: error.code, message: error.message, details: error.details } };
+      }
+      noted({ ok: false, code: 'COLAB_FAILED' });
+      return { status: 502, ok: false, error: { code: 'COLAB_FAILED', message: short(error.message, 300), details: {} } };
+    }
+  }
+
+  load();
+  const first = setTimeout(() => void sync(), Math.min(3000, intervalMs));
+  const timer = setInterval(() => void sync(), intervalMs);
+  const ticker = setInterval(tick, tickMs);
+  first.unref();
+  timer.unref();
+  ticker.unref();
+
+  return {
+    handle,
+    jobs: listJobs,
+    stopJob: (id) => stopJob(id, 'the operator'),
+    // Tells the control service how things stand now, rather than at the next round.
+    told: () => sync(true).catch(() => undefined),
+    async stop() {
+      stopped = true;
+      clearTimeout(first);
+      clearTimeout(syncSoon);
+      clearInterval(timer);
+      clearInterval(ticker);
+      save();
+      await app?.close?.().catch(() => undefined);
+    },
+  };
+}

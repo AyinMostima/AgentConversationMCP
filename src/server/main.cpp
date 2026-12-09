@@ -479,6 +479,10 @@ private:
         if (path.size() == 4 && resource == "running" && is(3, "accounts") && method == drogon::Post) {
             return ok(service_.admin("link_accounts", "", parse_body(request)));
         }
+        // Gateway: how Google Colab stands on this computer, as the app that manages it says.
+        if (path.size() == 4 && resource == "running" && is(3, "colab") && method == drogon::Post) {
+            return ok(service_.admin("colab_state", "", parse_body(request)));
+        }
         if (path.size() == 3) {
             if (resource == "bootstrap" && method == drogon::Get) {
                 json state = service_.admin("bootstrap", "", json::object());

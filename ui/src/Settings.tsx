@@ -1,7 +1,7 @@
 // Settings view: interface language, route diagnostics, rate limits, Grok Bot
 // prefill target, optional ngrok remote access, and service restart control.
 import { useContext, useEffect, useRef, useState } from 'react';
-import type { ClientHook, ColabPlaygroundStatus, RoleEntry } from './api';
+import type { ClientHook, ColabPlaygroundStatus, Companions as CompanionsState, RoleEntry } from './api';
 import { useConsole } from './App';
 import { ActionButton, AvatarContext, CLIENT_OF_PROVIDER, CopyButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, avatarSlot, formatTime, useBusy } from './format';
 import { useI18n, type LanguagePref, type Messages } from './i18n';
@@ -263,6 +263,54 @@ function Roles() {
 }
 
 const COLAB_PLAYGROUND_DOWNLOAD = 'https://github.com/scarletkc/colab-playground/releases/latest';
+
+/** The desktop programs beside the service: whether each is started with it. */
+function Companions() {
+  const { api, data, run } = useConsole();
+  const { t } = useI18n();
+  const mcpUrl = data.service.mcp_url;
+  // Whether they are installed and run is the gateway's to say, which answers its own machine only.
+  const local = mcpUrl !== undefined && ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
+  const [found, setFound] = useState<CompanionsState | null>(null);
+  useEffect(() => {
+    if (local) {
+      api.companions(mcpUrl).then(setFound, () => setFound(null));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mcpUrl]);
+  const programs = [
+    { key: 'colab' as const, name: 'Colab Playground', on: data.settings.autostart_colab !== false },
+    { key: 'cockpit' as const, name: 'Cockpit Tools', on: data.settings.autostart_cockpit !== false },
+  ];
+  return (
+    <section className="setting setting-stack">
+      <div className="setting-row">
+        <Icon name="restart" size={18} />
+        <div>
+          <strong>{t.settings.companionsTitle}</strong>
+          <p>{t.settings.companionsHint}</p>
+        </div>
+      </div>
+      <ul className="companions">
+        {programs.map((program) => {
+          const state = found?.[program.key];
+          return (
+            <li key={program.key}>
+              <span>{program.name}</span>
+              {state !== undefined && <Pill tone={!state.installed ? 'muted' : state.running ? 'ok' : 'muted'}>{!state.installed ? t.settings.companionMissing : state.running ? t.settings.companionRunning : t.settings.companionStopped}</Pill>}
+              <Switch
+                checked={program.on && state?.installed !== false}
+                disabled={state?.installed === false}
+                label={t.settings.companionAria(program.name)}
+                onChange={(next) => run(() => api.setAutostart(program.key, next), next ? t.settings.companionOn(program.name) : t.settings.companionOff(program.name))}
+              />
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
 
 /**
  * Colab Playground, a desktop app beside this service that the sessions operate through a
@@ -881,6 +929,7 @@ export function SettingsView() {
           <FloodControl />
           <GrokBot />
           <ColabPlayground />
+          <Companions />
           <RemoteAccess />
           <section className="setting">
             <Icon name="restart" size={18} />

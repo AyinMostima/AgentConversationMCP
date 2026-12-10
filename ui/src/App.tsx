@@ -1,6 +1,7 @@
 // Application shell: operator sign-in, shared console state (snapshot + SSE
 // event stream with cursor resume), primary navigation, theme, and language.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { ApiError, createAccount, createApi, followEvents, loginStatus, signInWithAccount, type Api, type Bootstrap, type EventRecord } from './api';
 import { AgentsView } from './Agents';
 import { EventsView } from './Events';
@@ -301,6 +302,26 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
   const [confirmRestart, setConfirmRestart] = useState(false);
   const restartPending = useRef(false);
 
+  // Menus (details.menu) close on Escape and on a click anywhere else, like any menu.
+  useEffect(() => {
+    const close = (event: MouseEvent | KeyboardEvent) => {
+      if (event instanceof KeyboardEvent && event.key !== 'Escape') {
+        return;
+      }
+      for (const menu of document.querySelectorAll('details.menu[open]')) {
+        if (event instanceof KeyboardEvent || !(event.target instanceof Node && menu.contains(event.target))) {
+          menu.removeAttribute('open');
+        }
+      }
+    };
+    document.addEventListener('mousedown', close);
+    document.addEventListener('keydown', close);
+    return () => {
+      document.removeEventListener('mousedown', close);
+      document.removeEventListener('keydown', close);
+    };
+  }, []);
+
   const notify = useCallback((tone: Toast['tone'], text: string) => {
     const id = ++toastId.current;
     setToasts((current) => [...current, { id, tone, text }]);
@@ -375,14 +396,23 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
       }
     };
     const loop = async () => {
-      try {
-        const snapshot = await api.bootstrap();
-        setData(snapshot);
-        cursor = Math.max(0, snapshot.event_watermark - 100);
-      } catch (failure) {
-        if (failure instanceof ApiError && failure.status === 401) {
-          onSignOut(tRef.current.console.sessionExpired);
-          return;
+      // The first snapshot: without it there is nothing to show, so a failure is said once
+      // and the load is tried again until it works.
+      for (let attempt = 0; !stopped; attempt += 1) {
+        try {
+          const snapshot = await api.bootstrap();
+          setData(snapshot);
+          cursor = Math.max(0, snapshot.event_watermark - 100);
+          break;
+        } catch (failure) {
+          if (failure instanceof ApiError && failure.status === 401) {
+            onSignOut(tRef.current.console.sessionExpired);
+            return;
+          }
+          if (attempt === 0) {
+            notify('danger', tRef.current.console.refreshFailed(explain(failure, tRef.current)));
+          }
+          await new Promise((done) => window.setTimeout(done, 2000));
         }
       }
       let delay = 800;
@@ -554,6 +584,50 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
   );
 }
 
+/** What a read from the service came to when it failed: kept so that the place it belongs to can say so. */
+export interface Failure {
+  error: unknown;
+}
+
+/** Stands where something could not be read from the service: what went wrong, and a way to try again. */
+export function LoadFailed({ failure, onRetry }: { failure: Failure; onRetry: () => void }) {
+  const { t } = useI18n();
+  return (
+    <div className="load-failed" role="alert">
+      <span className="load-failed-text">
+        <strong>{t.common.loadFailed}</strong>
+        <span className="muted small">{explain(failure.error, t)}</span>
+      </span>
+      <button type="button" className="btn btn-sm" onClick={onRetry}>{t.common.retry}</button>
+    </div>
+  );
+}
+
+/**
+ * Closes a side panel on Escape. A dialog or an open menu above it takes the key first, and
+ * so does a field that is being typed in: the first Escape leaves the field, the next closes.
+ */
+export function useEscape(onClose: () => void) {
+  const latest = useRef(onClose);
+  latest.current = onClose;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || document.querySelector('[role="dialog"], details.menu[open]') !== null) {
+        return;
+      }
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(focused.tagName)) {
+        focused.blur();
+        return;
+      }
+      latest.current();
+    };
+    // Before the handler that closes menus, so that a menu that is open is still seen as open.
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+}
+
 /** Modal dialog container used across create, edit, and confirmation flows. */
 export function Dialog({ title, onClose, children, wide = false }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   const { t } = useI18n();
@@ -566,7 +640,9 @@ export function Dialog({ title, onClose, children, wide = false }: { title: stri
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
-  return (
+  // Drawn at the top of the page, wherever it was asked from: inside a side panel it would
+  // be held to the panel's own box and dim only that.
+  return createPortal(
     <div className="scrim" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
       <section className={`dialog ${wide ? 'dialog-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
         <header className="dialog-head">
@@ -577,7 +653,8 @@ export function Dialog({ title, onClose, children, wide = false }: { title: stri
         </header>
         {children}
       </section>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

@@ -193,8 +193,10 @@ json Identity::create_pairing(const json& args) {
         }
         database_.execute(
             "INSERT INTO agent_sessions (session_id, agent_id, project_id, label, token_hash, status, "
-            "pairing_expires_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
-            session_id, agent_id, project_id, label, sha256_hex(token), expires_at, to_rfc3339(now));
+            "pairing_expires_at, created_at, result_required_since) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+            session_id, agent_id, project_id, label, sha256_hex(token), expires_at, to_rfc3339(now),
+            // The bot host owes results for what it is asked (see enroll).
+            agent_id == "agt_grok" ? std::optional<std::string>(to_rfc3339(now)) : std::nullopt);
         events_.append("pairing.created", {.project_id = project_id}, session_id,
                        {{"session_id", session_id}, {"agent_id", agent_id}, {"pairing_expires_at", expires_at}});
         json pairing = session_row(session_id);
@@ -339,9 +341,12 @@ json Identity::enroll(std::string_view token, const json& args) {
             bound_project = project_id;
             database_.execute(
                 "INSERT INTO agent_sessions (session_id, agent_id, project_id, label, token_hash, status, "
-                "pairing_expires_at, created_at, rate_exempt) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                "pairing_expires_at, created_at, rate_exempt, result_required_since) "
+                "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
                 // The bot host answers for many requesters at once, so it starts without flood limits.
-                session_id, preset.agent_id, project_id, label, token_hash, expires_at, now, client == "grok");
+                // It works in passes that end, so what it is asked stays open until the result is there.
+                session_id, preset.agent_id, project_id, label, token_hash, expires_at, now, client == "grok",
+                client == "grok" ? std::optional<std::string>(now) : std::nullopt);
             events_.append("pairing.created", {.project_id = project_id}, session_id,
                            {{"session_id", session_id},
                             {"agent_id", preset.agent_id},
@@ -377,6 +382,24 @@ json Identity::enroll(std::string_view token, const json& args) {
             "UPDATE agent_sessions SET last_seen_at = ?, self_enrolled = 1, bridge_tools = COALESCE(?, bridge_tools), "
             "bridge_contract = ?, bridge_relay = ? WHERE session_id = ?",
             now, bridge_tools, bridge_contract, static_cast<std::int64_t>(bridge_relay ? 1 : 0), session_id);
+        return session_row(session_id);
+    });
+}
+
+json Identity::set_result_required(std::string_view session_id, bool required) {
+    return database_.transaction([&] {
+        Statement row = database_.query(
+            "SELECT project_id, result_required_since FROM agent_sessions WHERE session_id = ?", session_id);
+        if (!row.step()) {
+            fail("NOT_FOUND", std::format("session {} does not exist", session_id));
+        }
+        if (!row.is_null(1) != required) {
+            const auto project_id = row.text(0);
+            database_.execute("UPDATE agent_sessions SET result_required_since = ? WHERE session_id = ?",
+                              required ? std::optional<std::string>(to_rfc3339(clock_())) : std::nullopt, session_id);
+            events_.append("session.limits_changed", {.project_id = project_id}, session_id,
+                           {{"session_id", session_id}, {"result_required", required}});
+        }
         return session_row(session_id);
     });
 }
@@ -569,7 +592,7 @@ json Identity::session_row(std::string_view session_id) {
         "SELECT session_id, agent_id, project_id, label, status, binding_version, pairing_expires_at, "
         "claimed_client_kind, claimed_cwd, claimed_run_id, external_session_id, created_at, requested_at, "
         "approved_at, revoked_at, last_seen_at, linked, rate_exempt, host_seen_at, bridge_tools, urgent_dispatch, "
-        "self_enrolled, bridge_contract, bridge_relay FROM agent_sessions WHERE session_id = ?",
+        "self_enrolled, bridge_contract, bridge_relay, result_required_since FROM agent_sessions WHERE session_id = ?",
         session_id);
     if (!row.step()) {
         fail("NOT_FOUND", std::format("session {} does not exist", session_id));
@@ -592,6 +615,8 @@ json Identity::session_row(std::string_view session_id) {
             {"last_seen_at", nullable(row.optional_text(15))},
             {"linked", row.integer(16) != 0},
             {"rate_exempt", row.integer(17) != 0},
+            // Whether "received" settles what it is asked (false) or only a reply that says it answers it (true).
+            {"result_required", !row.is_null(24)},
             // When it last asked for bot requests, and how many tools its bridge offered when it last started.
             {"host_seen_at", nullable(row.optional_text(18))},
             {"bridge_tools", row.is_null(19) ? json(nullptr) : json(row.integer(19))},

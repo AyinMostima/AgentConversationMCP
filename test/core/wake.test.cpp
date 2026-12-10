@@ -2,6 +2,8 @@
 // be told from outside that work is waiting, what it carries, and that the key
 // never appears in what the operator reads back.
 #include "core/bot_control.hpp"
+#include "core/conversation.hpp"
+#include "core/message.hpp"
 #include "core/wake.hpp"
 #include "test_support.hpp"
 
@@ -279,4 +281,63 @@ TEST_CASE("with delivery switched on the signal carries the instructions and tak
     const json plain = f.signals();
     REQUIRE(plain.size() == 1);
     REQUIRE_FALSE(plain.at(0).at("body").contains("requests"));
+}
+
+TEST_CASE("a session that owes results is signalled until they are there", "[wake][owed]") {
+    Fixture f;
+    acm::Conversations conversations{f.database, f.events, f.time.clock()};
+    acm::Messages messages{f.database, f.events, conversations, f.time.clock()};
+    f.wake.set(f.grok.session_id, {{"url", kUrl}, {"key", kKey}});
+    const std::string direct = conversations.direct(f.claude, f.grok.session_id).at("conversation_id");
+    const auto write = [&](const acm::Session& from, json extra) {
+        extra["conversation_id"] = direct;
+        extra["idempotency_key"] = "w-" + std::to_string(++f.next_key);
+        return messages.send(from, extra, nullptr);
+    };
+
+    const json asked = write(f.claude, {{"body", "the source list, please"}});
+    // New and unread: announced like any direct message, and not yet as something owed.
+    json due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE_FALSE(due.at(0).at("body").contains("owed_replies"));
+    f.accept(due);
+
+    // It says that it got the request and reads everything: there is nothing new for it.
+    f.pass(60);
+    write(f.grok, {{"body", "received, the list follows"}});
+    messages.unread(f.grok, direct, 20, nullptr);
+    // Open for a while, and no signal for some time: that is said, although nothing is unread.
+    f.pass(acm::WakeHooks::kOwedAfterSeconds + 60);
+    REQUIRE(f.signals().empty());
+    f.pass(acm::WakeHooks::kOwedRepeatSeconds);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("owed_replies") == 1);
+    f.accept(due);
+    // Not with every round, but again and again for as long as it is owed.
+    f.pass(acm::WakeHooks::kOwedRepeatSeconds + 60);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("owed_replies") == 1);
+    f.accept(due);
+
+    // The longer it has been open, the further apart the signals: each one costs a run.
+    f.pass(acm::WakeHooks::kOwedSlowAfterSeconds);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    f.accept(due);
+    f.pass(acm::WakeHooks::kOwedRepeatSeconds + 60);
+    REQUIRE(f.signals().empty());
+    f.pass(acm::WakeHooks::kOwedSlowRepeatSeconds);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("owed_replies") == 1);
+    f.accept(due);
+
+    // The result settles it: nothing is announced any more.
+    write(f.grok, {{"body", "the list: a, b, c"}, {"answers", asked.at("sequence")}});
+    f.pass(acm::WakeHooks::kOwedRareRepeatSeconds + 60);
+    for (const auto& signal : f.signals()) {
+        REQUIRE_FALSE(signal.at("body").contains("owed_replies"));
+    }
 }

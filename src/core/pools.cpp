@@ -91,6 +91,7 @@ AccountPools::Pool parse(std::string_view key, const std::string& stored) {
     }
     pool.main = text("main");
     pool.off = value.contains("off") && value.at("off").is_boolean() && value.at("off").get<bool>();
+    pool.priority = text("priority") == "first" || text("priority") == "last" ? text("priority") : std::string();
     pool.changed_by = text("by");
     pool.changed_at = text("at");
     return pool;
@@ -117,6 +118,31 @@ std::optional<std::string> named_text(const json& args, const char* field, std::
 
 }  // namespace
 
+int AccountPools::rank_of(std::string_view priority) {
+    return priority == "first" ? 0 : priority == "last" ? 2 : 1;
+}
+
+std::optional<std::size_t> AccountPools::next_of(const std::vector<Candidate>& candidates) {
+    std::optional<std::size_t> best;
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+        const Candidate& one = candidates[index];
+        if (!one.room) {
+            continue;
+        }
+        if (!best) {
+            best = index;
+            continue;
+        }
+        const Candidate& other = candidates[*best];
+        const std::int64_t left = one.left.value_or(kUnknownLeft);
+        const std::int64_t other_left = other.left.value_or(kUnknownLeft);
+        if (one.rank != other.rank ? one.rank < other.rank : left != other_left ? left > other_left : one.tasks < other.tasks) {
+            best = index;
+        }
+    }
+    return best;
+}
+
 bool AccountPools::known_app(std::string_view app) {
     return std::ranges::find(kApps, app) != kApps.end();
 }
@@ -139,6 +165,9 @@ json AccountPools::view_of(const Pool& pool) {
     }
     if (pool.off) {
         view["off"] = true;
+    }
+    if (!pool.priority.empty()) {
+        view["priority"] = pool.priority;
     }
     if (!pool.changed_by.empty()) {
         view["changed_by"] = pool.changed_by;
@@ -215,6 +244,9 @@ void AccountPools::store(const Pool& pool) {
     }
     if (pool.off) {
         value["off"] = true;
+    }
+    if (!pool.priority.empty()) {
+        value["priority"] = pool.priority;
     }
     if (!pool.changed_by.empty()) {
         value["by"] = pool.changed_by;
@@ -349,8 +381,17 @@ AccountPools::Pool AccountPools::change(const json& args, std::string_view by, s
             }
         }
     }
+    if (args.contains("priority")) {
+        const json& priority = args.at("priority");
+        const std::string wanted = priority.is_null() ? std::string("normal") : priority.is_string() ? priority.get<std::string>() : std::string();
+        if (wanted != "first" && wanted != "normal" && wanted != "last") {
+            fail("INVALID_ARGUMENT", "priority must be \"first\" (used before the others), \"last\" (only when no other has room), or \"normal\" (null does the same)");
+        }
+        changed.push_back("priority");
+        pool.priority = wanted == "normal" ? std::string() : wanted;
+    }
     if (changed.empty()) {
-        fail("INVALID_ARGUMENT", "name what to change: limit, rest_until, label, note, home, launcher, workdir, main_account, off, or forget");
+        fail("INVALID_ARGUMENT", "name what to change: limit, rest_until, label, note, home, launcher, workdir, main_account, off, priority, or forget");
     }
     if (!stored && !known_.contains(key) && known_.size() >= kMaxPools) {
         fail("TOO_MANY_POOLS", std::format("{} accounts are on record already; forget one that is gone first", kMaxPools));
@@ -365,6 +406,7 @@ AccountPools::Pool AccountPools::change(const json& args, std::string_view by, s
                     {"changed", std::move(changed)},
                     {"limit", pool.limit ? json(*pool.limit) : json(nullptr)},
                     {"rest_until", pool.rest_until.empty() ? json(nullptr) : json(pool.rest_until)},
+                    {"priority", pool.priority.empty() ? json("normal") : json(pool.priority)},
                     {"by", std::string(by)}});
     return pool;
 }
@@ -644,7 +686,7 @@ std::int64_t AccountPools::restore(std::string_view by) {
         pool.limit.reset();
         pool.rest_until.clear();
         // The usual account is on record only for what was set: when nothing is left, neither is it.
-        if (pool.pool == "default" && !pool.described() && !pool.off) {
+        if (pool.pool == "default" && !pool.described() && !pool.off && pool.priority.empty()) {
             erase_setting(database_, key);
             known_.erase(key);
         } else {

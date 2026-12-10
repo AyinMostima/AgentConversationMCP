@@ -3,7 +3,7 @@
 // once something is selected.
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { Conversation, Message, Task, TaskStatus } from './api';
-import { ConfirmDialog, Dialog, useConsole } from './App';
+import { ConfirmDialog, Dialog, LoadFailed, useConsole, type Failure } from './App';
 import { ActionButton, Icon, Segmented, conversationName, formatTime } from './format';
 import { useI18n } from './i18n';
 import { deletionSummary } from './Tidy';
@@ -201,7 +201,10 @@ function ConversationsTab() {
                     }
                     deleted += cleared.deleted_messages;
                   }
-                  notify('ok', t.tidy.clearDeleted(deleted));
+                  // A run that failed has said so itself; "deleted" is for what was deleted.
+                  if (deleted > 0) {
+                    notify('ok', t.tidy.clearDeleted(deleted));
+                  }
                   setDialog(null);
                   selection.clear();
                 }}
@@ -232,6 +235,8 @@ function TasksTab() {
   const { t } = useI18n();
   const each = useEach();
   const [tasks, setTasks] = useState<Task[] | null>(null);
+  const [failed, setFailed] = useState<Failure | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [query, setQuery] = useState('');
   const [state, setState] = useState<TaskStatus | 'all'>('all');
   const open = data.conversations.filter((entry) => entry.status === 'open');
@@ -239,12 +244,20 @@ function TasksTab() {
   const stamp = events.filter((event) => event.event_type.startsWith('task.')).length;
   useEffect(() => {
     let cancelled = false;
-    void Promise.all(ids.split('|').filter((id) => id !== '').map((id) => api.tasks(id).then((result) => result.tasks).catch(() => [] as Task[])))
-      .then((lists) => !cancelled && setTasks(lists.flat()));
+    // All of them or none: a list with the tasks of some conversations missing would pass for the whole.
+    Promise.all(ids.split('|').filter((id) => id !== '').map((id) => api.tasks(id).then((result) => result.tasks))).then(
+      (lists) => {
+        if (!cancelled) {
+          setTasks(lists.flat());
+          setFailed(null);
+        }
+      },
+      (error: unknown) => !cancelled && setFailed({ error }),
+    );
     return () => {
       cancelled = true;
     };
-  }, [api, ids, stamp]);
+  }, [api, ids, stamp, attempt]);
   const names = new Map(open.map((entry) => [entry.conversation_id, conversationName(entry, t)]));
   const words = query.trim().toLowerCase().split(/\s+/).filter((word) => word !== '');
   const list = (tasks ?? [])
@@ -262,8 +275,9 @@ function TasksTab() {
         </label>
         <Segmented size="sm" label={t.manage.colStatus} value={state} onChange={setState} options={[{ id: 'all', label: t.manage.taskStatusAll }, ...TASK_STATES.map((id) => ({ id, label: t.overview.taskStatus[id] }))]} />
       </div>
+      {failed !== null && <LoadFailed failure={failed} onRetry={() => setAttempt((count) => count + 1)} />}
       {tasks === null ? (
-        <p className="muted">{t.manage.loadingTasks}</p>
+        failed === null && <p className="muted">{t.manage.loadingTasks}</p>
       ) : list.length === 0 ? (
         <p className="muted">{t.manage.none}</p>
       ) : (
@@ -318,22 +332,30 @@ function MessagesTab() {
   const [conversationId, setConversationId] = useState(choices.find((entry) => entry.kind === 'lobby')?.conversation_id ?? choices[0]?.conversation_id ?? '');
   const conversation = data.conversations.find((entry) => entry.conversation_id === conversationId);
   const [messages, setMessages] = useState<Message[] | null>(null);
+  const [failed, setFailed] = useState<Failure | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const stamp = events.filter((event) => event.conversation_id === conversationId).length;
   useEffect(() => {
     if (conversation === undefined) {
       setMessages([]);
+      setFailed(null);
       return;
     }
     let cancelled = false;
-    void api
-      .messages(conversation.conversation_id, Math.max(0, conversation.last_seq - PAGE), PAGE)
-      .then((page) => !cancelled && setMessages([...page.messages].reverse()))
-      .catch(() => !cancelled && setMessages([]));
+    api.messages(conversation.conversation_id, Math.max(0, conversation.last_seq - PAGE), PAGE).then(
+      (page) => {
+        if (!cancelled) {
+          setMessages([...page.messages].reverse());
+          setFailed(null);
+        }
+      },
+      (error: unknown) => !cancelled && setFailed({ error }),
+    );
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, conversationId, stamp, conversation?.last_seq]);
+  }, [api, conversationId, stamp, conversation?.last_seq, attempt]);
   const list = (messages ?? []).filter((message) => message.kind !== 'system');
   const selection = useSelection(list.map((message) => message.message_id));
   const selected = list.filter((message) => selection.picked.has(message.message_id));
@@ -358,8 +380,9 @@ function MessagesTab() {
         {conversation !== undefined && messages !== null && <span className="muted small">{t.manage.showing(list.length, conversation.message_count)}</span>}
       </div>
       <p className="muted small">{t.manage.messagesHint}</p>
+      {failed !== null && <LoadFailed failure={failed} onRetry={() => setAttempt((count) => count + 1)} />}
       {messages === null ? (
-        <p className="muted">{t.manage.loadingMessages}</p>
+        failed === null && <p className="muted">{t.manage.loadingMessages}</p>
       ) : list.length === 0 ? (
         <p className="muted">{t.manage.none}</p>
       ) : (

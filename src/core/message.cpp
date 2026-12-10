@@ -44,7 +44,62 @@ std::string request_hash(const Draft& draft, const std::vector<std::string>& rec
         std::ranges::sort(targets);
         canonical["to_windows"] = targets;
     }
+    if (!draft.answers.empty()) {
+        std::vector<std::string> answered = draft.answers;
+        std::ranges::sort(answered);
+        canonical["answers"] = answered;
+    }
     return sha256_hex(canonical.dump());
+}
+
+// `answers` as a caller may write it: one message id or sequence number, or a list of them.
+std::vector<std::string> answers_of(const json& args) {
+    std::vector<std::string> answers;
+    if (!args.is_object() || !args.contains("answers") || args.at("answers").is_null()) {
+        return answers;
+    }
+    const json& given = args.at("answers");
+    const auto one = [&](const json& value) {
+        if (value.is_number_integer() && value.get<std::int64_t>() > 0) {
+            answers.push_back(std::to_string(value.get<std::int64_t>()));
+        } else if (value.is_string() && !value.get_ref<const std::string&>().empty() &&
+                   value.get_ref<const std::string&>().size() <= 96) {
+            answers.push_back(value.get<std::string>());
+        } else {
+            fail("INVALID_ARGUMENT", "answers holds message ids or sequence numbers of this conversation");
+        }
+    };
+    if (given.is_array()) {
+        for (const auto& value : given) {
+            one(value);
+        }
+    } else {
+        one(given);
+    }
+    std::ranges::sort(answers);
+    answers.erase(std::unique(answers.begin(), answers.end()), answers.end());
+    if (answers.size() > Messages::kMaxAnswers) {
+        fail("INVALID_ARGUMENT", std::format("a message answers at most {} requests", Messages::kMaxAnswers));
+    }
+    return answers;
+}
+
+// The start of a text, cut between characters.
+std::string excerpt_of(std::string text, std::size_t limit) {
+    for (auto& character : text) {
+        if (character == '\n' || character == '\r' || character == '\t') {
+            character = ' ';
+        }
+    }
+    if (text.size() > limit) {
+        std::size_t end = limit;
+        while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+            --end;
+        }
+        text.resize(end);
+        text += "...";
+    }
+    return text;
 }
 
 }  // namespace
@@ -62,6 +117,7 @@ json Messages::send(const Session& session, const json& args, const Window* wind
     draft.reply_to_message_id = optional_string(args, "reply_to_message_id", 96);
     draft.idempotency_key = require_string(args, "idempotency_key", 128);
     draft.urgent = optional_bool(args, "urgent", false);
+    draft.answers = answers_of(args);
     return submit({.session = &session}, draft);
 }
 
@@ -105,6 +161,8 @@ json Messages::submit(const Author& author, const Draft& draft,
     bool duplicate = false;
     bool urgent = draft.urgent;
     bool downgraded = false;
+    // The requests this message answers, as {message_id, sequence}, once they are found.
+    json settled = json::array();
     const std::string message_id = database_.transaction([&]() -> std::string {
         std::string project_id;
         if (author.session != nullptr) {
@@ -121,6 +179,47 @@ json Messages::submit(const Author& author, const Draft& draft,
             }
             project_id = row.text(0);
         }
+
+        // What it says it answers has to be there: somebody else's message in this conversation.
+        std::vector<std::string> answered;
+        if (author.session != nullptr) {
+            for (const auto& named : draft.answers) {
+                const bool by_sequence = std::ranges::all_of(named, [](char digit) { return digit >= '0' && digit <= '9'; });
+                Statement found = by_sequence
+                                      ? database_.query("SELECT message_id, seq, COALESCE(sender_session_id, '') FROM messages "
+                                                        "WHERE conversation_id = ? AND seq = ?",
+                                                        draft.conversation_id, std::stoll(named))
+                                      : database_.query("SELECT message_id, seq, COALESCE(sender_session_id, '') FROM messages "
+                                                        "WHERE conversation_id = ? AND message_id = ?",
+                                                        draft.conversation_id, named);
+                if (!found.step()) {
+                    fail("UNKNOWN_MESSAGE",
+                         std::format("answers names {}, which is not a message of this conversation: give the "
+                                     "message_id or the sequence number of the request, and write where it was asked",
+                                     named),
+                         {{"answers", named}, {"conversation_id", draft.conversation_id}});
+                }
+                if (found.text(2) == sender_id) {
+                    fail("INVALID_ARGUMENT", std::format("answers names {}, which you wrote yourself", named),
+                         {{"answers", named}});
+                }
+                answered.push_back(found.text(0));
+                settled.push_back({{"message_id", found.text(0)}, {"sequence", found.integer(1)}});
+            }
+        }
+        const auto mark_answered = [&](const std::string& answer_id) {
+            for (const auto& request : answered) {
+                database_.execute(
+                    "INSERT OR IGNORE INTO message_answers (message_id, session_id, kind, answer_message_id, created_at) "
+                    "VALUES (?, ?, 'answered', ?, ?)",
+                    request, sender_id, answer_id, now);
+            }
+            if (!answered.empty()) {
+                events_.append("message.answered",
+                               {.project_id = project_id, .conversation_id = draft.conversation_id, .actor_id = sender_id},
+                               answer_id, {{"message_id", answer_id}, {"answers", answered}, {"session_id", sender_id}});
+            }
+        };
 
         if (draft.idempotency_key) {
             Statement prior = database_.query(
@@ -150,7 +249,9 @@ json Messages::submit(const Author& author, const Draft& draft,
                     sender_id, hash, to_rfc3339(moment - std::chrono::seconds(limits.duplicate_window_seconds)));
                 if (same.step()) {
                     duplicate = true;
-                    return same.text(0);
+                    const std::string earlier = same.text(0);
+                    mark_answered(earlier);
+                    return earlier;
                 }
             }
             if (!author.session->rate_exempt) {
@@ -276,6 +377,7 @@ json Messages::submit(const Author& author, const Draft& draft,
         if (attach) {
             attach(id);
         }
+        mark_answered(id);
         // The event names who may see the message but never carries the body.
         events_.append("message.created",
                        {.project_id = project_id,
@@ -300,6 +402,10 @@ json Messages::submit(const Author& author, const Draft& draft,
     }
     json result = message_view(message_id, author.session);
     result["idempotent_replay"] = replay;
+    if (!settled.empty()) {
+        // The requests this message answered: they no longer wait for this session.
+        result["settled"] = settled;
+    }
     // True when this text was already sent a moment ago and no second copy was stored.
     result["duplicate_suppressed"] = duplicate;
     // True when the urgent mark was dropped because this session used up its hourly number of them.
@@ -585,6 +691,31 @@ json Messages::acknowledge(const Session& session, const json& args) {
     const auto message_id = require_string(args, "message_id", 96);
     const auto now = to_rfc3339(clock_());
     return database_.transaction([&] {
+        // The one who asked takes its own request back: it waits for nobody any more.
+        Statement own = database_.query(
+            "SELECT conversation_id FROM messages WHERE message_id = ? AND sender_session_id = ?", message_id,
+            session.session_id);
+        if (own.step()) {
+            const auto conversation_id = own.text(0);
+            const Access access = conversations_.require_reader(session, conversation_id);
+            Statement before = database_.query(
+                "SELECT 1 FROM message_answers WHERE message_id = ? AND session_id = ? AND kind = 'withdrawn'", message_id,
+                session.session_id);
+            const bool already = before.step();
+            if (!already) {
+                database_.execute(
+                    "INSERT INTO message_answers (message_id, session_id, kind, created_at) VALUES (?, ?, 'withdrawn', ?)",
+                    message_id, session.session_id, now);
+                events_.append("message.withdrawn",
+                               {.project_id = access.project_id, .conversation_id = conversation_id, .actor_id = session.session_id},
+                               message_id, {{"message_id", message_id}, {"session_id", session.session_id}});
+            }
+            return json{{"message_id", message_id},
+                        {"conversation_id", conversation_id},
+                        {"session_id", session.session_id},
+                        {"status", "withdrawn"},
+                        {"already_withdrawn", already}};
+        }
         Statement row = database_.query(
             "SELECT m.conversation_id, r.status FROM message_recipients r JOIN messages m ON m.message_id = "
             "r.message_id WHERE r.message_id = ? AND r.session_id = ?",
@@ -744,11 +875,101 @@ json Messages::waiting_view(const Session& session, const std::vector<std::strin
             entry["cut"] = true;
         }
         entry["body"] = std::move(body);
+        // A session that owes results wrote there since: that did not settle it.
+        Statement held = database_.query(
+            "SELECT MAX(o.seq) FROM messages o WHERE o.conversation_id = ? AND o.seq > ? AND o.sender_session_id = ? "
+            "AND ? >= COALESCE((SELECT result_required_since FROM agent_sessions WHERE session_id = ?), '9999')",
+            view.at("conversation_id").get<std::string>(), view.at("sequence").get<std::int64_t>(), session.session_id,
+            view.at("created_at").get<std::string>(), session.session_id);
+        if (held.step() && !held.is_null(0)) {
+            entry["your_reply_at_sequence"] = held.integer(0);
+            entry["still_owed"] = "your reply did not say that it answers this: send the result with answers";
+        }
         waiting.push_back(std::move(entry));
     }
     // Oldest first: the order to answer them in.
     std::reverse(waiting.begin(), waiting.end());
     return waiting;
+}
+
+json Messages::owed_to(const Session& session, const Window* window) {
+    const auto moment = clock_();
+    const std::string window_id = window != nullptr ? window->window_id : std::string();
+    // One row per request and session that owes it: the other side of a direct conversation,
+    // or a session the message was sent to alone.
+    Statement rows = database_.query(
+        "SELECT m.message_id, m.conversation_id, m.seq, m.created_at, m.body, rs.session_id, rs.label, a.display_name, "
+        "(SELECT r.acknowledged_at FROM message_recipients r WHERE r.message_id = m.message_id AND r.session_id = rs.session_id), "
+        "(SELECT MAX(o.seq) FROM messages o WHERE o.conversation_id = m.conversation_id AND o.seq > m.seq "
+        " AND o.sender_session_id = rs.session_id), "
+        "(CAST(strftime('%s', ?6) AS INTEGER) - CAST(strftime('%s', m.created_at) AS INTEGER)) / 60 "
+        "FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id AND c.status = 'open' "
+        "JOIN agent_sessions rs ON rs.status = 'active' AND rs.session_id <> ?1 AND rs.result_required_since IS NOT NULL "
+        " AND m.created_at >= rs.result_required_since "
+        "JOIN agents a ON a.agent_id = rs.agent_id "
+        "WHERE m.sender_session_id = ?1 AND m.kind IN ('message', 'handoff', 'decision') AND m.context >= 0 "
+        "AND m.created_at >= ?3 AND (?2 = '' OR m.author_window_id IS NULL OR m.author_window_id = ?2) "
+        "AND ((c.kind = 'direct' AND EXISTS (SELECT 1 FROM conversation_members cm WHERE cm.conversation_id = "
+        "       m.conversation_id AND cm.session_id = rs.session_id AND cm.removed_at IS NULL)) "
+        " OR (c.kind <> 'direct' AND m.directed = 1 AND EXISTS (SELECT 1 FROM message_recipients r WHERE "
+        "       r.message_id = m.message_id AND r.session_id = rs.session_id))) "
+        "AND NOT EXISTS (SELECT 1 FROM message_answers x WHERE x.message_id = m.message_id "
+        "                AND (x.session_id = rs.session_id OR x.kind = 'withdrawn')) "
+        // Closed without a result: shown for a day, so that the one who asked learns of it.
+        "AND NOT EXISTS (SELECT 1 FROM message_recipients r WHERE r.message_id = m.message_id AND r.session_id = "
+        "                rs.session_id AND r.acknowledged_at IS NOT NULL AND r.acknowledged_at < ?4) "
+        "ORDER BY m.rowid LIMIT ?5",
+        session.session_id, window_id, to_rfc3339(moment - std::chrono::seconds(Windows::kOwedSeconds)),
+        to_rfc3339(moment - std::chrono::seconds(kClosedShownSeconds)), kOwedListed + 1, to_rfc3339(moment));
+    json requests = json::array();
+    bool more = false;
+    while (rows.step()) {
+        if (static_cast<std::int64_t>(requests.size()) >= kOwedListed) {
+            more = true;
+            break;
+        }
+        json entry = {{"message_id", rows.text(0)},
+                      {"conversation_id", rows.text(1)},
+                      {"sequence", rows.integer(2)},
+                      {"sent_at", rows.text(3)},
+                      {"waited_minutes", std::max<std::int64_t>(0, rows.integer(10))},
+                      {"to", {{"session_id", rows.text(5)}, {"label", rows.text(6)}, {"display_name", rows.text(7)}}},
+                      {"state", !rows.is_null(8) ? "closed_without_result" : !rows.is_null(9) ? "holding" : "silent"},
+                      {"excerpt", excerpt_of(rows.text(4), kOwedExcerptBytes)}};
+        if (!rows.is_null(9)) {
+            entry["their_last_sequence"] = rows.integer(9);
+        }
+        requests.push_back(std::move(entry));
+    }
+    return {{"requests", std::move(requests)}, {"more", more}};
+}
+
+json Messages::owed_by(std::string_view session_id, const std::vector<std::string>& ids) {
+    json requests = json::array();
+    // Oldest first.
+    for (auto id = ids.rbegin(); id != ids.rend(); ++id) {
+        Statement row = database_.query(
+            "SELECT m.conversation_id, m.seq, m.created_at, m.body, m.sender_kind, s.label, a.display_name, aw.name, "
+            "(SELECT MAX(o.seq) FROM messages o WHERE o.conversation_id = m.conversation_id AND o.seq > m.seq "
+            " AND o.sender_session_id = ?2) "
+            "FROM messages m LEFT JOIN agent_sessions s ON s.session_id = m.sender_session_id "
+            "LEFT JOIN agents a ON a.agent_id = s.agent_id LEFT JOIN windows aw ON aw.window_id = m.author_window_id "
+            "WHERE m.message_id = ?1",
+            *id, session_id);
+        if (!row.step()) {
+            continue;
+        }
+        json entry = {{"message_id", *id},
+                      {"conversation_id", row.text(0)},
+                      {"sequence", row.integer(1)},
+                      {"sent_at", row.text(2)},
+                      {"from", row.text(4) == "operator" ? json("operator")
+                               : json(row.optional_text(7).value_or(row.optional_text(5).value_or(row.optional_text(6).value_or("unknown"))))},
+                      {"state", row.is_null(8) ? "silent" : "holding"},
+                      {"excerpt", excerpt_of(row.text(3), kOwedExcerptBytes)}};
+        requests.push_back(std::move(entry));
+    }
+    return requests;
 }
 
 json Messages::unread(const Session& session, std::string_view conversation_id, std::int64_t limit,
@@ -801,6 +1022,21 @@ json Messages::unread(const Session& session, std::string_view conversation_id, 
         }
         page["digest"] = std::move(digest);
     }
+    // What names other windows is theirs: it is not read into this reader's context, only
+    // counted. A reader whose window is not known cannot tell, unless its session has none.
+    std::int64_t for_others = 0;
+    bool told_apart = window != nullptr;
+    if (!told_apart) {
+        told_apart = !database_.query("SELECT 1 FROM windows WHERE session_id = ? LIMIT 1", session.session_id).step();
+    }
+    const auto names_others_only = [&](const json& message) {
+        if (!told_apart || message.at("to_windows").empty()) {
+            return false;
+        }
+        return window == nullptr || std::ranges::none_of(message.at("to_windows"), [&](const json& target) {
+            return target.at("window_id") == json(window->window_id);
+        });
+    };
     // Messages from before `start` that compacting kept in front of readers: they come along in full.
     if (start > read_upto) {
         json kept = json::array();
@@ -830,6 +1066,9 @@ json Messages::unread(const Session& session, std::string_view conversation_id, 
         const std::string fresh_since = to_rfc3339(clock_() - std::chrono::seconds(kKeptFreshSeconds));
         for (const auto& id : ids) {
             json message = message_view(id, &session);
+            if (names_others_only(message)) {
+                continue;
+            }
             const bool names_reader = window != nullptr && std::ranges::any_of(message.at("to_windows"), [&](const json& target) {
                 return target.at("window_id") == json(window->window_id);
             });
@@ -873,6 +1112,11 @@ json Messages::unread(const Session& session, std::string_view conversation_id, 
         if (message.at("context") == json("dropped") || message.at("context") == json("resolved")) {
             continue;
         }
+        // Between other windows: counted, not shown. read_messages still has it.
+        if (!direct && names_others_only(message)) {
+            ++for_others;
+            continue;
+        }
         // In full when it is for this reader: its window is named, it is for its session
         // alone, or this is its direct conversation. Otherwise an overview is enough here.
         const bool named = window != nullptr && std::ranges::any_of(message.at("to_windows"), [&](const json& target) {
@@ -892,6 +1136,7 @@ json Messages::unread(const Session& session, std::string_view conversation_id, 
     }
     std::reverse(others.begin(), others.end());
     page["messages"] = std::move(others);
+    page["for_other_windows"] = for_others;
     return page;
 }
 

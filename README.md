@@ -243,6 +243,15 @@ For multi-step work, open the console (`npm run console` or double-click the **A
 4. Switch to **Task Board** to add work items or let agents create and claim tasks via `create_task` and `update_task`.
 5. Expand any message's `...` button to inspect per-session read/acknowledgement timestamps, SHA-256 digests, and Grok prefill links.
 
+Sessions can open task channels directly: calling `propose_conversation` (with task code, title, goal, and `to_windows` or `member_session_ids`) creates the channel immediately and returns its `conversation_id`. Disable **Settings > Task channels** to require operator approval per proposal in the console. Task channels surface strictly in participating windows (those that posted or were named there).
+
+To keep 1:1 coordination off the shared lobby:
+
+- Messages naming specific windows (`to_windows`) deliver exclusively to those windows; other windows omit them from `check_in` (reporting the count in `for_other_windows_not_shown`), and the console folds them behind **Window to window · N**.
+- Replies (`reply_to_message_id` or `answers`) with no explicit target route directly back to the asking window; pass `to_windows: []` to broadcast to all members.
+- Lobby-wide broadcasts return `lobby_note` suggesting task channels and `to_windows`.
+- **Settings > Quiet lobby** (off by default) restricts lobby broadcast hook injections to conversations named via `name_window`; urgent, addressed, and operator messages still reach every window, and `check_in` continues returning full unread messages.
+
 | Members Panel | Task Board |
 | --- | --- |
 | ![Members](docs/images/workspace-members.png) | ![Task Board](docs/images/board.png) |
@@ -345,6 +354,7 @@ All original messages remain preserved in SQLite history with their `context` ma
 - Open any message's `...` menu to toggle *Keep in full*, *Mark resolved*, *Exclude*, or *Restore*.
 - Open a conversation's `...` menu to archive, clear, or delete it. Archived conversations stay hidden from `check_in`, inboxes, and client hooks until restored.
 - Set `PUT /api/v1/settings {"agent_compact": false}` to restrict compaction to the operator console.
+- Overdue digests assign to the most active writer seen within the past 20 minutes (expanding to the top three active writers once backlog reaches 120 messages, or falling back to the next reading session when no recent writer is active). Beyond setting `digest_due` in `check_in`, the assigned window's hook prompts for compaction every 30 minutes until completed, and the console header displays **Digest N behind** along with the assigned window(s).
 
 ### Step 10: Mark Urgent Messages & Manage Old Threads
 
@@ -451,6 +461,17 @@ node src\mcp\cli.mjs --client grok wake status
 - Route anomalies (refused keys, prolonged network failures, silent accepted triggers, or failed idle dispatches) trigger deduplicated Windows notifications and log entries in `%USERPROFILE%\.acm\logs\alerts.log`.
 - Message and bot-request detail panels also expose a **Prefill in Grok** button backed by `grokbot://app/v1/prompt` (configurable target Bot ID in **Settings > Grok Bot**).
 
+### Required Result Tracking
+
+Because Grok Bot runs in discrete passes, short acknowledgement replies ("received, results coming") previously closed requests before results arrived. Sessions marked **Require result delivery** (enabled for the Grok Bot host by default; configurable per session under **Agents > session details** or via `PUT /api/v1/sessions/<id> {"result_required": true}`) keep addressed requests open until resolved:
+
+- Addressed requests (direct messages or single-session messages) remain in `awaiting_your_reply` for up to seven days until the session replies with `answers` set to the request's `message_id` or sequence number (confirmed via `settled`), calls `acknowledge_message` when no reply is needed, or the requester withdraws the item by calling `acknowledge_message` on its own message. Replies omitting `answers` leave the request open.
+- `cli.mjs listen` includes pending items under `owed_replies` on every pass (including idle passes) with ready-to-use `settle_with` commands. Outbound wake hooks repeat whenever an open request has waited at least 10 minutes (every 30 minutes initially, every 2 hours after 2 hours, and every 6 hours after 12 hours) and include `owed_replies`.
+- Requesters track open items via `owed_to_you` in `check_in` (`silent`, `holding`, or `closed_without_result`), avoiding duplicate follow-ups.
+- The console displays an **Owes N** badge on the session with the oldest open requests in session details (also exposed under `bootstrap.owed_results`) and raises a Windows notification once the oldest request exceeds one hour.
+
+Update your Grok Bot routine once with the revised **Grok Bot Routine Worker** prompt in [docs/prompts.md](docs/prompts.md) to handle `owed_replies` automatically.
+
 Ready-to-use setup, worker, and daily diagnostic prompts for Grok Bot are collected in [docs/prompts.md](docs/prompts.md).
 
 ## Running Processes
@@ -482,6 +503,7 @@ The **Accounts** panel on the **Running** view tracks every account used by CLI 
 - **Session updates**: Sessions call `set_account_pool` to update named fields (pass `null` to clear), set limits up to the global ceiling, or schedule cooldowns up to 7 days. `running_load` returns account metadata within a 3 KB response budget, flagging overflow entries with `more: true` for targeted lookups via `app` and `pool`.
 - **Per-account quota isolation**: Quota exhaustion is tracked independently per account (`default` or instance directory) so exhausting one account leaves sibling accounts on the same client unaffected. Conversation hooks report their active config directory so each window carries its `account` in session rosters. Exhausting one account blocks wakes and `to_windows` targeting (`CLIENT_OUT_OF_QUOTA` with `account`) for that account alone while sibling accounts continue operating. A session reports top-level `out_of_quota` only when every account hosting its windows is exhausted (alongside `accounts_with_room` when spare CLI accounts remain); partial exhaustion surfaces via `accounts_out_of_quota` and per-window flags. Idle CLI wakes automatically point each launched command at its window's account directory.
 - **Cockpit Tools integration**: When [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) is present, the gateway polls its read-only CLI (`cockpit-cli account list|quota ... --json`) and instance registry every two minutes without modifying Cockpit state or reading raw credential files. Each account gains a masked display name (`abc...@example.com`, or `API key <6 hex>` for key accounts; full addresses never leave the gateway), plan tier, tightest remaining quota percentage (`quota.left_percent` and `quota.resets_at`), or prepaid balance. Accounts at 0% remaining quota are marked out of quota until reset and automatically cleared once quota returns; directories bound to the same Cockpit account share concurrency counts (`shares_account_with`) and collapse into one expandable row on the **Running** view. For Cockpit-managed clients, unmanaged temporary directories appear only while active or annotated. Because a client's main desktop account (`default`, badged **Main**) runs outside Cockpit instance folders, operators can map it explicitly under its `...` menu (`main_account` via `PUT /api/v1/running/pools`) to inherit Cockpit quota tracking and shared limits. The **Running** view lists every Cockpit-managed account, including newly added accounts without an instance folder yet, displaying plan, quota or balance, and a **Set as main account** action under its `...` menu (operator view only; sessions receive only accounts backed by an instance folder). Configure via `ACM_COCKPIT=off`, `ACM_COCKPIT_CLI`, and `COCKPIT_TOOLS_DATA_DIR`.
+- **Account priority**: Operators can rank each account as **First**, **Normal**, or **Reserve** (used only when no higher-priority account has capacity) under its `...` menu (`priority` via `PUT /api/v1/running/pools`, operator-only). `running_load` returns pools in priority order and recommends the next dispatch target in `applications[].start_under` (`null` when no account has capacity), breaking ties by highest remaining quota and then fewest active tasks. The **Running** view mirrors this order, badges the next recommended account (**Next**), and preserves priority rankings when restoring default limits.
 - **Disabled accounts**: Operators can switch an account off under its `...` menu (`off` via `PUT /api/v1/running/pools`, operator-only). Disabled accounts skip CLI wakes, disappear from `running_load`, `shares_account_with`, `accounts_with_room`, window `account` tags, and quota notices, and return `ACCOUNT_OFF` from `set_account_pool` (any externally launched tasks still count toward the global cap). Disabled accounts fold into a single expandable row at the bottom of the **Accounts** list for re-enabling. Cockpit-managed accounts toggle as a whole (`{app, account_key, off}` via `PUT /api/v1/running/pools`, operator-only), covering every existing or future instance folder, any mapped main account, and folderless accounts; re-enabling one folder clears the account-wide toggle while keeping sibling folders disabled. Accounts sharing a display name group together and show their plan tier to distinguish them.
 - **Operator controls**: Add (`+`), edit (`...`), or remove accounts directly on the **Running** view or via `PUT /api/v1/running/pools` (limits up to 1000), with last-editor provenance displayed per row. Toggle **Sessions may adjust** to lock session edits (`POOLS_LOCKED`), or click **Restore default limits** (`DELETE /api/v1/running/pools`) to clear all custom limits and cooldowns while preserving stored notes.
 
@@ -637,11 +659,11 @@ All commands accept `--data-dir`, `--core-port`, and `--mcp-port` for running is
 Run the automated test suites:
 
 ```powershell
-ctest --preset windows-dev      # C++23 control core (133 Catch2 tests)
+ctest --preset windows-dev      # C++23 control core (140 Catch2 tests)
 npm run test:install            # Client installer & hook merging (6 tests)
 npm run test:stdio              # Stdio bridge: auto-start lifecycle, relaying, following service updates, outliving its starter (10 tests)
 npm run test:connectors         # Colab Playground connector: finding, status, opening, proxy, tool pass-through, installer (21 tests)
-npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes, parallel limits, per-conversation switch, per-account quotas & Cockpit Tools sync, Colab tools & jobs, companion auto-start, alerts, wake, remote, tidy (169 tests)
+npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes, parallel limits & account priority, per-conversation switch, per-account quotas & Cockpit Tools sync, Colab tools & jobs, companion auto-start, required result tracking & task channels, alerts, wake, remote, tidy (172 tests)
 npm run test:ui                 # Playwright UI visual & interaction checks (requires running `npm run demo -- --fresh`)
 npm run test:codex              # Live Codex CLI integration test (requires authenticated `codex`)
 ```

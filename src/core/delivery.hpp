@@ -58,6 +58,8 @@ public:
     // A window that has messages waiting for its answer is reminded of them in its prompt
     // hook, this often at most (some clients run that hook before every call of the model).
     static constexpr std::int64_t kReminderSeconds = 600;
+    // A window that a digest falls to is told so with a prompt, at most this often.
+    static constexpr std::int64_t kDigestAskSeconds = 1800;
     static constexpr std::int64_t kReminderListed = 5;
     static constexpr std::size_t kReminderBytes = 200;
     static constexpr std::size_t kBodyBytes = 1200;

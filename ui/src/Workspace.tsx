@@ -2,7 +2,7 @@
 // toggle, operator composer, and member permissions inspector.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Compaction, Conversation, DigestEntry, Member, Message, SenderHistory, Session } from './api';
-import { Dialog, useConsole } from './App';
+import { ConfirmDialog, Dialog, LoadFailed, explain, useConsole, useEscape, type Failure } from './App';
 import { BoardView, GoalLine, useTasks } from './Board';
 import { GrokPrefillButton } from './Grok';
 import { ArchivedBar, ConversationMenu, ListSearch, NO_FILTER, TidyBar, isFiltering, lastActivity, matchesFilter } from './Tidy';
@@ -53,15 +53,15 @@ function laidOver(current: Message[], fresh: Message[], from: number): Message[]
  * most; only an event that can change any message (compacting, clearing) reads all of it again.
  */
 function useMessages(conversation: Conversation | undefined) {
-  const { api, events, notify } = useConsole();
-  const { t } = useI18n();
-  const tRef = useRef(t);
-  tRef.current = t;
+  const { api, events } = useConsole();
   const id = conversation?.conversation_id;
   const [messages, setMessages] = useState<Message[]>([]);
   // The sequence before the first message held: 0 when the timeline reaches the beginning.
   const [start, setStart] = useState(0);
   const [loading, setLoading] = useState(false);
+  // What the last read came to when it failed; `attempt` counts the tries the operator asked for.
+  const [failed, setFailed] = useState<Failure | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const lastSeq = useRef(0);
   lastSeq.current = conversation?.last_seq ?? 0;
   const held = useRef<{ id: string | undefined; start: number; messages: Message[] }>({ id: undefined, start: 0, messages: [] });
@@ -88,21 +88,24 @@ function useMessages(conversation: Conversation | undefined) {
   useEffect(() => {
     if (id === undefined) {
       setMessages([]);
+      setFailed(null);
       return;
     }
     let cancelled = false;
     const from = Math.max(0, lastSeq.current - FIRST);
     setStart(from);
     setMessages([]);
+    setFailed(null);
     setLoading(true);
     load(id, from)
       .then((loaded) => !cancelled && setMessages(loaded))
-      .catch((failure: Error) => notify('danger', tRef.current.workspace.readMessagesFailed(failure.message)))
+      // Said where the messages would stand, with a way to try again: not a notice that passes.
+      .catch((error: unknown) => !cancelled && setFailed({ error }))
       .finally(() => !cancelled && setLoading(false));
     return () => {
       cancelled = true;
     };
-  }, [id, load, notify]);
+  }, [id, load, attempt]);
 
   // What the events since the last update ask for: the end only, or all that is held.
   const seenEvent = useRef(0);
@@ -130,6 +133,7 @@ function useMessages(conversation: Conversation | undefined) {
       if (held.current.id !== now.id) {
         return;
       }
+      setFailed(null);
       setMessages((current) => {
         const next = laidOver(current, fresh, from);
         // A timeline that was open for long lets go of its oldest part.
@@ -198,7 +202,7 @@ function useMessages(conversation: Conversation | undefined) {
     });
   }, [id, start, load]);
 
-  return { messages, loading, hasEarlier: start > 0, loadEarlier };
+  return { messages, loading, failed, retry: () => setAttempt((count) => count + 1), hasEarlier: start > 0, loadEarlier };
 }
 
 function senderName(message: Message, t: Messages): string {
@@ -322,16 +326,27 @@ function DigestPanel({ conversation, onClose }: { conversation: Conversation; on
   const [text, setText] = useState(digest?.text ?? '');
   const [upto, setUpto] = useState(String(conversation.last_seq));
   const [busy, track] = useBusy();
-  const [log, setLog] = useState<Compaction[]>([]);
+  const [log, setLog] = useState<Compaction[] | null>(null);
+  const [logFailed, setLogFailed] = useState<Failure | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  useEscape(onClose);
   // The log is read again whenever something happened in this conversation.
   const stamp = useMemo(() => events.filter((event) => event.conversation_id === conversation.conversation_id).length, [events, conversation.conversation_id]);
   useEffect(() => {
     let cancelled = false;
-    void api.compactions(conversation.conversation_id).then((result) => !cancelled && setLog(result.compactions)).catch(() => undefined);
+    api.compactions(conversation.conversation_id).then(
+      (result) => {
+        if (!cancelled) {
+          setLog(result.compactions);
+          setLogFailed(null);
+        }
+      },
+      (error: unknown) => !cancelled && setLogFailed({ error }),
+    );
     return () => {
       cancelled = true;
     };
-  }, [api, conversation.conversation_id, stamp]);
+  }, [api, conversation.conversation_id, stamp, attempt]);
   const counts = conversation.context_counts;
   const uptoNumber = Number(upto);
   const valid = text.trim() !== '' && Number.isInteger(uptoNumber) && uptoNumber >= (digest?.upto_seq ?? 1) && uptoNumber <= conversation.last_seq;
@@ -394,9 +409,11 @@ function DigestPanel({ conversation, onClose }: { conversation: Conversation; on
       </section>
       <section className="panel-section">
         <h3 className="panel-sub">{t.workspace.compactionsTitle}</h3>
-        {log.length === 0 && <p className="muted">{t.workspace.compactionsNone}</p>}
+        {logFailed !== null && <LoadFailed failure={logFailed} onRetry={() => setAttempt((count) => count + 1)} />}
+        {logFailed === null && log === null && <p className="muted">{t.workspace.loadingMessages}</p>}
+        {logFailed === null && log !== null && log.length === 0 && <p className="muted">{t.workspace.compactionsNone}</p>}
         <ul className="detail-list">
-          {log.map((entry, index) => (
+          {(log ?? []).map((entry, index) => (
             <li key={`${entry.at}-${index}`}>
               <span>{entry.by}</span>
               <span className="muted small">{t.workspace.compactionLine(entry)}</span>
@@ -414,16 +431,34 @@ function DigestHistory({ conversation, stamp }: { conversation: Conversation; st
   const { api, run } = useConsole();
   const { t } = useI18n();
   const [list, setList] = useState<DigestEntry[]>([]);
+  const [failed, setFailed] = useState<Failure | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [open, setOpen] = useState(false);
   const [shown, setShown] = useState<number | null>(null);
   const digestKey = `${conversation.digest?.upto_seq ?? 0}-${conversation.digest?.written_at ?? ''}`;
   useEffect(() => {
     let cancelled = false;
-    void api.digests(conversation.conversation_id).then((result) => !cancelled && setList(result.digests)).catch(() => undefined);
+    api.digests(conversation.conversation_id).then(
+      (result) => {
+        if (!cancelled) {
+          setList(result.digests);
+          setFailed(null);
+        }
+      },
+      (error: unknown) => !cancelled && setFailed({ error }),
+    );
     return () => {
       cancelled = true;
     };
-  }, [api, conversation.conversation_id, stamp, digestKey]);
+  }, [api, conversation.conversation_id, stamp, digestKey, attempt]);
+  // Earlier digests may be there but could not be read: said, not passed over.
+  if (failed !== null && list.length < 2) {
+    return (
+      <section className="panel-section">
+        <LoadFailed failure={failed} onRetry={() => setAttempt((count) => count + 1)} />
+      </section>
+    );
+  }
   if (list.length < 2) {
     return null;
   }
@@ -473,21 +508,31 @@ function HistoryPanel({ sender, onOpen, onClose }: { sender: Sender; onOpen: (co
   const { api, data, notify } = useConsole();
   const { t } = useI18n();
   const [history, setHistory] = useState<SenderHistory | null>(null);
+  const [failed, setFailed] = useState<Failure | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [open, setOpen] = useState<string | null>(null);
   const [busy, track] = useBusy();
+  useEscape(onClose);
   useEffect(() => {
     let cancelled = false;
     setHistory(null);
+    setFailed(null);
     api.senderMessages(sender.key, null)
       .then((page) => !cancelled && setHistory(page))
-      .catch((failure: Error) => notify('danger', failure.message));
+      .catch((error: unknown) => !cancelled && setFailed({ error }));
     return () => {
       cancelled = true;
     };
-  }, [api, notify, sender.key]);
+  }, [api, sender.key, attempt]);
+  // More of it: what is shown stays when the next part cannot be read, and the button is there to try again.
   const more = () =>
     history !== null && history.next_before !== null
-      ? track(api.senderMessages(sender.key, history.next_before).then((page) => setHistory({ ...page, messages: [...history.messages, ...page.messages] })))
+      ? track(
+          api.senderMessages(sender.key, history.next_before).then(
+            (page) => setHistory({ ...page, messages: [...history.messages, ...page.messages] }),
+            (error: unknown) => notify('danger', explain(error, t)),
+          ),
+        )
       : undefined;
   const place = (entry: SenderHistory['messages'][number]) => {
     const known = data.conversations.find((conversation) => conversation.conversation_id === entry.conversation_id);
@@ -504,7 +549,8 @@ function HistoryPanel({ sender, onOpen, onClose }: { sender: Sender; onOpen: (co
         </button>
       </header>
       <section className="panel-section">
-        {history === null && <p className="muted">{t.workspace.loadingMessages}</p>}
+        {history === null && failed === null && <p className="muted">{t.workspace.loadingMessages}</p>}
+        {history === null && failed !== null && <LoadFailed failure={failed} onRetry={() => setAttempt((count) => count + 1)} />}
         {history !== null && <p className="muted small">{t.workspace.historyCount(history.total)}</p>}
         {history !== null && history.messages.length === 0 && <p className="muted">{t.workspace.historyNone}</p>}
         <ul className="history-list">
@@ -786,6 +832,9 @@ function MembersPanel({ conversation, onOpenAgents, onClose }: { conversation: C
   const { api, data, run } = useConsole();
   const { t } = useI18n();
   const [adding, setAdding] = useState('');
+  // Asked first: the member stops reading and writing here at once.
+  const [removing, setRemoving] = useState<Member | null>(null);
+  useEscape(onClose);
   const memberIds = new Set(conversation.members.map((member) => member.session_id));
   const formerIds = new Set((conversation.former_members ?? []).map((member) => member.session_id));
   const candidates = data.sessions.filter(
@@ -819,10 +868,19 @@ function MembersPanel({ conversation, onOpenAgents, onClose }: { conversation: C
               key={member.session_id}
               member={member}
               onChange={(patch) => apply(current.map((entry) => (entry.session_id === member.session_id ? { ...entry, ...patch } : entry)), t.workspace.permUpdated)}
-              onRemove={() => apply(current.filter((entry) => entry.session_id !== member.session_id), t.workspace.removedMember(member.label))}
+              onRemove={() => setRemoving(member)}
             />
           ))}
         </ul>
+        {removing !== null && (
+          <ConfirmDialog
+            title={t.workspace.removeMemberTitle}
+            message={t.workspace.removeMemberMessage(`${removing.display_name} · ${removing.label}`, conversationName(conversation, t))}
+            confirmLabel={t.workspace.removeFromConv}
+            onClose={() => setRemoving(null)}
+            onConfirm={() => apply(current.filter((entry) => entry.session_id !== removing.session_id), t.workspace.removedMember(removing.label))}
+          />
+        )}
         {candidates.length > 0 ? (
           <div className="add-row">
             <select value={adding} onChange={(event) => setAdding(event.target.value)} aria-label={t.workspace.selectSessionAria}>
@@ -961,10 +1019,12 @@ function NewConversationDialog({ projectId, onClose, onCreated }: { projectId: s
 }
 
 export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
-  const { data } = useConsole();
+  const { data, notify } = useConsole();
   const { t } = useI18n();
   const [selectedId, setSelectedId] = useState(() => window.localStorage.getItem(SELECTED_KEY) ?? '');
   const [filter, setFilter] = useState<Filter>('all');
+  // What windows say to each other by name is theirs: out of the shared view until asked for.
+  const [showNamed, setShowNamed] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
   // The digest panel takes the same place as the members panel; one of them at a time.
   const [digestOpen, setDigestOpen] = useState(false);
@@ -1010,8 +1070,8 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
   const filtering = isFiltering(listFilter);
   const shownList = data.conversations.filter((entry) => matchesFilter(entry, listFilter, t));
   const pickedList = data.conversations.filter((entry) => picked.includes(entry.conversation_id));
-  const { messages, loading, hasEarlier, loadEarlier } = useMessages(conversation);
-  const { tasks, reload: reloadTasks } = useTasks(conversation);
+  const { messages, loading, failed: messagesFailed, retry: retryMessages, hasEarlier, loadEarlier } = useMessages(conversation);
+  const { tasks, reload: reloadTasks, loading: tasksLoading, failed: tasksFailed } = useTasks(conversation);
   const [view, setView] = useState<'talk' | 'board'>('talk');
   const openTasks = tasks.filter((task) => task.status !== 'done' && task.status !== 'cancelled').length;
   // The same map as long as the members are the same: every snapshot brings new objects, and
@@ -1021,7 +1081,12 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const members = useMemo(() => new Map((memberList ?? []).map((member) => [member.session_id, member])), [memberKey]);
   const byId = useMemo(() => new Map(messages.map((message) => [message.message_id, message])), [messages]);
-  const visible = useMemo(() => messages.filter((message) => matches(filter, message)), [messages, filter]);
+  const shared = conversation !== undefined && conversation.kind !== 'direct';
+  const named = useMemo(() => (shared ? messages.filter((message) => message.to_windows.length > 0).length : 0), [messages, shared]);
+  const visible = useMemo(
+    () => messages.filter((message) => matches(filter, message) && (showNamed || !shared || message.to_windows.length === 0)),
+    [messages, filter, showNamed, shared],
+  );
   const openSender = useCallback((sender: Sender) => {
     setPanelOpen(false);
     setDigestOpen(false);
@@ -1090,6 +1155,8 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
     setLoadingEarlier(true);
     try {
       await loadEarlier();
+    } catch (failure) {
+      notify('danger', t.workspace.readMessagesFailed(explain(failure, t)));
     } finally {
       setLoadingEarlier(false);
     }
@@ -1244,6 +1311,11 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
             </div>
             <div className="thread-actions">
               {conversation.status === 'archived' && <Pill tone="muted">{t.workspace.archivedPill}</Pill>}
+              {conversation.digest_owed != null && (
+                <span className="digest-late" title={t.workspace.digestLateTitle(conversation.digest_owed.asked.join(t.common.sep))}>
+                  {t.workspace.digestLate(conversation.digest_owed.behind)}
+                </span>
+              )}
               <button
                 type="button"
                 className={`btn btn-quiet ${digestOpen ? 'is-open' : ''}`}
@@ -1283,9 +1355,14 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
               ]}
             />
             {view === 'talk' && <Segmented size="sm" label={t.workspace.filterAria} value={filter} onChange={setFilter} options={filters} />}
+            {view === 'talk' && named > 0 && (
+              <button type="button" className={`btn btn-quiet btn-sm named-toggle ${showNamed ? 'is-open' : ''}`} aria-pressed={showNamed} title={t.workspace.namedTitle} onClick={() => setShowNamed((value) => !value)}>
+                {t.workspace.namedToggle(named)}
+              </button>
+            )}
           </div>
           {view === 'board' ? (
-            <BoardView conversation={conversation} tasks={tasks} reload={() => void reloadTasks()} />
+            <BoardView conversation={conversation} tasks={tasks} loading={tasksLoading} failed={tasksFailed} reload={() => void reloadTasks()} />
           ) : (
             <>
               <div
@@ -1307,7 +1384,8 @@ export function WorkspaceView({ onOpenAgents }: { onOpenAgents: () => void }) {
                     </button>
                   )}
                   {loading && messages.length === 0 && <p className="muted center">{t.workspace.loadingMessages}</p>}
-                  {!loading && messages.length === 0 && (
+                  {!loading && messagesFailed !== null && messages.length === 0 && <LoadFailed failure={messagesFailed} onRetry={retryMessages} />}
+                  {!loading && messagesFailed === null && messages.length === 0 && (
                     <div className="empty">
                       <h3>{t.workspace.emptyMessagesTitle}</h3>
                       <p className="muted">{conversation.members.length === 0 ? t.workspace.emptyMessagesNoMembers : t.workspace.emptyMessagesHasMembers}</p>

@@ -287,10 +287,30 @@ export function CopyButton({ text, label }: { text: string; label?: string }) {
       type="button"
       className={`btn btn-quiet btn-sm ${copied ? 'is-done' : ''}`}
       onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
+        const done = () => {
           setCopied(true);
           window.setTimeout(() => setCopied(false), 1600);
-        });
+        };
+        // A page that is not served over HTTPS or from this machine has no clipboard API:
+        // the text is then copied the old way, from a field that is selected for a moment.
+        const fallback = () => {
+          const field = document.createElement('textarea');
+          field.value = text;
+          field.style.position = 'fixed';
+          field.style.opacity = '0';
+          document.body.appendChild(field);
+          field.select();
+          const copiedIt = document.execCommand('copy');
+          field.remove();
+          if (copiedIt) {
+            done();
+          }
+        };
+        if (navigator.clipboard === undefined) {
+          fallback();
+        } else {
+          void navigator.clipboard.writeText(text).then(done, fallback);
+        }
       }}
     >
       <Icon name={copied ? 'check' : 'copy'} size={14} />

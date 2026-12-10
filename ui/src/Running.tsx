@@ -129,7 +129,9 @@ function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void 
   );
 }
 
-type Account = RunningPool & { app: string; tool?: ToolAccount[]; main?: string | null };
+type Account = RunningPool & { app: string; tool?: ToolAccount[]; main?: string | null; next?: boolean };
+const RANK = { first: 0, normal: 1, last: 2 } as const;
+const rankOf = (account: RunningPool) => RANK[account.priority ?? 'normal'];
 const ACCOUNT_APPS = ['claude', 'codex', 'antigravity', 'grok-build', 'cursor'];
 const ACCOUNT_TEXTS = ['label', 'home', 'launcher', 'workdir', 'note'] as const;
 
@@ -266,9 +268,11 @@ function AccountForm({ account, perAccount, onDone }: { account: Account | null;
           message={t.running.forgetMessage(name)}
           confirmLabel={t.running.accountForget}
           onClose={() => setForgetting(false)}
-          onConfirm={() => run(() => api.setAccountPool({ app: account.app, pool: account.pool, forget: true }), t.running.accountForgotten).then(() => {
+          onConfirm={() => run(() => api.setAccountPool({ app: account.app, pool: account.pool, forget: true }), t.running.accountForgotten).then((forgotten) => {
             setForgetting(false);
-            onDone();
+            if (forgotten !== undefined) {
+              onDone();
+            }
           })}
         />
       )}
@@ -309,6 +313,41 @@ function AccountUse({ app, accountKey, accounts, used, name, onChanged, bare = f
       {flip}
       <span>{t.running.accountUseLabel}</span>
     </div>
+  );
+}
+
+/**
+ * The place of an account in the order they are used in: before the others, as usual, or
+ * only when no other has room. Changed at once, like the switch above it.
+ */
+function AccountPriority({ account, name, onChanged }: { account: Account; name: string; onChanged: () => void }) {
+  const { api, run } = useConsole();
+  const { t } = useI18n();
+  const value = account.priority ?? 'normal';
+  const said = { first: t.running.prioritySetFirst, normal: t.running.prioritySetNormal, last: t.running.prioritySetLast };
+  return (
+    <div className="run-account-use run-account-priority" title={t.running.priorityHint}>
+      <Segmented
+        size="sm"
+        label={t.running.priorityAria(name)}
+        value={value}
+        options={[{ id: 'first', label: t.running.priorityFirst }, { id: 'normal', label: t.running.priorityNormal }, { id: 'last', label: t.running.priorityLast }]}
+        onChange={(next) => next !== value && void run(() => api.setAccountPool({ app: account.app, pool: account.pool, priority: next }), said[next]).then(onChanged)}
+      />
+      <span>{t.running.priorityLabel}</span>
+    </div>
+  );
+}
+
+/** What an account's line says about the order: its place when that is not the usual one, and whether the next task goes to it. */
+function PriorityMarks({ accounts }: { accounts: Account[] }) {
+  const { t } = useI18n();
+  const same = accounts.every((entry) => entry.priority === accounts[0].priority) ? accounts[0].priority : undefined;
+  return (
+    <>
+      {same !== undefined && <span className={`tag run-priority is-${same}`} title={same === 'first' ? t.running.priorityFirstTitle : t.running.priorityLastTitle}>{same === 'first' ? t.running.priorityFirst : t.running.priorityLast}</span>}
+      {accounts.some((entry) => entry.next) && <span className="tag run-next" title={t.running.nextTitle}>{t.running.nextTag}</span>}
+    </>
   );
 }
 
@@ -394,6 +433,7 @@ function AccountGroup({ group, perAccount, onChanged }: { group: Account[]; perA
           <strong>{shown}</strong>
           {group.some((entry) => entry.pool === 'default') && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
           {plan !== '' && <span className="muted small run-account-plan">{plan}</span>}
+          <PriorityMarks accounts={group} />
           <span className="muted small run-account-folders">{t.running.accountFolders(group.filter((entry) => entry.pool !== 'default').length)}</span>
         </span>
         <span className="muted small mono run-account-where" title={names}>{names}</span>
@@ -440,6 +480,7 @@ function AccountRow({ account, perAccount, onChanged, folder = false }: { accoun
           <strong>{shown}</strong>
           {account.pool === 'default' && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
           {plan !== '' && <span className="muted small run-account-plan">{plan}</span>}
+          <PriorityMarks accounts={[account]} />
           {shown !== name && account.pool !== 'default' && <span className="muted small mono" title={t.running.poolTitle(account.pool)}>{name}</span>}
         </span>
         {unsaid
@@ -451,6 +492,7 @@ function AccountRow({ account, perAccount, onChanged, folder = false }: { accoun
       </div>
       {open && !folder && linked.length > 0 && <p className="muted small run-account-linked">{linked.join(' · ')}</p>}
       {open && <AccountUse app={account.app} accountKey={folder ? undefined : account.account_key} accounts={[account]} used name={shown} onChanged={onChanged} />}
+      {open && <AccountPriority account={account} name={shown} onChanged={onChanged} />}
       {open && (
         <AccountForm
           account={account}
@@ -584,6 +626,8 @@ function Colab({ colab, onChanged }: { colab: ColabState; onChanged: () => void 
   const { api, data, run } = useConsole();
   const { t } = useI18n();
   const [showRecent, setShowRecent] = useState(false);
+  // Asked first: whoever started the job counts on it going on.
+  const [stopping, setStopping] = useState<ColabJob | null>(null);
   const mcpUrl = data.service.mcp_url;
   // The gateway is on another port: reachable from the machine the service runs on only.
   const local = mcpUrl !== undefined && ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
@@ -640,7 +684,7 @@ function Colab({ colab, onChanged }: { colab: ColabState; onChanged: () => void 
               <strong>{job.kind === 'grab' ? t.running.colabGrab((job.hardware ?? []).join(' / '), job.name ?? '') : t.running.colabKeep(job.runtime ?? '')}</strong>
               <span className="muted small run-colab-facts">{t.running.colabJobBy(job.by ?? '-', job.attempts, formatTime(job.until, t.dateLocale))}{going(job) && job.last !== undefined ? ` · ${job.last.code}` : ''}</span>
               <Pill tone={job.state === 'got' ? 'ok' : going(job) ? 'muted' : job.state === 'failed' || job.state === 'ended' ? 'danger' : 'warn'}>{t.running.colabJobState[job.state] ?? job.state}</Pill>
-              {going(job) && local ? <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.stopColabJob(mcpUrl, job.id), t.running.colabJobStopped).then(onChanged)}>{t.running.colabJobStop}</ActionButton> : <span />}
+              {going(job) && local ? <ActionButton className="btn btn-quiet btn-sm" onAction={() => setStopping(job)}>{t.running.colabJobStop}</ActionButton> : <span />}
             </li>
           ))}
         </ul>
@@ -666,6 +710,15 @@ function Colab({ colab, onChanged }: { colab: ColabState; onChanged: () => void 
         </div>
       )}
       <p className="muted small run-note">{colab.app.next_step ?? t.running.colabHint}</p>
+      {stopping !== null && mcpUrl !== undefined && (
+        <ConfirmDialog
+          title={t.running.colabJobStopTitle}
+          message={stopping.kind === 'grab' ? t.running.colabJobStopGrab((stopping.hardware ?? []).join(' / ')) : t.running.colabJobStopKeep(stopping.runtime ?? '')}
+          confirmLabel={t.running.colabJobStop}
+          onClose={() => setStopping(null)}
+          onConfirm={() => run(() => api.stopColabJob(mcpUrl, stopping.id), t.running.colabJobStopped).then(onChanged)}
+        />
+      )}
     </section>
   );
 }
@@ -675,8 +728,9 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
   const { api, run } = useConsole();
   const { t } = useI18n();
   const [adding, setAdding] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   // One row per account: folders that run under the same account are one, the usual account of each application first.
-  const everything: Account[][] = load.applications.map((entry) => entry.pools.map((pool) => ({ ...pool, app: entry.app, tool: entry.tool_accounts, main: entry.main_account ?? null })));
+  const everything: Account[][] = load.applications.map((entry) => entry.pools.map((pool) => ({ ...pool, app: entry.app, tool: entry.tool_accounts, main: entry.main_account ?? null, next: entry.start_under === pool.pool })));
   const accounts: Account[][] = everything.flatMap((pools) => byAccount(pools.filter((pool) => !pool.off)));
   // Switched off: out of the list, in one folded line below it. An account of the tool that
   // is off as a whole is one line, whatever folders it has; a single folder is one of its own.
@@ -714,7 +768,19 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
       <div className="run-section-head">
         <h2>{t.running.accountsTitle} <span className="muted small">{listed}</span></h2>
         <div className="run-accounts-tools">
-          {load.accounts_adjusted && <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.restoreAccountPools(), t.running.accountsRestored).then(onChanged)}>{t.running.accountsRestore}</ActionButton>}
+          {load.accounts_adjusted && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setRestoring(true)}>{t.running.accountsRestore}</button>}
+          {restoring && (
+            <ConfirmDialog
+              title={t.running.accountsRestore}
+              message={t.running.accountsRestoreMessage}
+              confirmLabel={t.running.accountsRestore}
+              onClose={() => setRestoring(false)}
+              onConfirm={() => run(() => api.restoreAccountPools(), t.running.accountsRestored).then(() => {
+                setRestoring(false);
+                onChanged();
+              })}
+            />
+          )}
           <span className="run-switch">
             {t.running.agentsAdjust}
             <Switch checked={load.accounts_adjustable} label={t.running.agentsAdjust} onChange={(next) => run(() => api.setAgentsAdjust(next), next ? t.running.agentsAdjustOn : t.running.agentsAdjustOff).then(onChanged)} />
@@ -729,8 +795,10 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
       ) : (
         <ul className="run-accounts">
           {load.applications.flatMap((entry, index) => [
-            // The usual account first; after it by name, so that two accounts of one name stand together, the one with folders first.
+            // In the order they are used in; within one place the usual account first, after it by name, so that
+            // two accounts of one name stand together, the one with folders first.
             ...byAccount(everything[index].filter((pool) => !pool.off)).map((group) => ({
+              rank: Math.min(...group.map(rankOf)),
               usual: group.some((pool) => pool.pool === 'default'),
               name: group[0].account ?? accountName(group[0], t),
               spare: false,
@@ -738,8 +806,8 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
                 ? <AccountRow key={`${group[0].app}/${group[0].pool}`} account={group[0]} perAccount={load.per_account_limit} onChanged={onChanged} />
                 : <AccountGroup key={`${group[0].app}/${group[0].account_key}`} group={group} perAccount={load.per_account_limit} onChanged={onChanged} />,
             })),
-            ...spare[index].map((account) => ({ usual: false, name: account.account, spare: true, row: <SpareRow key={`${entry.app}/tool/${account.key}`} app={entry.app} account={account} onChanged={onChanged} /> })),
-          ].sort((one, other) => Number(other.usual) - Number(one.usual) || one.name.localeCompare(other.name) || Number(one.spare) - Number(other.spare)).map((item) => item.row))}
+            ...spare[index].map((account) => ({ rank: RANK.normal as number, usual: false, name: account.account, spare: true, row: <SpareRow key={`${entry.app}/tool/${account.key}`} app={entry.app} account={account} onChanged={onChanged} /> })),
+          ].sort((one, other) => one.rank - other.rank || Number(other.usual) - Number(one.usual) || one.name.localeCompare(other.name) || Number(one.spare) - Number(other.spare)).map((item) => item.row))}
         </ul>
       )}
       {unused.length > 0 && <Unused items={unused} onChanged={onChanged} />}
@@ -838,12 +906,21 @@ export function RunningView() {
   const [filter, setFilter] = useState<RoleFilter>('all');
   const [now, setNow] = useState(Date.now());
   const busy = useRef(false);
+  // A look that was asked for while another was on its way: taken up as soon as that one is
+  // back, by whichever reader is current then. Without it the answer to something the
+  // operator just changed would wait for the next round.
+  const again = useRef(false);
+  const reader = useRef<() => void>(() => undefined);
   const [asked, setAsked] = useState(0);
 
   useEffect(() => {
     let alive = true;
     const read = () => {
-      if (busy.current || document.visibilityState === 'hidden') {
+      if (document.visibilityState === 'hidden') {
+        return;
+      }
+      if (busy.current) {
+        again.current = true;
         return;
       }
       busy.current = true;
@@ -857,13 +934,19 @@ export function RunningView() {
         }, () => alive && setFailed(true))
         .finally(() => {
           busy.current = false;
+          if (again.current) {
+            again.current = false;
+            reader.current();
+          }
         });
     };
+    reader.current = read;
     read();
     const timer = window.setInterval(read, REFRESH_MS);
     document.addEventListener('visibilitychange', read);
     return () => {
       alive = false;
+      reader.current = () => undefined;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', read);
     };

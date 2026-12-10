@@ -102,8 +102,31 @@ public:
     json use_digest(std::string_view conversation_id, std::int64_t digest_id);
 
     // Whether `session` (and, when known, its window) is the one to write the
-    // next digest: enough was said since the last one, and it wrote most of it.
+    // next digest: enough was said since the last one, and it wrote most of it
+    // among the writers that are still around (see digest_owed).
     bool digest_due(const Session& session, std::string_view conversation_id, const std::string* window_id);
+    bool digest_due(std::string_view session_id, std::string_view conversation_id, const std::string* window_id);
+
+    // A window counts as around for this long after it was last seen.
+    static constexpr std::int64_t kDigestOwnerSeconds = 1200;
+    // From this many messages on, the three writers that wrote most and are around are asked,
+    // not one of them.
+    static constexpr std::int64_t kDigestLateMessages = 120;
+    struct DigestOwner {
+        std::string session_id;
+        std::optional<std::string> window_id;
+        std::string name;
+    };
+    struct DigestOwed {
+        // Messages since the last digest.
+        std::int64_t behind = 0;
+        // Who is to write it: the writers since the last digest that wrote most and are still
+        // around (their window was seen lately and has the service on). Empty: none of the
+        // writers is around, and whoever reads the conversation and may write is asked.
+        std::vector<DigestOwner> owners;
+    };
+    /// Set when a digest is due (kDigestDueMessages since the last one).
+    std::optional<DigestOwed> digest_owed(std::string_view conversation_id);
     json list_all();
     json list_projects();
 

@@ -381,22 +381,50 @@ json Conversations::use_digest(std::string_view conversation_id, std::int64_t di
     });
 }
 
-bool Conversations::digest_due(const Session& session, std::string_view conversation_id, const std::string* window_id) {
+std::optional<Conversations::DigestOwed> Conversations::digest_owed(std::string_view conversation_id) {
     Statement row = database_.query("SELECT next_seq - 1, digest_seq FROM conversations WHERE conversation_id = ?",
                                     conversation_id);
     if (!row.step() || row.integer(0) - row.integer(1) < kDigestDueMessages) {
+        return std::nullopt;
+    }
+    DigestOwed owed;
+    owed.behind = row.integer(0) - row.integer(1);
+    // Not each member writes it. It falls to the one that wrote most since the last digest and
+    // can still be told: a window that left (or a session that is closed) would never write it,
+    // and the conversation would stay without one. When it is late, to the three that wrote most.
+    const std::size_t wanted = owed.behind >= kDigestLateMessages ? 3 : 1;
+    Statement writers = database_.query(
+        "SELECT m.sender_session_id, m.author_window_id, COALESCE(w.name, s.label) FROM messages m "
+        "JOIN agent_sessions s ON s.session_id = m.sender_session_id AND s.status = 'active' "
+        "LEFT JOIN windows w ON w.window_id = m.author_window_id "
+        "WHERE m.conversation_id = ?1 AND m.seq > ?2 AND m.sender_session_id IS NOT NULL "
+        // A writer whose window is not known is its session: any of its windows will do.
+        "AND (m.author_window_id IS NULL OR (w.seen_at >= ?3 AND w.off_at IS NULL)) "
+        "GROUP BY m.sender_session_id, m.author_window_id ORDER BY COUNT(*) DESC, MAX(m.seq) DESC LIMIT ?4",
+        conversation_id, row.integer(1), to_rfc3339(clock_() - std::chrono::seconds(kDigestOwnerSeconds)),
+        static_cast<std::int64_t>(wanted));
+    while (writers.step()) {
+        owed.owners.push_back({writers.text(0), writers.optional_text(1), writers.text(2)});
+    }
+    return owed;
+}
+
+bool Conversations::digest_due(const Session& session, std::string_view conversation_id, const std::string* window_id) {
+    return digest_due(session.session_id, conversation_id, window_id);
+}
+
+bool Conversations::digest_due(std::string_view session_id, std::string_view conversation_id, const std::string* window_id) {
+    const auto owed = digest_owed(conversation_id);
+    if (!owed) {
         return false;
     }
-    // One member writes it, not each of them: the one that wrote most since the last digest.
-    Statement top = database_.query(
-        "SELECT sender_session_id, author_window_id FROM messages WHERE conversation_id = ? AND seq > ? "
-        "AND sender_session_id IS NOT NULL GROUP BY sender_session_id, author_window_id ORDER BY COUNT(*) DESC LIMIT 1",
-        conversation_id, row.integer(1));
-    if (!top.step() || top.text(0) != session.session_id) {
-        return false;
+    // Nobody who wrote it is around: whoever reads it now is the one that can.
+    if (owed->owners.empty()) {
+        return true;
     }
-    const auto author = top.optional_text(1);
-    return !author || window_id == nullptr || *author == *window_id;
+    return std::ranges::any_of(owed->owners, [&](const DigestOwner& owner) {
+        return owner.session_id == session_id && (!owner.window_id || window_id == nullptr || *owner.window_id == *window_id);
+    });
 }
 
 json Conversations::update(std::string_view conversation_id, const json& args) {
@@ -491,6 +519,7 @@ std::int64_t Conversations::delete_messages(std::string_view conversation_id, co
     run("DELETE FROM artifact_refs WHERE message_id IN (" + chosen + ")");
     run("DELETE FROM message_recipients WHERE message_id IN (" + chosen + ")");
     run("DELETE FROM message_windows WHERE message_id IN (" + chosen + ")");
+    run("DELETE FROM message_answers WHERE message_id IN (" + chosen + ") OR answer_message_id IN (" + chosen + ")");
     // What stays may point at what goes: a later reply, or a copy forwarded into another conversation.
     run("UPDATE messages SET reply_to_message_id = NULL WHERE reply_to_message_id IN (" + chosen + ")");
     run("UPDATE messages SET forwarded_from = NULL WHERE forwarded_from IN (" + chosen + ")");
@@ -721,6 +750,16 @@ json Conversations::conversation_row(std::string_view conversation_id) {
     // What a reader that is behind gets in place of the history, and how many messages
     // compacting kept in front of readers or took out of what is read into a context.
     view["digest"] = digest(conversation_id);
+    // A digest that is due: how far it is behind and whom the service asks for it.
+    if (const auto owed = digest_owed(conversation_id); owed && view.at("status") == "open") {
+        json owners = json::array();
+        for (const auto& owner : owed->owners) {
+            owners.push_back(owner.name);
+        }
+        view["digest_owed"] = {{"behind", owed->behind}, {"asked", std::move(owners)}};
+    } else {
+        view["digest_owed"] = nullptr;
+    }
     Statement compacted = database_.query(
         "SELECT COALESCE(SUM(context = 1), 0), COALESCE(SUM(context = -1), 0), COALESCE(SUM(context = -2), 0) "
         "FROM messages WHERE conversation_id = ?",

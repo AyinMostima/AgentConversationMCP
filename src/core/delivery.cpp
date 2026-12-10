@@ -1,5 +1,7 @@
 #include "delivery.hpp"
 
+#include "conversation.hpp"
+
 #include "settings.hpp"
 
 #include <algorithm>
@@ -75,21 +77,35 @@ std::vector<Delivery::Pending> Delivery::pending(std::string_view session_id, st
         // What a digest of the conversation covers is not listed message by message any
         // more, unless compacting kept it; what compacting dropped is not listed at all.
         "AND m.context >= 0 AND (m.seq > c.digest_seq OR m.context = 1) "
-        // A direct conversation belongs to the windows of this session that write in it:
-        // the others are not shown its traffic. When none of them can be told (nobody of
+        // A quiet lobby (the operator's choice): what a session says to everybody there goes in
+        // front of the conversations that chose a name for themselves (the ones that took on a
+        // stream of work), not of every conversation. check_in has it for all of them.
+        "AND (?6 = 0 OR c.kind <> 'lobby' OR m.sender_kind = 'operator' OR m.urgent = 1 OR m.directed = 1 "
+        " OR m.context = 1 OR EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id) "
+        " OR EXISTS (SELECT 1 FROM windows me WHERE me.window_id = ?2 AND me.name NOT GLOB "
+        "            (CASE WHEN me.client = '' THEN 'window' ELSE me.client END) || '-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]')) "
+        // A direct conversation and the channel of a task belong to the windows of this
+        // session that work in them: the ones that wrote there or were named there. The
+        // others are not shown their traffic. When none of them can be told (nobody of
         // this session wrote there from a known window), every window sees it.
-        "AND (c.kind <> 'direct' "
+        "AND (c.kind = 'lobby' "
         " OR EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id AND t.window_id = ?2) "
         " OR EXISTS (SELECT 1 FROM messages o WHERE o.conversation_id = m.conversation_id AND o.author_window_id = ?2) "
-        " OR NOT EXISTS (SELECT 1 FROM messages o JOIN windows ow ON ow.window_id = o.author_window_id "
-        "                WHERE o.conversation_id = m.conversation_id AND ow.session_id = ?1)) "
+        " OR (c.kind <> 'direct' AND EXISTS (SELECT 1 FROM message_windows t JOIN messages o ON o.message_id = t.message_id "
+        "     WHERE o.conversation_id = m.conversation_id AND t.window_id = ?2)) "
+        " OR (NOT EXISTS (SELECT 1 FROM messages o JOIN windows ow ON ow.window_id = o.author_window_id "
+        "                 WHERE o.conversation_id = m.conversation_id AND ow.session_id = ?1) "
+        "     AND (c.kind = 'direct' OR NOT EXISTS (SELECT 1 FROM message_windows t JOIN messages o ON o.message_id = "
+        "          t.message_id JOIN windows tw ON tw.window_id = t.window_id "
+        "          WHERE o.conversation_id = m.conversation_id AND tw.session_id = ?1)))) "
         // Not what an urgent route already put in front of this window (or is handing to
         // its client this moment): each such delivery covered the urgent messages of a range.
         "AND NOT (m.urgent = 1 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.window_id = ?2 "
         " AND d.route IN ('stop', 'watch', 'command', 'tool') AND d.status IN ('running', 'ok') AND d.stand_in = 0 "
         " AND d.from_rowid IS NOT NULL AND m.rowid > d.from_rowid AND m.rowid <= d.upto_rowid)) "
         "ORDER BY m.rowid LIMIT ?5",
-        session_id, window_id, floor, urgent_only, limit);
+        session_id, window_id, floor, urgent_only, limit,
+        static_cast<std::int64_t>(text_setting(database_, "quiet_lobby").value_or("0") == "1" ? 1 : 0));
     while (rows.step()) {
         std::string from;
         if (rows.text(5) == "operator") {
@@ -407,6 +423,51 @@ json Delivery::hook(const Session& session, const json& args) {
                 result["waiting"] = waiting.size();
                 if (!peek) {
                     database_.execute("UPDATE windows SET reminded_at = ? WHERE window_id = ?", now, window.window_id);
+                }
+            }
+        }
+        // A digest that is due and falls to this window: check_in says so, but a window that is
+        // handed its messages by this hook seldom calls that. So it is told here, at most every
+        // kDigestAskSeconds, until the digest is written.
+        if (!urgent_only && text_setting(database_, "agent_compact").value_or("1") == "1") {
+            Statement asked = database_.query("SELECT digest_asked_at FROM windows WHERE window_id = ?", window.window_id);
+            asked.step();
+            if (asked.optional_text(0).value_or("") <= to_rfc3339(moment - std::chrono::seconds(kDigestAskSeconds))) {
+                std::vector<std::tuple<std::string, std::string, std::string, std::int64_t>> behind;
+                Statement late = database_.query(
+                    "SELECT c.conversation_id, c.kind, c.title, c.next_seq - 1 - c.digest_seq FROM conversations c "
+                    "JOIN conversation_members cm ON cm.conversation_id = c.conversation_id AND cm.session_id = ? "
+                    "AND cm.removed_at IS NULL AND cm.can_write = 1 "
+                    "WHERE c.status = 'open' AND c.next_seq - 1 - c.digest_seq >= ? ORDER BY 4 DESC LIMIT 4",
+                    session.session_id, Conversations::kDigestDueMessages);
+                while (late.step()) {
+                    behind.emplace_back(late.text(0), late.text(1), late.text(2), late.integer(3));
+                }
+                Conversations conversations(database_, events_, clock_);
+                std::string block;
+                for (const auto& [conversation, kind, title, count] : behind) {
+                    if (!conversations.digest_due(session.session_id, conversation, &window.window_id)) {
+                        continue;
+                    }
+                    const std::string where = kind == "lobby"    ? std::string("The lobby")
+                                              : kind == "direct" ? std::string("A direct conversation of yours")
+                                                                 : std::format("\"{}\"", title);
+                    block += std::format("{}\n- {} ({}): {} messages since its last digest.", block.empty() ? "" : "", where,
+                                         conversation, count);
+                }
+                if (!block.empty()) {
+                    block = "[ACM] A digest is due and it falls to this conversation, which wrote most there of those that "
+                            "are still around. Write it now, before other work with the acm tools: one call of "
+                            "compact_conversation with the conversation_id and a summary of what still holds (decisions, "
+                            "where the work stands, what is open and who has it), with drop for what is noise and resolve "
+                            "for what is dealt with. Until it is written every reader pays for the backlog." +
+                            block;
+                    const std::string rest = result.at("text").get<std::string>();
+                    result["text"] = rest.empty() ? block : block + "\n\n" + rest;
+                    result["digest_due"] = true;
+                    if (!peek) {
+                        database_.execute("UPDATE windows SET digest_asked_at = ? WHERE window_id = ?", now, window.window_id);
+                    }
                 }
             }
         }

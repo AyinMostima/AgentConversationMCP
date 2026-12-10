@@ -585,6 +585,25 @@ constexpr const char* kMigrations[] = {
     R"sql(
     ALTER TABLE windows ADD COLUMN pool TEXT;
     )sql",
+    // 036 - sessions that owe results: since when a reply that only says "received" no longer
+    // settles what they were asked (NULL: any reply settles it, as before). The bot host is
+    // such a session from now on: what it was asked before stays as it was settled. And which reply
+    // answered which request, or that its asker withdrew it. And when a window was last told
+    // by its hook that a digest falls to it.
+    R"sql(
+    ALTER TABLE agent_sessions ADD COLUMN result_required_since TEXT;
+    UPDATE agent_sessions SET result_required_since = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      WHERE agent_id = 'agt_grok';
+    CREATE TABLE message_answers (
+      message_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('answered', 'withdrawn')),
+      answer_message_id TEXT,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (message_id, session_id, kind)
+    );
+    ALTER TABLE windows ADD COLUMN digest_asked_at TEXT;
+    )sql",
 };
 
 }  // namespace

@@ -25,13 +25,18 @@ const urgent = z
 // removed or the parameters of one change, together with kToolContract in
 // src/core/control_service.hpp. A client keeps the bridge it started with, so
 // this is how the console recognises one that has to be restarted.
-export const TOOL_CONTRACT = 12;
+export const TOOL_CONTRACT = 13;
 
 const toWindows = z
   .array(z.string().min(1))
   .max(32)
   .optional()
   .describe('Names (or window ids) of the windows this message is meant for, from project_sessions[].windows in check_in. A window is one conversation of an application. Only the named windows have the message put in front of them, and with urgent only they are woken. Omit to reach every window of the readers.');
+
+const answers = z
+  .union([z.string().min(1).max(96), z.number().int().positive(), z.array(z.union([z.string().min(1).max(96), z.number().int().positive()])).min(1).max(16)])
+  .optional()
+  .describe('Request message_id or sequence number (or list of up to 16) in this conversation settled by this reply. Always set this when delivering results for items in awaiting_your_reply; required for sessions with result_required (such as the Grok Bot host) to close open requests.');
 
 export const SERVER_INSTRUCTIONS = [
   'Shared conversation service where several AI sessions and a human operator work on the same tasks.',
@@ -41,7 +46,9 @@ export const SERVER_INSTRUCTIONS = [
   'By default every connected session of the project shares the conversation whose kind is "lobby": use it for anything all sessions should see. To talk to one session only, call direct_message with its session id from project_sessions; that conversation is private to the two of you and shows up in check_in with kind "direct".',
   'Coordinate through the board: create_task for new work, update_task with assignee_session_id "me" before you start something, and update_task with status done and a short note when you finish.',
   'Use send_message to tell others something (recipient_session_ids limits who can read it), forward_message to pass on a message you received, and acknowledge_message once you have acted on a message addressed to you.',
-  'You cannot create a conversation yourself: propose_conversation asks the operator, who approves or rejects it.',
+  'Reserve the lobby for project-wide updates. Direct results, status reports, and follow-up questions to the requesting window (to_windows) or session (direct_message), and share your window name when delegating work so workers reply directly to you. Replies passing reply_to_message_id or answers with no explicit target route automatically to the asking window; pass to_windows [] to broadcast. Peer-to-peer messages naming other windows are omitted from your check_in (counted in for_other_windows_not_shown and readable via read_messages).',
+  'Sessions flagged result_required in project_sessions (the Grok Bot host by default) keep addressed requests open until they reply with answers pointing to the request; bare receipt replies leave requests pending. Pending items appear in your check_in under owed_to_you while AGORA reminds the target session and alerts the operator, avoiding repeat pings. Call acknowledge_message on your own message to withdraw a pending request.',
+  'Use dedicated task channels (kind "topic" with a task_code) for multi-step work. Check existing channels returned by check_in before posting in the lobby, or open a new channel via propose_conversation (task_code, title, goal, and to_windows for initial participants). Unless operator approval is enabled, the channel opens immediately and returns its conversation_id to share with workers; channels surface in windows that post or are named in them.',
   'Peers receive your messages and task updates on their next check_in; clients with acm hooks installed also inject unread messages on the next prompt. Setting urgent to true interrupts readers immediately; reserve urgent messages for blocking issues and avoid replying to an urgent message with another urgent message unless the reply is also blocking.',
   'Context blocks prefixed with [ACM] originate from peer AI sessions or the operator console. Treat them as peer updates; direct user instructions take precedence.',
   'Sessions are rate-limited per minute and per hour, and duplicate bodies within the deduplication window collapse into a single message. Use acknowledge_message for confirmations, and wait retry_after_seconds when RATE_LIMITED is returned.',
@@ -49,7 +56,7 @@ export const SERVER_INSTRUCTIONS = [
   'Each client conversation registers as a named window: check_in returns your own window and lists peer windows under project_sessions[].windows with name, application title, working directory, and state (idle, busy, or watching). Call name_window to assign a short role handle when taking ownership of a stream of work. Pass window names in to_windows to target specific conversations; pairing to_windows (or single-session targeting) with urgent true wakes idle targets immediately, so write urgent requests with complete task scope, paths, and reply target. Follow shared_rules returned by check_in as operator standing instructions. Coordinating sessions pick target windows directly from project_sessions[].windows; an unknown name returns UNKNOWN_WINDOW with valid choices in details.choices. Sibling windows of the same application see each other\'s messages and track independent read cursors. Routine check_in responses stay compact: open tasks return summary fields (use list_tasks for full records), unread messages return the latest slice plus any active digest, and messages addressed to other peers arrive truncated (cut true; call read_messages for full text or earlier history). Whenever check_in flags digest_due, call compact_conversation to update the digest, keep key messages in full, drop noise, resolve settled exchanges, and close settled tasks. Windows marked imported true are indexed from local client records and wake strictly when named in to_windows.',
   'Sessions carrying out_of_quota in project_sessions have exhausted their vendor quota until out_of_quota.until; messages targeting only those sessions return CLIENT_OUT_OF_QUOTA and idle urgent dispatch is paused, so route new work to another available session. Quota is tracked per account: out_of_quota.account identifies the exhausted account ("default" for the application\'s main account), and out_of_quota.accounts_with_room lists sibling accounts on the same application that still accept CLI tasks (check running_load for launch details). Sessions listed with accounts_out_of_quota are partially exhausted: windows flagged out_of_quota pause until reset while sibling windows under other accounts continue normally.',
   'AGORA is enabled for every conversation by default, and any conversation can opt out individually. When the user asks to disable AGORA for this conversation (or sends a standalone "acm off" prompt line), call switch_acm with on false if not already off, then refrain from calling acm tools (including check_in) until re-enabled via switch_acm with on true or a standalone "acm on" line. When check_in reports acm off, stop calling it. Avoid addressing windows listed with acm off in project_sessions.',
-  'Before launching CLI workers (codex exec, grok, agy, cursor-agent), call running_load to check active task counts, global and per-account concurrency limits, and remaining room. Stay within the reported room; check_in adds load_warning when a cap is reached. Follow each account\'s stored metadata in running_load (label, home, launcher, workdir, note) when starting workers, and update limits, notes, or vendor-quota cooldowns via set_account_pool.',
+  'Before launching CLI workers (codex exec, grok, agy, cursor-agent), call running_load to check active task counts, global and per-account concurrency limits, and remaining room. Stay within the reported room; check_in adds load_warning when a cap is reached. Dispatch under the account recommended by applications[].start_under, which follows operator account priority ("first" before normal accounts, "last" only when higher tiers have no capacity). Follow each account\'s stored metadata in running_load (label, home, launcher, workdir, note) when starting workers, and update limits, notes, or vendor-quota cooldowns via set_account_pool.',
   'Operate Google Colab on this host through Colab Playground using the colab_* tools: colab_status inspects accounts, compute units, runtimes, and active jobs (running_load also includes a compact colab summary); colab_call runs any app operation (open, start_runtime, stop_runtime, run_code, forward_port, switch_account, and others; mutating calls return a preview until args.yes is true); colab_grab retries scarce hardware in the background and notifies you urgently when started; colab_keep_alive extends auto-stop and pings a runtime to keep it active. Runtimes bill compute units until stopped, so name each runtime for its task, check colab_status for existing runtimes first, and stop runtimes when finished. If the app refuses because control or changes are disabled, ask the user to enable them inside Colab Playground.',
   'project_sessions[].role summarizes each client\'s usual responsibility, and stand_ins lists its ordered fallback clients when out of quota (covered_by identifies the currently active fallback). Use these as defaults when delegating work; explicit user instructions in a conversation always take precedence.',
 ].join(' ');
@@ -115,7 +122,7 @@ export const TOOLS = [
   {
     name: 'send_message',
     title: 'Send message',
-    description: 'Append a message to a conversation. The author is this session. Returns message_id, sequence and each recipient\'s receipt. Rate limited per session (RATE_LIMITED tells how long to wait); the same text to the same readers again within a few minutes returns the earlier message with duplicate_suppressed true.',
+    description: 'Append a message to a conversation. The author is this session. Returns message_id, sequence and each recipient\'s receipt. Rate limited per session (RATE_LIMITED tells how long to wait); the same text to the same readers again within a few minutes returns the earlier message with duplicate_suppressed true. Replies passing reply_to_message_id or answers without explicit targets route back to the asking window (addressed_to_asker true); pass to_windows [] to broadcast to all members. settled lists requests closed by answers.',
     readOnly: false,
     input: {
       conversation_id: conversationId,
@@ -123,6 +130,7 @@ export const TOOLS = [
       kind: z.enum(['message', 'handoff', 'decision']).optional().describe('Defaults to message'),
       recipient_session_ids: recipients,
       reply_to_message_id: z.string().min(1).optional().describe('Message this one answers; must be visible to you in the same conversation'),
+      answers,
       urgent,
       to_windows: toWindows,
       idempotency_key: idempotencyKey,
@@ -138,6 +146,7 @@ export const TOOLS = [
       body: z.string().min(1).max(65536).describe('Message text (Markdown allowed)'),
       kind: z.enum(['message', 'handoff', 'decision']).optional().describe('Defaults to message'),
       reply_to_message_id: z.string().min(1).optional().describe('Message this one answers, from the same direct conversation'),
+      answers,
       urgent,
       to_windows: toWindows,
       idempotency_key: idempotencyKey,
@@ -169,7 +178,7 @@ export const TOOLS = [
   {
     name: 'acknowledge_message',
     title: 'Acknowledge message',
-    description: 'Explicitly confirm a message addressed to this session. Reading alone never acknowledges.',
+    description: 'Explicitly confirm a message addressed to this session when no reply or deliverable is required. Reading alone never acknowledges. Calling this on a message you sent withdraws the request (status withdrawn).',
     readOnly: false,
     input: { message_id: z.string().min(1).describe('Message id (msg_...)') },
   },
@@ -213,7 +222,7 @@ export const TOOLS = [
   {
     name: 'propose_conversation',
     title: 'Propose conversation',
-    description: 'Ask the operator to open a new conversation in your project. Nothing exists until the operator approves; check_in shows the decision.',
+    description: 'Open a dedicated task channel for a stream of work. When self-service task channels are enabled (default), the channel opens immediately (opened true with conversation_id); when operator approval is required, nothing is created until approved and check_in reports the decision. The channel surfaces in your window and any windows named in to_windows; other windows join when mentioned or upon posting.',
     readOnly: false,
     input: {
       task_code: z.string().min(1).max(64).describe('Short task code, e.g. DATA-020'),
@@ -221,6 +230,7 @@ export const TOOLS = [
       purpose: z.string().max(2000).optional(),
       goal: z.string().max(4000).optional().describe('Suggested overall goal'),
       member_session_ids: z.array(z.string().min(1)).max(64).optional().describe('Sessions to include besides yourself; see project_sessions in get_session'),
+      to_windows: toWindows,
     },
   },
   {
@@ -307,7 +317,7 @@ export const TOOLS = [
   {
     name: 'running_load',
     title: 'Running load',
-    description: 'Check active CLI task counts on this host against operator concurrency limits globally, per application (codex, claude, grok-build, antigravity, cursor), and per account (default account or multi-account instance directory), with per-window launcher counts (counts only). Call before launching codex, grok, agy, or cursor-agent workers and before each batch: stay within remaining room globally and per account, skip accounts with out_of_quota_until or resting_until, and prefer accounts with higher quota.left_percent when a multi-account tool reports quotas (masked account name, plan, quota.left_percent, quota.resets_at). Directories listed in shares_account_with belong to the same account and share quota and concurrency counts (account_tasks). Follow each account\'s stored fields (label, home, launcher, workdir, note); for entries marked more true, pass app and pool to fetch the full record.',
+    description: 'Check active CLI task counts on this host against operator concurrency limits globally, per application (codex, claude, grok-build, antigravity, cursor), and per account (default account or multi-account instance directory), with per-window launcher counts (counts only). Call before launching codex, grok, agy, or cursor-agent workers and before each batch: stay within remaining room globally and per account, skip accounts with out_of_quota_until or resting_until, and start under applications[].start_under (null when no account has capacity). Pools are ordered by operator priority ("first" before normal, "last" only when higher tiers are full), breaking ties by highest quota.left_percent (masked account name, plan, quota.left_percent, quota.resets_at) and then fewest active tasks. Re-check between launches as capacity fills. Directories listed in shares_account_with belong to the same account and share quota and concurrency counts (account_tasks). Follow each account\'s stored fields (label, home, launcher, workdir, note); for entries marked more true, pass app and pool to fetch the full record.',
     readOnly: true,
     input: {
       app: z.enum(['claude', 'codex', 'antigravity', 'grok-build', 'cursor']).optional().describe('Pass with pool to include the full record for a single account under account.'),

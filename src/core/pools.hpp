@@ -12,6 +12,10 @@
 // switch changes by sessions off, sees who changed what last, and takes every
 // limit and rest away at once; what was written down about an account stays.
 //
+// The operator also says which accounts are used before the others: an account is
+// "first", as usual, or "last". Whoever dispatches is told the order, and for every
+// application the one account the next task starts under.
+//
 // Kept small on purpose, because every session that asks for the load reads it:
 // at most kMaxPools accounts are remembered and every text is one short line.
 #pragma once
@@ -58,6 +62,9 @@ public:
         // Taken out of use by the operator: nothing is started under it, and no session is
         // told about it. Only the operator sees it, and can take it back into use.
         bool off = false;
+        // The operator's order: "first" is used before the others, "last" only when no
+        // other has room; empty is as usual.
+        std::string priority;
         std::string changed_by;
         std::string changed_at;
 
@@ -77,7 +84,7 @@ public:
     // settings, so that it is listed when nothing runs under it. Costs a write only the first time.
     void seen(std::string_view app, std::string_view pool, std::string_view home);
 
-    // {app, pool?, limit?, rest_until?, label?, note?, home?, launcher?, workdir?, main_account?, off?, forget?}: only
+    // {app, pool?, limit?, rest_until?, label?, note?, home?, launcher?, workdir?, main_account?, off?, priority?, forget?}: only
     // what is named changes; null (or "") takes a value away. main_account is for the usual
     // account only: the key of the account it is among those a multi-account tool manages. `ceiling` is the highest limit
     // that may be given. Must be called inside the caller's open transaction.
@@ -138,6 +145,24 @@ public:
     json link_state();
     // "abcdef@example.com" as "abc...@example.com": enough to tell accounts apart.
     static std::string shortened(std::string_view name);
+
+    // The place of a priority in the order: 0 for "first", 1 as usual, 2 for "last".
+    static int rank_of(std::string_view priority);
+    // One account as the choice sees it.
+    struct Candidate {
+        int rank = 1;
+        // Whether it takes a task now: it has room, does not rest and is not out of quota.
+        bool room = false;
+        // Percent left of its vendor's quota, where a multi-account tool says so.
+        std::optional<std::int64_t> left;
+        // Tasks that run under it now (under its account, when folders share one).
+        std::int64_t tasks = 0;
+    };
+    // Which of them the next task starts under: among those with room the best place in
+    // the operator's order; within one place the most quota left (kUnknownLeft where it is
+    // not known), then the fewest tasks, then the one listed first. None when none has room.
+    static constexpr std::int64_t kUnknownLeft = 50;
+    static std::optional<std::size_t> next_of(const std::vector<Candidate>& candidates);
 
     static bool known_app(std::string_view app);
     // The record as it is told: only what is set.

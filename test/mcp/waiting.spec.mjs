@@ -63,6 +63,9 @@ describe('messages that wait for an answer', { concurrency: false }, () => {
     // This test sends many messages in a row; the flood limits have their own test.
     await service.admin('PUT', '/api/v1/settings', { message_rate_per_minute: 0, message_rate_per_hour: 0 });
     lobby = (await service.admin('GET', '/api/v1/bootstrap')).conversations.find((conversation) => conversation.kind === 'lobby').conversation_id;
+    // This test is about the common rule: any reply settles a message. The bot host is held
+    // to more than that by default (a result, see owed.spec.mjs), which is switched off here.
+    await service.admin('PUT', `/api/v1/sessions/${ids.grok}`, { result_required: false });
   });
 
   after(async () => {
@@ -242,11 +245,10 @@ describe('messages that wait for an answer', { concurrency: false }, () => {
     for (let index = 0; index < 20; index += 1) {
       await call('claude', 'send_message', { conversation_id: lobby, body: `Traffic after the specification ${index}.`, idempotency_key: `w${++key}` });
     }
-    // A reader it does not name gets to know that it is there, not its whole text.
+    // A reader it does not name is not handed it: what names other windows is theirs.
     const other = (await call('grok', 'check_in')).conversations.find((conversation) => conversation.kind === 'lobby');
-    const overview = other.kept_messages.find((message) => message.message_id === sent.message_id);
-    assert.equal(overview.cut, true);
-    assert.ok(overview.body.length < 700, String(overview.body.length));
+    assert.equal((other.kept_messages ?? []).some((message) => message.message_id === sent.message_id), false);
+    assert.equal(other.new_messages.some((message) => message.message_id === sent.message_id), false);
     // The window it names gets it whole.
     const named = (await tool(codex, 'thread-a', 'check_in')).conversations.find((conversation) => conversation.kind === 'lobby');
     assert.equal(named.kept_messages.find((message) => message.message_id === sent.message_id).body, long);

@@ -2,7 +2,7 @@
 // prefill target, optional ngrok remote access, and service restart control.
 import { useContext, useEffect, useRef, useState } from 'react';
 import type { ClientHook, ColabPlaygroundStatus, Companions as CompanionsState, RoleEntry } from './api';
-import { useConsole } from './App';
+import { ConfirmDialog, useConsole } from './App';
 import { ActionButton, AvatarContext, CLIENT_OF_PROVIDER, CopyButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, avatarSlot, formatTime, useBusy } from './format';
 import { useI18n, type LanguagePref, type Messages } from './i18n';
 
@@ -44,10 +44,12 @@ function IdentityRow({ provider, name, fallback, onRename }: { provider: string 
     setDraft(name);
   }, [name]);
   const [busy, track] = useBusy();
+  // The picture is on its way to the service: the face dims and takes no other until it is there.
+  const [uploading, trackUpload] = useBusy();
   const custom = avatars.custom[slot] !== undefined;
   return (
     <li className="identity-row">
-      <button type="button" className="identity-face" title={t.settings.avatarChange} aria-label={t.settings.avatarChangeAria(name === '' ? fallback : name)} onClick={() => picker.current?.click()}>
+      <button type="button" className={`identity-face ${uploading ? 'is-busy' : ''}`} disabled={uploading} aria-busy={uploading} title={t.settings.avatarChange} aria-label={t.settings.avatarChangeAria(name === '' ? fallback : name)} onClick={() => picker.current?.click()}>
         <ProviderMark provider={provider} />
       </button>
       <input
@@ -59,7 +61,7 @@ function IdentityRow({ provider, name, fallback, onRename }: { provider: string 
           const file = event.target.files?.[0];
           event.target.value = '';
           if (file !== undefined) {
-            void run(() => api.uploadAvatar(slot, file), t.settings.avatarChanged);
+            void trackUpload(run(() => api.uploadAvatar(slot, file), t.settings.avatarChanged));
           }
         }}
       />
@@ -73,7 +75,7 @@ function IdentityRow({ provider, name, fallback, onRename }: { provider: string 
         <input value={draft} maxLength={40} placeholder={fallback} aria-label={t.settings.nameAria(fallback)} spellCheck={false} onChange={(event) => setDraft(event.target.value)} />
         {draft.trim() !== name && <SubmitButton busy={busy} disabled={provider !== null && draft.trim() === ''}>{t.common.save}</SubmitButton>}
       </form>
-      <button type="button" className="btn btn-quiet btn-small" onClick={() => picker.current?.click()}>{t.settings.avatarChange}</button>
+      <button type="button" className={`btn btn-quiet btn-small ${uploading ? 'is-busy' : ''}`} disabled={uploading} aria-busy={uploading} onClick={() => picker.current?.click()}>{t.settings.avatarChange}</button>
       {custom && <ActionButton className="btn btn-quiet btn-small" onAction={() => run(() => api.removeAvatar(slot), t.settings.avatarRestored)}>{t.settings.avatarRestore}</ActionButton>}
     </li>
   );
@@ -228,6 +230,7 @@ function Roles() {
   const { api, data, run } = useConsole();
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const roles = data.roles;
   if (roles === undefined) {
     return null;
@@ -253,7 +256,16 @@ function Roles() {
           </ul>
           {roles.customized && (
             <div className="row-actions">
-              <ActionButton className="btn btn-quiet" onAction={() => run(() => api.restoreRoles(), t.settings.rolesRestored)}>{t.settings.rolesRestore}</ActionButton>
+              <button type="button" className="btn btn-quiet" onClick={() => setRestoring(true)}>{t.settings.rolesRestore}</button>
+              {restoring && (
+                <ConfirmDialog
+                  title={t.settings.rolesRestore}
+                  message={t.settings.rolesRestoreMessage}
+                  confirmLabel={t.settings.rolesRestore}
+                  onClose={() => setRestoring(false)}
+                  onConfirm={() => run(() => api.restoreRoles(), t.settings.rolesRestored).then(() => setRestoring(false))}
+                />
+              )}
             </div>
           )}
         </div>
@@ -263,6 +275,30 @@ function Roles() {
 }
 
 const COLAB_PLAYGROUND_DOWNLOAD = 'https://github.com/scarletkc/colab-playground/releases/latest';
+
+/** Where what sessions write goes: task channels they open themselves, and a lobby that is not pushed to everybody. */
+function Traffic() {
+  const { api, data, run } = useConsole();
+  const { t } = useI18n();
+  const rows = [
+    { key: 'agent_channels' as const, on: data.settings.agent_channels !== false, title: t.settings.channelsTitle, hint: t.settings.channelsHint, done: [t.settings.channelsOn, t.settings.channelsOff] },
+    { key: 'quiet_lobby' as const, on: data.settings.quiet_lobby === true, title: t.settings.quietTitle, hint: t.settings.quietHint, done: [t.settings.quietOn, t.settings.quietOff] },
+  ];
+  return (
+    <section className="setting setting-stack">
+      {rows.map((row, index) => (
+        <div className="setting-row" key={row.key}>
+          {index === 0 ? <Icon name="chat" size={18} /> : <span className="setting-gap" />}
+          <div>
+            <strong>{row.title}</strong>
+            <p>{row.hint}</p>
+          </div>
+          <Switch checked={row.on} label={row.title} onChange={(next) => run(() => api.setTraffic(row.key, next), next ? row.done[0] : row.done[1])} />
+        </div>
+      ))}
+    </section>
+  );
+}
 
 /** The desktop programs beside the service: whether each is started with it. */
 function Companions() {
@@ -471,6 +507,8 @@ function Account() {
   const { t } = useI18n();
   const account = data.account;
   const [open, setOpen] = useState(false);
+  // Asked first: every device has to sign in again, this one included.
+  const [signingOut, setSigningOut] = useState(false);
   const [username, setUsername] = useState(account?.username ?? '');
   const [password, setPassword] = useState('');
   const [repeat, setRepeat] = useState('');
@@ -546,13 +584,20 @@ function Account() {
           </label>
           <div className="row-actions">
             {account !== null && (
-              <ActionButton className="btn btn-quiet" onAction={() => run(() => api.signOut(true), t.settings.accountSignedOutAll)}>
-                {t.settings.accountSignOutAll}
-              </ActionButton>
+              <button type="button" className="btn btn-quiet" onClick={() => setSigningOut(true)}>{t.settings.accountSignOutAll}</button>
             )}
             <SubmitButton busy={busy} disabled={!ready}>{t.common.save}</SubmitButton>
           </div>
         </form>
+      )}
+      {signingOut && (
+        <ConfirmDialog
+          title={t.settings.accountSignOutAll}
+          message={t.settings.accountSignOutAllMessage}
+          confirmLabel={t.settings.accountSignOutAll}
+          onClose={() => setSigningOut(false)}
+          onConfirm={() => run(() => api.signOut(true), t.settings.accountSignedOutAll)}
+        />
       )}
     </section>
   );
@@ -930,6 +975,7 @@ export function SettingsView() {
           <GrokBot />
           <ColabPlayground />
           <Companions />
+          <Traffic />
           <RemoteAccess />
           <section className="setting">
             <Icon name="restart" size={18} />

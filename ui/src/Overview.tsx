@@ -3,7 +3,7 @@
 // console's tokens; every chart has a hover read-out and a table behind "...".
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { Stats } from './api';
-import { useConsole } from './App';
+import { LoadFailed, useConsole, type Failure } from './App';
 import { CLIENT_OF_PROVIDER, MoreButton, Segmented, clientDisplayName, formatTime } from './format';
 import { useI18n, type Messages } from './i18n';
 
@@ -278,16 +278,26 @@ export function OverviewView() {
   const { t } = useI18n();
   const [range, setRange] = useState<Range>('7');
   const [stats, setStats] = useState<Stats | null>(null);
+  const [failed, setFailed] = useState<Failure | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [who, setWho] = useState<'sessions' | 'windows'>('sessions');
   // Read again when something happened, at most every few seconds.
   const stamp = Math.floor(events.length / 10);
   useEffect(() => {
     let cancelled = false;
-    void api.stats(Number(range)).then((result) => !cancelled && setStats(result)).catch(() => undefined);
+    api.stats(Number(range)).then(
+      (result) => {
+        if (!cancelled) {
+          setStats(result);
+          setFailed(null);
+        }
+      },
+      (error: unknown) => !cancelled && setFailed({ error }),
+    );
     return () => {
       cancelled = true;
     };
-  }, [api, range, stamp]);
+  }, [api, range, stamp, attempt]);
 
   const handed = stats === null ? 0 : stats.deliveries.ok + stats.deliveries.failed;
   const out = Object.entries(data.client_limits ?? {});
@@ -318,8 +328,9 @@ export function OverviewView() {
             ))}
           </div>
         )}
+        {failed !== null && <LoadFailed failure={failed} onRetry={() => setAttempt((count) => count + 1)} />}
         {stats === null ? (
-          <p className="muted">{t.overview.loading}</p>
+          failed === null && <p className="muted">{t.overview.loading}</p>
         ) : (
           <>
             <div className="viz-tiles">

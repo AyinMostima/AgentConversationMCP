@@ -38,6 +38,8 @@ export interface Session {
   linked: boolean;
   /** Not subject to the flood limits. */
   rate_exempt: boolean;
+  /** What it is asked stays open until it sends the result; "received" does not settle it. */
+  result_required?: boolean;
   /** When it last asked for bot requests; null when it never listened. */
   host_seen_at: string | null;
   /** How many tools its bridge offered when it last started; null when it has not said. */
@@ -87,6 +89,8 @@ export interface Conversation {
   kind: 'topic' | 'lobby' | 'direct';
   /** What a reader that is behind gets in place of the history. */
   digest: { text: string; upto_seq: number; written_at: string; by: string } | null;
+  /** Set when a digest is due: how many messages it is behind, and which windows were asked for it. */
+  digest_owed?: { behind: number; asked: string[] } | null;
   /** How many messages compacting kept in front of readers, or took out of what is read into a context. */
   context_counts: { kept: number; dropped: number; resolved: number };
   members: Member[];
@@ -412,7 +416,7 @@ export interface RunningLoad {
   /** Whether sessions may tune and describe single accounts, and whether any has a limit of its own or rests. */
   accounts_adjustable: boolean;
   accounts_adjusted: boolean;
-  applications: { app: string; tasks: number; conversations: number; terminals: number; possibly_stalled: number; out_of_quota_until: string | null; accounts_out_of_quota?: number; pools: RunningPool[]; tool_accounts?: ToolAccount[]; main_account?: string | null }[];
+  applications: { app: string; tasks: number; conversations: number; terminals: number; possibly_stalled: number; out_of_quota_until: string | null; accounts_out_of_quota?: number; pools: RunningPool[]; start_under?: string | null; tool_accounts?: ToolAccount[]; main_account?: string | null }[];
   started_by: { window: string; tasks: number }[];
   advice: string;
   /** Where the names and quotas of single accounts come from (a multi-account tool on this computer); null when none is linked. */
@@ -529,6 +533,8 @@ export interface RunningPool {
   account_key?: string;
   /** Switched off by the operator: it gets no task, and no session is told about it. */
   off?: boolean;
+  /** The operator's order: used before the others, or only when no other has room. Left out when as usual. */
+  priority?: 'first' | 'last';
   /** Other folders that run under the same account, and the tasks of all of them together. */
   shares_account_with?: string[];
   account_tasks?: number;
@@ -558,6 +564,8 @@ export interface AccountPoolChange {
   main_account?: string | null;
   /** true takes the account out of use; false takes it back. */
   off?: boolean;
+  /** Its place in the order accounts are used in. */
+  priority?: 'first' | 'normal' | 'last';
   /** Instead of pool, with off: an account of the multi-account tool as a whole, by the tool's key of it. */
   account_key?: string;
   forget?: boolean;
@@ -585,6 +593,15 @@ export interface ColabPlaygroundStatus {
   opened?: boolean;
 }
 
+/** What one session owes: requests addressed to it that have no result yet, oldest first. */
+export interface OwedResults {
+  session_id: string;
+  count: number;
+  more: boolean;
+  oldest_at: string;
+  requests: { message_id: string; conversation_id: string; sequence: number; sent_at: string; from: string; state: 'silent' | 'holding'; excerpt: string }[];
+}
+
 export interface Bootstrap {
   projects: Project[];
   agents: Agent[];
@@ -595,7 +612,9 @@ export interface Bootstrap {
   conversations: Conversation[];
   sessions: Session[];
   proposals: Proposal[];
-  settings: { open_mode: boolean; message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number; shared_rules: string; shared_rules_at: string; avatars_enabled: boolean; operator_name: string; alerts_enabled: boolean; grok_bot_id: string; autostart_colab?: boolean; autostart_cockpit?: boolean };
+  settings: { open_mode: boolean; message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number; shared_rules: string; shared_rules_at: string; avatars_enabled: boolean; operator_name: string; alerts_enabled: boolean; grok_bot_id: string; autostart_colab?: boolean; autostart_cockpit?: boolean; quiet_lobby?: boolean; agent_channels?: boolean };
+  /** Sessions that owe results, with the oldest of what they were asked and have not delivered. */
+  owed_results?: OwedResults[];
   bot_requests: BotRequest[];
   wake_hooks: WakeHook[];
   client_hooks: ClientHook[];
@@ -750,6 +769,8 @@ export interface Api {
   setColabSessions(allowed: boolean): Promise<Bootstrap['settings']>;
   /** Whether a program beside the service is started with it, where it is installed. */
   setAutostart(program: 'colab' | 'cockpit', on: boolean): Promise<Bootstrap['settings']>;
+  setTraffic(key: 'quiet_lobby' | 'agent_channels', on: boolean): Promise<Bootstrap['settings']>;
+  setResultRequired(id: string, required: boolean): Promise<Session>;
   /** Which programs beside the service are installed and run. Asked of the gateway: only from its own machine. */
   companions(mcpUrl: string): Promise<Companions>;
   /** Ends a grab or a keep-alive. Asked of the gateway, so only from the machine the service runs on. */
@@ -800,6 +821,8 @@ export function createApi(token: string): Api {
     setAgentsAdjust: (allowed) => request('PUT', '/api/v1/settings', { parallel_agents_adjust: allowed }),
     setColabSessions: (allowed) => request('PUT', '/api/v1/settings', { colab_sessions: allowed }),
     setAutostart: (program, on) => request('PUT', '/api/v1/settings', { [`autostart_${program}`]: on }),
+    setTraffic: (key, on) => request('PUT', '/api/v1/settings', { [key]: on }),
+    setResultRequired: (id, required) => request('PUT', `/api/v1/sessions/${id}`, { result_required: required }),
     companions: async (mcpUrl) => {
       const response = await fetch(`${new URL(mcpUrl).origin}/connectors/companions`, { headers: { 'x-acm-admin-token': token } });
       const envelope = await response.json();

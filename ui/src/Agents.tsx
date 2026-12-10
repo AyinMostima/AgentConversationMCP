@@ -238,7 +238,7 @@ function WakeHookForm({ session }: { session: Session }) {
       <div className="row-actions">
         <SubmitButton busy={busy} disabled={url.trim() === '' || (hook === undefined && key.trim() === '')}>{t.common.save}</SubmitButton>
         {hook !== undefined && <ActionButton className="btn btn-sm" onAction={() => run(() => api.testWakeHook(session.session_id), t.agents.wakeTestToast)}>{t.agents.wakeTestBtn}</ActionButton>}
-        {hook !== undefined && <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.removeWakeHook(session.session_id), t.agents.wakeRemoved).then(() => setUrl(''))}>{t.common.remove}</ActionButton>}
+        {hook !== undefined && <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.removeWakeHook(session.session_id), t.agents.wakeRemoved).then((removed) => removed !== undefined && setUrl(''))}>{t.common.remove}</ActionButton>}
       </div>
     </form>
   );
@@ -296,6 +296,8 @@ function SessionRow({ session, agent, showLink }: { session: Session; agent: Age
   const windows = data.client_hooks.find((entry) => entry.session_id === session.session_id)?.windows ?? [];
   const status = t.sessionStatus[session.status];
   const closed = session.status === 'revoked' || session.status === 'expired';
+  // What it was asked and has not delivered (sessions that owe results only).
+  const owed = data.owed_results?.find((entry) => entry.session_id === session.session_id);
   return (
     <>
       <tr className={closed ? 'is-closed' : ''}>
@@ -305,7 +307,14 @@ function SessionRow({ session, agent, showLink }: { session: Session; agent: Age
             <span>{agent?.display_name ?? session.agent_id} · {session.label}</span>
           </div>
         </td>
-        <td><Pill tone={SESSION_TONE[session.status]}>{status.label}</Pill></td>
+        <td>
+          <Pill tone={SESSION_TONE[session.status]}>{status.label}</Pill>
+          {owed !== undefined && (
+            <button type="button" className="owed-pill" title={t.agents.owedTitle} onClick={() => setOpen(true)}>
+              {t.agents.owedPill(owed.count, owed.more)}
+            </button>
+          )}
+        </td>
         <td className="muted">{session.last_seen_at === null ? '—' : formatTime(session.last_seen_at, t.dateLocale)}</td>
         {showLink && (
           <td className="cell-switch">
@@ -351,7 +360,29 @@ function SessionRow({ session, agent, showLink }: { session: Session; agent: Age
                 </ul>
               </div>
             )}
+            {owed !== undefined && (
+              <div className="owed">
+                <strong>{t.agents.owedHeading(owed.count, owed.more)}</strong>
+                <ul>
+                  {owed.requests.map((request) => (
+                    <li key={request.message_id}>
+                      <span className="owed-meta">
+                        {request.from} · {formatTime(request.sent_at, t.dateLocale)} · {request.state === 'holding' ? t.agents.owedHolding : t.agents.owedSilent}
+                      </span>
+                      <span className="owed-text">{request.excerpt}</span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="muted small">{t.agents.owedHint}</p>
+              </div>
+            )}
             <div className="switch-rows">
+            {session.status === 'active' && (
+              <div className="switch-row" title={t.agents.resultRequiredTitle}>
+                <span>{t.agents.resultRequiredLabel}</span>
+                <Switch checked={session.result_required === true} label={t.agents.resultRequiredAria(session.label)} onChange={(next) => run(() => api.setResultRequired(session.session_id, next), next ? t.agents.resultRequiredOn(session.label) : t.agents.resultRequiredOff(session.label))} />
+              </div>
+            )}
             {session.status === 'active' && (
               <div className="switch-row" title={t.agents.rateExemptTitle}>
                 <span>{t.agents.rateExemptLabel}</span>

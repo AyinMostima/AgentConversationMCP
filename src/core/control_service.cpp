@@ -170,6 +170,10 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
         const json conversation = conversations_.direct(session, peer);
         json draft = args;
         draft.erase("to_session_id");
+        if (targets.empty()) {
+            // A reply there is for the window that asked, not for every window of that session.
+            targets = reply_windows(args, conversation.at("conversation_id").get<std::string>(), window);
+        }
         draft["conversation_id"] = conversation.at("conversation_id");
         return messages_.send(session, draft, window, std::move(targets));
     }
@@ -231,14 +235,72 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
         return board_.update_task(session, args);
     }
     if (tool == "propose_conversation") {
-        return conversations_.propose(session, args);
+        // The windows to bring in: their sessions become members, and the channel is theirs.
+        const std::vector<Window> invited = target_windows(session, args);
+        json draft = args;
+        if (draft.is_object()) {
+            draft.erase("to_windows");
+        }
+        if (!invited.empty()) {
+            json members = draft.contains("member_session_ids") && draft.at("member_session_ids").is_array()
+                               ? draft.at("member_session_ids")
+                               : json::array();
+            for (const auto& target : invited) {
+                if (std::ranges::find(members, json(target.session_id)) == members.end()) {
+                    members.push_back(target.session_id);
+                }
+            }
+            draft["member_session_ids"] = std::move(members);
+        }
+        json proposal = conversations_.propose(session, draft);
+        // Sessions open the channel of a task themselves, unless the operator wants to decide.
+        if (text_setting(database_, "agent_channels").value_or("1") == "1" && proposal.at("status") == "pending") {
+            proposal = conversations_.decide_proposal(proposal.at("proposal_id").get<std::string>(), true);
+            const std::string conversation_id = proposal.at("conversation_id").get<std::string>();
+            // The first message makes it the channel of the window that opened it and of the
+            // windows it names: its traffic is put in front of those (see Delivery::pending).
+            std::string note = std::format("Channel {} \"{}\" is open for this task. What concerns it is written here, not in the lobby.",
+                                           proposal.at("task_code").get<std::string>(), proposal.at("title").get<std::string>());
+            if (proposal.at("goal").is_string()) {
+                note += " Goal: " + proposal.at("goal").get<std::string>();
+            }
+            messages_.send(session,
+                           {{"conversation_id", conversation_id},
+                            {"body", note},
+                            {"idempotency_key", "open-" + proposal.at("proposal_id").get<std::string>()}},
+                           window, invited);
+            proposal["opened"] = true;
+            proposal["note"] = "The channel is open: write there with send_message and this conversation_id. Other "
+                               "windows join by being named in to_windows there, or by writing there.";
+        }
+        return proposal;
     }
     if (tool == "send_message") {
         std::vector<Window> targets = target_windows(session, args);
+        bool back = false;
+        if (targets.empty() && args.is_object() && args.contains("conversation_id") && args.at("conversation_id").is_string()) {
+            // A reply is for the window that asked: it does not go in front of everybody.
+            targets = reply_windows(args, args.at("conversation_id").get<std::string>(), window);
+            back = !targets.empty();
+        }
         refuse_out_of_quota(args.contains("recipient_session_ids") ? optional_string_list(args, "recipient_session_ids")
                                                                     : std::vector<std::string>(),
                             targets);
-        return messages_.send(session, args, window, std::move(targets));
+        json sent = messages_.send(session, args, window, std::move(targets));
+        if (back) {
+            // Said, so that a sender that meant everybody can say so (to_windows: []).
+            sent["addressed_to_asker"] = true;
+        }
+        // Said to everybody in the lobby: where it belongs when it is not for everybody.
+        if (sent.at("to_windows").empty() && !sent.value("directed", false) && !sent.value("urgent", false) &&
+            database_.query("SELECT 1 FROM conversations WHERE conversation_id = ? AND kind = 'lobby'",
+                            sent.at("conversation_id").get<std::string>())
+                .step()) {
+            sent["lobby_note"] = "This went to every session of the project. Work on one task belongs in that task's "
+                                 "channel (list_conversations shows them; propose_conversation opens one), and a report "
+                                 "or question for one conversation goes to its window (to_windows).";
+        }
+        return sent;
     }
     if (tool == "get_inbox") {
         return messages_.inbox(session, args);
@@ -269,6 +331,38 @@ json ControlService::hook(std::string_view token, const json& args) {
     return delivery_.hook(identity_.authenticate(token), args);
 }
 
+json ControlService::owed_results() {
+    json owed = json::array();
+    for (const auto& entry : identity_.list_sessions()) {
+        if (entry.value("status", std::string()) != "active" || !entry.value("result_required", false)) {
+            continue;
+        }
+        const std::string session_id = entry.at("session_id").get<std::string>();
+        // Newest first. Without a window: what names a window is that window's.
+        std::vector<std::string> ids = windows_.waiting_ids(session_id, "", kOwedCounted + 1);
+        if (ids.empty()) {
+            continue;
+        }
+        const bool more = static_cast<std::int64_t>(ids.size()) > kOwedCounted;
+        if (more) {
+            ids.pop_back();
+        }
+        const std::size_t count = ids.size();
+        // The ones that wait longest say most about what is stuck.
+        const std::vector<std::string> oldest(ids.end() - static_cast<std::ptrdiff_t>(std::min(count, kOwedShown)), ids.end());
+        json requests = messages_.owed_by(session_id, oldest);
+        if (requests.empty()) {
+            continue;
+        }
+        owed.push_back({{"session_id", session_id},
+                        {"count", count},
+                        {"more", more},
+                        {"oldest_at", requests.front().at("sent_at")},
+                        {"requests", std::move(requests)}});
+    }
+    return owed;
+}
+
 json ControlService::admin(std::string_view operation, std::string_view target_id, const json& args) {
     const std::lock_guard lock(mutex_);
     if (operation == "bootstrap") {
@@ -285,6 +379,8 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 {"roles", roles_.view()},
                 {"bot_requests", bots_.admin_list()},
                 {"wake_hooks", wake_.list()},
+                // Sessions that owe results, and what they were asked and have not delivered.
+                {"owed_results", owed_results()},
                 {"client_hooks", delivery_.list()},
                 // Clients the gateway can start for an urgent message while they are idle.
                 {"dispatch_clients", delivery_.command_clients()},
@@ -409,7 +505,7 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         if (args.contains("colab_sessions") && !args.at("colab_sessions").is_boolean()) {
             fail("INVALID_ARGUMENT", "colab_sessions must be true or false");
         }
-        for (const char* field : {"autostart_colab", "autostart_cockpit"}) {
+        for (const char* field : {"autostart_colab", "autostart_cockpit", "quiet_lobby", "agent_channels"}) {
             if (args.contains(field) && !args.at(field).is_boolean()) {
                 fail("INVALID_ARGUMENT", std::format("{} must be true or false", field));
             }
@@ -472,7 +568,7 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                                      : store_text_setting(database_, "grok_bot_id", *grok_bot_id);
             }
             // Whether a program beside the service is started with it, where it is installed.
-            for (const char* field : {"autostart_colab", "autostart_cockpit"}) {
+            for (const char* field : {"autostart_colab", "autostart_cockpit", "quiet_lobby", "agent_channels"}) {
                 if (args.contains(field)) {
                     store_text_setting(database_, field, args.at(field).get<bool>() ? "1" : "0");
                     events_.append("settings.changed", {}, "autostart", {{field, args.at(field)}});
@@ -777,12 +873,16 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         return bots_.decide(target_id, operation == "approve_bot_request");
     }
     if (operation == "set_session") {
-        // {linked?, rate_exempt?, urgent_dispatch?}: at least one, each true or false.
+        // {linked?, rate_exempt?, urgent_dispatch?, result_required?}: at least one, each true or false.
         const bool has_linked = args.is_object() && args.contains("linked");
         const bool has_exempt = args.is_object() && args.contains("rate_exempt");
         const bool has_dispatch = args.is_object() && args.contains("urgent_dispatch");
-        if ((!has_linked && !has_exempt && !has_dispatch) || (has_linked && !args.at("linked").is_boolean())) {
+        const bool has_owes = args.is_object() && args.contains("result_required");
+        if ((!has_linked && !has_exempt && !has_dispatch && !has_owes) || (has_linked && !args.at("linked").is_boolean())) {
             fail("INVALID_ARGUMENT", "linked must be true or false");
+        }
+        if (has_owes && !args.at("result_required").is_boolean()) {
+            fail("INVALID_ARGUMENT", "result_required must be true or false");
         }
         if (has_exempt && !args.at("rate_exempt").is_boolean()) {
             fail("INVALID_ARGUMENT", "rate_exempt must be true or false");
@@ -796,6 +896,9 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         }
         if (has_dispatch) {
             session = identity_.set_urgent_dispatch(target_id, args.at("urgent_dispatch").get<bool>());
+        }
+        if (has_owes) {
+            session = identity_.set_result_required(target_id, args.at("result_required").get<bool>());
         }
         if (has_linked) {
             const bool linked = args.at("linked").get<bool>();
@@ -858,6 +961,39 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         return {{"artifacts", progress_.list_artifacts(target_id)}};
     }
     fail("UNKNOWN_OPERATION", std::format("operator operation {} is not available", operation));
+}
+
+std::vector<Window> ControlService::reply_windows(const json& args, std::string_view conversation_id,
+                                                  const Window* window) {
+    if (!args.is_object() || args.contains("to_windows") || args.contains("recipient_session_ids") ||
+        (args.contains("urgent") && args.at("urgent") == json(true))) {
+        return {};
+    }
+    std::vector<std::string> refs;
+    if (args.contains("reply_to_message_id") && args.at("reply_to_message_id").is_string()) {
+        refs.push_back(args.at("reply_to_message_id").get<std::string>());
+    }
+    if (args.contains("answers")) {
+        const json& answers = args.at("answers");
+        const auto one = [&](const json& value) {
+            if (value.is_string()) {
+                refs.push_back(value.get<std::string>());
+            } else if (value.is_number_integer()) {
+                refs.push_back(std::to_string(value.get<std::int64_t>()));
+            }
+        };
+        if (answers.is_array()) {
+            for (const auto& value : answers) {
+                one(value);
+            }
+        } else {
+            one(answers);
+        }
+    }
+    if (refs.empty() || refs.size() > 16) {
+        return {};
+    }
+    return windows_.authors(conversation_id, refs, window != nullptr ? window->window_id : std::string());
 }
 
 std::vector<Window> ControlService::target_windows(const Session& session, const json& args) {
@@ -1288,10 +1424,17 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
             if (page.at("skipped_earlier").get<std::int64_t>() > 0) {
                 item["skipped_earlier"] = page.at("skipped_earlier");
             }
+            // What other windows said to each other there: not yours to read. read_messages has it.
+            if (page.at("for_other_windows").get<std::int64_t>() > 0) {
+                item["for_other_windows_not_shown"] = page.at("for_other_windows");
+            }
             // Much was said since the last digest and this caller wrote most of it: it is the one to summarize.
             const std::string* window_id = window != nullptr ? &window->window_id : nullptr;
             if (entry.at("can_write").get<bool>() && conversations_.digest_due(session, id, window_id)) {
                 item["digest_due"] = true;
+                if (const auto owed = conversations_.digest_owed(id)) {
+                    item["messages_since_digest"] = owed->behind;
+                }
             }
         }
         conversations.push_back(std::move(item));
@@ -1324,6 +1467,12 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
             }
         }
     }
+    // Whether this session owes results: then "received" settles nothing it was asked.
+    Statement strict = database_.query("SELECT result_required_since FROM agent_sessions WHERE session_id = ?",
+                                       session.session_id);
+    const bool owes_results = strict.step() && !strict.is_null(0);
+    // What this session asked of sessions that owe results and has no result for.
+    const json owed = only ? json{{"requests", json::array()}, {"more", false}} : messages_.owed_to(session, window);
     // Outcomes of bot requests this session made, and requests waiting for it as a bot host.
     const json bot_news = bots_.news(session);
     // Which model is at work here, as far as it is known. A client whose hooks do not say
@@ -1336,12 +1485,35 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
              waiting.empty()
                  ? json(nullptr)
                  : json{{"note",
-                         "Messages addressed to you (a direct message, a message for your session alone, or one "
-                         "that names your window) that you have not answered. Deal with these before anything else "
-                         "in this check-in. Each one is listed again with every check_in until you reply in the "
-                         "conversation it was sent in or, when no reply is needed, call acknowledge_message with its "
-                         "message_id."},
+                         owes_results
+                             ? "Requests addressed to you that still wait for their RESULT. Deal with these before "
+                               "anything else in this check-in. A reply that only says it was received or passed on "
+                               "does NOT settle a request here: it is listed again with every check_in until you "
+                               "write the result where it was asked, with answers set to its message_id or sequence "
+                               "number (several at once are fine). Do the work in this pass when you can instead of "
+                               "promising it. When you cannot deliver, say why and what is missing, also with "
+                               "answers: a clear refusal settles it, a promise does not. Call acknowledge_message "
+                               "only for a message that asks nothing of you."
+                             : "Messages addressed to you (a direct message, a message for your session alone, or one "
+                               "that names your window) that you have not answered. Deal with these before anything else "
+                               "in this check-in. Each one is listed again with every check_in until you reply in the "
+                               "conversation it was sent in or, when no reply is needed, call acknowledge_message with its "
+                               "message_id."},
                         {"messages", waiting}}},
+            // What this session asked of a session that owes results (the bot host) and has no result for.
+            {"owed_to_you",
+             owed.at("requests").empty()
+                 ? json(nullptr)
+                 : json{{"note",
+                         "What you asked of a session that owes results (for example the Grok Bot host) and have "
+                         "no result for yet. state silent: nothing came back. holding: it wrote there since, "
+                         "without saying that it answers this. closed_without_result: it acknowledged the request "
+                         "and delivers nothing; ask again more precisely or get it another way. The service keeps "
+                         "an open request in front of that session and tells the operator when it stays open, so "
+                         "do not send the same request again. When you no longer need one, call acknowledge_message "
+                         "with its message_id: that withdraws it."},
+                        {"requests", owed.at("requests")},
+                        {"more", owed.at("more")}}},
             // The conversation this call comes from: its name is how others address it (to_windows).
             {"window", window != nullptr ? json{{"window_id", window->window_id}, {"name", window->name}} : json(nullptr)},
             {"model", model ? json(*model) : json(nullptr)},
@@ -1563,6 +1735,9 @@ json ControlService::change_pool(const json& args, std::string_view by, bool by_
         if (args.contains("off")) {
             fail("INVALID_ARGUMENT", "whether an account is in use is the operator's to say");
         }
+        if (args.contains("priority")) {
+            fail("INVALID_ARGUMENT", "which accounts are used before the others is the operator's to say; running_load tells the order");
+        }
         // An account that is out of use is not a session's to write about, or to tune.
         if (args.contains("app") && args.at("app").is_string() &&
             pools_.is_off(args.at("app").get<std::string>(), args.contains("pool") && args.at("pool").is_string() ? args.at("pool").get<std::string>() : std::string())) {
@@ -1672,6 +1847,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     bool over = total_limit != 0 && tasks > total_limit;
     bool full = total_limit != 0 && tasks >= total_limit;
     bool some_out = false;
+    bool some_next = false;
     json listed = json::array();
     for (const auto& [app, tally] : applications) {
         struct Line {
@@ -1684,6 +1860,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             std::string out_until;
             // Taken out of use by the operator: told to nobody else, and takes no task.
             bool off = false;
+            // Its place in the operator's order: "first" 0, as usual 1, "last" 2.
+            int rank = 1;
         };
         std::vector<Line> lines;
         for (const auto& [pool, count] : tally.pools) {
@@ -1695,6 +1873,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             // Its own limit when it was given one, else the operator's number per account.
             line.limit = line.record != nullptr && line.record->limit ? *line.record->limit : pool_limit;
             line.off = line.record != nullptr && line.record->off;
+            line.rank = line.record != nullptr ? AccountPools::rank_of(line.record->priority) : 1;
             const std::string key = Delivery::limit_key(app, pool);
             if (limits.contains(key)) {
                 line.out_until = limits.at(key).value("until", std::string());
@@ -1711,6 +1890,11 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             }
             lines.push_back(std::move(line));
         }
+        // Told in the operator's order: what is used first stands first.
+        std::ranges::stable_sort(lines, {}, &Line::rank);
+        // What the next task could start under, and which pool each of them is.
+        std::vector<AccountPools::Candidate> candidates;
+        std::vector<std::string> candidate_pools;
         // Folders that run under the same account share its quota and its limit.
         struct Shared {
             std::int64_t tasks = 0;
@@ -1762,6 +1946,9 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 if (!line.record->label.empty()) {
                     entry["label"] = line.record->label;
                 }
+                if (!line.record->priority.empty()) {
+                    entry["priority"] = line.record->priority;
+                }
                 if (!line.record->changed_by.empty()) {
                     entry["changed_by"] = line.record->changed_by;
                     entry["changed_at"] = line.record->changed_at;
@@ -1779,6 +1966,12 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                           {"limit", line.limit == 0 ? json(nullptr) : json(line.limit)},
                           // An account that rests or is out of quota takes no task, whatever its limit.
                           {"room", resting || is_out ? json(0) : room(line.limit, counted)}};
+            if (line.rank != 1) {
+                entry["priority"] = line.record->priority;
+            }
+            candidates.push_back({line.rank, !full && !resting && !is_out && (line.limit == 0 || counted < line.limit),
+                                  line.link ? line.link->left : std::nullopt, counted});
+            candidate_pools.push_back(line.pool);
             if (is_out) {
                 entry["out_of_quota_until"] = line.out_until;
                 out += 1;
@@ -1847,7 +2040,11 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             }
             pools.push_back(std::move(entry));
         }
+        const std::optional<std::size_t> next = AccountPools::next_of(candidates);
+        some_next = some_next || (next.has_value() && candidates.size() > 1);
         listed.push_back({{"app", app},
+                          // The account the next task of this application starts under; null when none takes one now.
+                          {"start_under", next ? json(candidate_pools[*next]) : json(nullptr)},
                           {"tasks", tally.tasks},
                           {"conversations", tally.conversations},
                           {"terminals", tally.terminals},
@@ -1877,6 +2074,10 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                                         "and does not rest.";
     if (some_out) {
         advice += " An account listed with out_of_quota_until takes no task before then: start under one that has room.";
+    }
+    if (some_next) {
+        advice += " Start the next task of an application under the account its start_under names: that is the operator's "
+                  "order (priority \"first\" before the others, \"last\" only when no other has room), then the most quota left.";
     }
     const bool adjustable = settings.at("parallel_agents_adjust").get<bool>();
     json load = {{"tasks", {{"running", tasks}, {"limit", total_limit == 0 ? json(nullptr) : json(total_limit)}, {"room", room(total_limit, tasks)}}},
@@ -2043,6 +2244,12 @@ json ControlService::settings_view() {
             {"operator_name", text_setting(database_, "operator_name").value_or("")},
             // Whether sessions may compact conversations (digest, keep, drop) by themselves.
             {"agent_compact", text_setting(database_, "agent_compact").value_or("1") == "1"},
+            // Whether what a session says to everybody in the lobby is put in front of every
+            // conversation by its hook (off), or only of those that chose a name (on).
+            {"quiet_lobby", text_setting(database_, "quiet_lobby").value_or("0") == "1"},
+            // Whether a session opens the channel of a task by itself (on), or the operator decides
+            // each proposal (off).
+            {"agent_channels", text_setting(database_, "agent_channels").value_or("1") == "1"},
             {"grok_bot_id", text_setting(database_, "grok_bot_id").value_or("")},
             // How many command-line tasks may run at once: in all, and under one account. 0 is no limit.
             {"parallel_limit_total", std::stoll(text_setting(database_, "parallel_limit_total").value_or(std::to_string(kDefaultParallelTotal)))},

@@ -25,6 +25,11 @@
 //     arriving in a burst is announced once
 //   - some of the work arrived after the previous signal, or that signal is at
 //     least kRepeatSeconds old
+// A session that owes results (agent_sessions.result_required_since) is also
+// signalled while something it was asked has no result: for a request that
+// stayed open for kOwedAfterSeconds, whenever no signal went out for
+// kOwedRepeatSeconds, whether or not it read the request. Every signal says how
+// many are open ("owed_replies").
 // A signal that did not reach the other side at all (the network, not an
 // answer from it) is tried again on its own for as long as the work waits:
 // after kRetryBaseSeconds, then twice as long each time, up to kRepeatSeconds.
@@ -49,6 +54,19 @@ public:
     static constexpr std::int64_t kMinIntervalSeconds = 10;
     static constexpr std::int64_t kRepeatSeconds = 300;
     static constexpr std::int64_t kRetryBaseSeconds = 15;
+    // A session that owes results is signalled for a request that stayed open this long, and
+    // again this often while one stays open, also when it has read everything.
+    static constexpr std::int64_t kOwedAfterSeconds = 600;
+    static constexpr std::int64_t kOwedRepeatSeconds = 1800;
+    // Every signal starts a run of the session's client, which costs its user something. So
+    // the longer the oldest open request has waited, the further apart the signals are:
+    // after kOwedSlowAfterSeconds every kOwedSlowRepeatSeconds, after kOwedRareAfterSeconds
+    // every kOwedRareRepeatSeconds.
+    static constexpr std::int64_t kOwedSlowAfterSeconds = 2 * 3600;
+    static constexpr std::int64_t kOwedSlowRepeatSeconds = 2 * 3600;
+    static constexpr std::int64_t kOwedRareAfterSeconds = 12 * 3600;
+    static constexpr std::int64_t kOwedRareRepeatSeconds = 6 * 3600;
+    static constexpr std::int64_t kOwedWindowSeconds = 7 * 24 * 3600;
 
     WakeHooks(Database& database, EventLog& events, Clock clock)
         : database_(database), events_(events), clock_(std::move(clock)) {}

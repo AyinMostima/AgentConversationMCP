@@ -809,3 +809,287 @@ TEST_CASE("a conversation that switched the service off is shown nothing, not wo
     REQUIRE(f.windows.admin_switch(fresh.window_id, {{"acm", "on"}}).at("acm") == "on");
     REQUIRE(error_code([&] { f.windows.admin_switch(fresh.window_id, {{"acm", "perhaps"}}); }) == "INVALID_ARGUMENT");
 }
+
+TEST_CASE("a session that owes results is not done by saying that it got the request", "[window][owed]") {
+    Fixture f;
+    const acm::Session grok = f.join("grok");
+    const acm::Window lead = f.open(f.claude, "claude", "conv-lead");
+    REQUIRE(f.identity.set_result_required(grok.session_id, true).at("result_required") == true);
+    REQUIRE(f.identity.set_rate_exempt(f.codex.session_id, false).at("result_required") == false);
+    const std::string direct = f.conversations.direct(f.claude, grok.session_id).at("conversation_id");
+    int key = 0;
+    const auto write = [&](const acm::Session& from, const acm::Window* window, const std::string& where, json extra) {
+        extra["conversation_id"] = where;
+        extra["idempotency_key"] = "o-" + std::to_string(++key);
+        return f.messages.send(from, extra, window);
+    };
+    const auto open_for = [&](const acm::Session& session) { return f.windows.waiting_ids(session.session_id, "", 10); };
+
+    const json asked = write(f.claude, &lead, direct, {{"body", "list the sources for MX 11"}});
+    REQUIRE(open_for(grok).size() == 1);
+    json owed = f.messages.owed_to(f.claude, &lead);
+    REQUIRE(owed.at("requests").size() == 1);
+    REQUIRE(owed.at("requests").at(0).at("state") == "silent");
+    REQUIRE(owed.at("requests").at(0).at("to").at("session_id") == grok.session_id);
+
+    // "Received" is a message, not the result: the request stays open on both sides.
+    f.pass(120);
+    const json holding = write(grok, nullptr, direct, {{"body", "received, the list follows"}});
+    REQUIRE_FALSE(holding.contains("settled"));
+    REQUIRE(open_for(grok) == std::vector<std::string>{asked.at("message_id").get<std::string>()});
+    const json waiting = f.messages.waiting_view(grok, open_for(grok), nullptr);
+    REQUIRE(waiting.at(0).at("your_reply_at_sequence") == holding.at("sequence"));
+    REQUIRE(waiting.at(0).contains("still_owed"));
+    owed = f.messages.owed_to(f.claude, &lead);
+    REQUIRE(owed.at("requests").at(0).at("state") == "holding");
+    REQUIRE(owed.at("requests").at(0).at("their_last_sequence") == holding.at("sequence"));
+    REQUIRE(owed.at("requests").at(0).at("waited_minutes") == 2);
+    // Another window of the asker did not ask for it.
+    const acm::Window other = f.open(f.claude, "claude", "conv-other");
+    REQUIRE(f.messages.owed_to(f.claude, &other).at("requests").empty());
+    // Days later it is still owed.
+    f.pass(3 * 24 * 3600);
+    REQUIRE(open_for(grok).size() == 1);
+
+    // What it says it answers has to be there, and somebody else's.
+    REQUIRE(error_code([&] { write(grok, nullptr, direct, {{"body", "x"}, {"answers", 99}}); }) == "UNKNOWN_MESSAGE");
+    REQUIRE(error_code([&] { write(grok, nullptr, direct, {{"body", "x"}, {"answers", holding.at("message_id")}}); }) ==
+            "INVALID_ARGUMENT");
+    REQUIRE(error_code([&] { write(grok, nullptr, direct, {{"body", "x"}, {"answers", json::array({true})}}); }) ==
+            "INVALID_ARGUMENT");
+    // The result, saying which request it is for, settles it.
+    const json result = write(grok, nullptr, direct, {{"body", "the list: a, b, c"}, {"answers", asked.at("sequence")}});
+    REQUIRE(result.at("settled") ==
+            json::array({{{"message_id", asked.at("message_id")}, {"sequence", asked.at("sequence")}}}));
+    REQUIRE(open_for(grok).empty());
+    REQUIRE(f.messages.owed_to(f.claude, &lead).at("requests").empty());
+
+    // Acknowledged by the one who owes it: closed without a result, and the asker is told for a day.
+    const json second = write(f.claude, &lead, direct, {{"body", "and the MX 12 list"}});
+    f.messages.acknowledge(grok, {{"message_id", second.at("message_id")}});
+    REQUIRE(open_for(grok).empty());
+    owed = f.messages.owed_to(f.claude, &lead);
+    REQUIRE(owed.at("requests").size() == 1);
+    REQUIRE(owed.at("requests").at(0).at("state") == "closed_without_result");
+    f.pass(25 * 3600);
+    REQUIRE(f.messages.owed_to(f.claude, &lead).at("requests").empty());
+
+    // Withdrawn by the one who asked: nobody is asked for it any more.
+    const json third = write(f.claude, &lead, direct, {{"body", "the MX 13 list too"}});
+    REQUIRE(open_for(grok).size() == 1);
+    const json withdrawn = f.messages.acknowledge(f.claude, {{"message_id", third.at("message_id")}});
+    REQUIRE(withdrawn.at("status") == "withdrawn");
+    REQUIRE(withdrawn.at("already_withdrawn") == false);
+    REQUIRE(f.messages.acknowledge(f.claude, {{"message_id", third.at("message_id")}}).at("already_withdrawn") == true);
+    REQUIRE(open_for(grok).empty());
+    REQUIRE(f.messages.owed_to(f.claude, &lead).at("requests").empty());
+
+    // A request nobody settles is dropped after a week, not after a day.
+    write(f.claude, &lead, direct, {{"body", "one more"}});
+    f.pass(6 * 24 * 3600);
+    REQUIRE(open_for(grok).size() == 1);
+    f.pass(2 * 24 * 3600);
+    REQUIRE(open_for(grok).empty());
+
+    // Any other session is done by answering, as before; the operator can ask the same of it.
+    const std::string pair = f.conversations.direct(f.claude, f.codex.session_id).at("conversation_id");
+    write(f.claude, &lead, pair, {{"body", "review the patch"}});
+    REQUIRE(open_for(f.codex).size() == 1);
+    write(f.codex, nullptr, pair, {{"body", "on it"}});
+    REQUIRE(open_for(f.codex).empty());
+    // It counts from the moment it is switched on: what was settled before stays settled.
+    f.pass(60);
+    REQUIRE(f.identity.set_result_required(f.codex.session_id, true).at("result_required") == true);
+    REQUIRE(open_for(f.codex).empty());
+    f.pass(60);
+    const json review = write(f.claude, &lead, pair, {{"body", "review the second patch"}});
+    write(f.codex, nullptr, pair, {{"body", "on it again"}});
+    REQUIRE(open_for(f.codex).size() == 1);
+    REQUIRE(f.identity.set_result_required(f.codex.session_id, false).at("result_required") == false);
+    REQUIRE(open_for(f.codex).empty());
+    static_cast<void>(review);
+}
+
+TEST_CASE("what windows say to each other by name is not read by the others", "[window][private]") {
+    Fixture f;
+    const acm::Session grok = f.join("grok");
+    const acm::Window lead = f.open(f.claude, "claude", "conv-lead");
+    const acm::Window helper = f.open(f.claude, "claude", "conv-helper");
+    const acm::Window hy = f.open(f.codex, "codex", "thread-hy");
+    f.windows.rename(f.codex, hy, {{"name", "hy"}});
+
+    const json request = f.say(f.claude, &lead, "hy: start the G4 run", false, f.windows.lookup(f.codex.project_id, {"hy"}));
+    f.say(f.claude, &lead, "status round, everyone");
+    // The window it names reads it; so does nobody else, who is told how many there were.
+    const json hers = f.messages.unread(f.codex, f.lobby, 20, &hy);
+    REQUIRE(hers.at("messages").size() == 2);
+    REQUIRE(hers.at("for_other_windows") == 0);
+    const json sibling = f.messages.unread(f.claude, f.lobby, 20, &helper);
+    REQUIRE(sibling.at("messages").size() == 1);
+    REQUIRE(sibling.at("messages").at(0).at("body") == "status round, everyone");
+    REQUIRE(sibling.at("for_other_windows") == 1);
+    // A session without windows is never the one that is named.
+    const json bot = f.messages.unread(grok, f.lobby, 20, nullptr);
+    REQUIRE(bot.at("messages").size() == 1);
+    REQUIRE(bot.at("for_other_windows") == 1);
+
+    // A reply goes back to the window that wrote what it replies to, by id or by number.
+    const std::string asked_id = request.at("message_id");
+    std::vector<acm::Window> back = f.windows.authors(f.lobby, {asked_id}, hy.window_id);
+    REQUIRE(back.size() == 1);
+    REQUIRE(back.at(0).window_id == lead.window_id);
+    back = f.windows.authors(f.lobby, {std::to_string(request.at("sequence").get<std::int64_t>()), asked_id}, hy.window_id);
+    REQUIRE(back.size() == 1);
+    // Never to the caller itself, and not to a message that is not there.
+    REQUIRE(f.windows.authors(f.lobby, {asked_id}, lead.window_id).empty());
+    REQUIRE(f.windows.authors(f.lobby, {"msg_none", "999"}, hy.window_id).empty());
+}
+
+TEST_CASE("a quiet lobby goes in front of the conversations that chose a name", "[window][private]") {
+    Fixture f;
+    const acm::Window lead = f.open(f.claude, "claude", "conv-lead");
+    const acm::Window worker = f.open(f.codex, "codex", "thread-worker");
+    const acm::Window named = f.open(f.codex, "codex", "thread-named");
+    f.windows.rename(f.codex, named, {{"name", "reviewer"}});
+
+    // As it is by default: everybody is shown what is said to everybody.
+    f.say(f.claude, &lead, "job 1: READY_FOR_REVIEW");
+    REQUIRE(f.hook(f.codex, "codex", "thread-worker", "prompt").at("count") == 1);
+    REQUIRE(f.hook(f.codex, "codex", "thread-named", "prompt").at("count") == 1);
+
+    acm::store_text_setting(f.database, "quiet_lobby", "1");
+    f.say(f.claude, &lead, "job 2: READY_FOR_REVIEW");
+    REQUIRE(f.hook(f.codex, "codex", "thread-worker", "prompt").at("count") == 0);
+    REQUIRE(f.hook(f.codex, "codex", "thread-named", "prompt").at("count") == 1);
+    // What names a window, what is urgent and what the operator writes still reach it.
+    f.say(f.claude, &lead, "worker: rerun job 2", false, {worker});
+    REQUIRE(f.hook(f.codex, "codex", "thread-worker", "prompt").at("count") == 1);
+    f.say(f.claude, &lead, "the disk is full, stop writing", true);
+    REQUIRE(f.hook(f.codex, "codex", "thread-worker", "prompt").at("count") == 1);
+    f.messages.send_as_operator({{"conversation_id", f.lobby}, {"body", "from the console"}, {"idempotency_key", "op-1"}}, {});
+    REQUIRE(f.hook(f.codex, "codex", "thread-worker", "prompt").at("count") == 1);
+    // check_in still has what was said to everybody.
+    REQUIRE(f.messages.unread(f.codex, f.lobby, 20, &worker).at("messages").size() >= 4);
+}
+
+TEST_CASE("the digest falls to a writer that is still around, and its hook says so", "[window][compact]") {
+    Fixture f;
+    acm::set_message_limits(f.database, {.per_minute = 0, .per_hour = 0, .duplicate_window_seconds = 0, .urgent_per_hour = 0});
+    const acm::Window coordinator = f.open(f.claude, "claude", "conv-coord");
+    const acm::Window second = f.open(f.codex, "codex", "thread-second");
+    const acm::Window third = f.open(f.claude, "claude", "conv-third");
+    for (int i = 1; i <= 40; ++i) {
+        f.say(f.claude, &coordinator, "coordination note " + std::to_string(i));
+    }
+    for (int i = 1; i <= 20; ++i) {
+        f.say(f.codex, &second, "worker note " + std::to_string(i));
+    }
+    for (int i = 1; i <= 5; ++i) {
+        f.say(f.claude, &third, "side note " + std::to_string(i));
+    }
+    // The one that wrote most is asked, while it is around.
+    auto owed = f.conversations.digest_owed(f.lobby);
+    REQUIRE(owed.has_value());
+    REQUIRE(owed->behind == 65);
+    REQUIRE(owed->owners.size() == 1);
+    REQUIRE(owed->owners.at(0).window_id == std::optional<std::string>(coordinator.window_id));
+    REQUIRE(f.conversations.get(f.lobby).at("digest_owed").at("behind") == 65);
+    REQUIRE(f.conversations.get(f.lobby).at("digest_owed").at("asked") == json::array({coordinator.name}));
+    REQUIRE(f.conversations.digest_due(f.codex, f.lobby, &second.window_id) == false);
+
+    // Its hook says so, with what to call, and not again with the next prompt.
+    const json told = f.hook(f.claude, "claude", "conv-coord", "prompt");
+    REQUIRE(told.at("digest_due") == true);
+    REQUIRE(told.at("text").get<std::string>().contains("compact_conversation"));
+    REQUIRE(told.at("text").get<std::string>().contains(f.lobby));
+    REQUIRE(told.at("text").get<std::string>().contains("65 messages"));
+    REQUIRE_FALSE(f.hook(f.claude, "claude", "conv-coord", "prompt").contains("digest_due"));
+    REQUIRE_FALSE(f.hook(f.codex, "codex", "thread-second", "prompt").contains("digest_due"));
+
+    // It left without writing one: the next writer that is still seen is asked instead.
+    f.pass(acm::Conversations::kDigestOwnerSeconds + 60);
+    f.hook(f.codex, "codex", "thread-second", "stop");
+    owed = f.conversations.digest_owed(f.lobby);
+    REQUIRE(owed->owners.size() == 1);
+    REQUIRE(owed->owners.at(0).window_id == std::optional<std::string>(second.window_id));
+    REQUIRE(f.conversations.digest_due(f.claude, f.lobby, &coordinator.window_id) == false);
+    REQUIRE(f.hook(f.codex, "codex", "thread-second", "prompt").at("digest_due") == true);
+    // Asked again after a while, for as long as it is due.
+    f.pass(acm::Delivery::kDigestAskSeconds / 2);
+    REQUIRE_FALSE(f.hook(f.codex, "codex", "thread-second", "prompt").contains("digest_due"));
+    f.pass(acm::Delivery::kDigestAskSeconds / 2 + 60);
+    REQUIRE(f.hook(f.codex, "codex", "thread-second", "prompt").at("digest_due") == true);
+
+    // Nobody who wrote it is around: whoever reads it and may write is the one.
+    f.pass(acm::Conversations::kDigestOwnerSeconds + 60);
+    REQUIRE(f.conversations.digest_owed(f.lobby)->owners.empty());
+    REQUIRE(f.conversations.digest_due(f.claude, f.lobby, &third.window_id) == true);
+
+    // When it is late, the three that wrote most and are around are asked.
+    f.hook(f.claude, "claude", "conv-coord", "stop");
+    f.hook(f.codex, "codex", "thread-second", "stop");
+    f.hook(f.claude, "claude", "conv-third", "stop");
+    for (int i = 1; i <= 60; ++i) {
+        f.say(f.claude, &coordinator, "late note " + std::to_string(i));
+    }
+    owed = f.conversations.digest_owed(f.lobby);
+    REQUIRE(owed->behind == 125);
+    REQUIRE(owed->owners.size() == 3);
+    REQUIRE(f.conversations.digest_due(f.claude, f.lobby, &third.window_id) == true);
+
+    // Where agents may not compact, no window is asked to.
+    acm::store_text_setting(f.database, "agent_compact", "0");
+    f.pass(acm::Delivery::kDigestAskSeconds + 60);
+    REQUIRE_FALSE(f.hook(f.claude, "claude", "conv-coord", "prompt").contains("digest_due"));
+    acm::store_text_setting(f.database, "agent_compact", "1");
+    // Written: nobody is asked any more.
+    f.conversations.compact(&f.claude, {{"conversation_id", f.lobby}, {"summary", "what holds"}}, "coord");
+    REQUIRE_FALSE(f.conversations.digest_owed(f.lobby).has_value());
+    REQUIRE(f.conversations.get(f.lobby).at("digest_owed").is_null());
+    REQUIRE_FALSE(f.hook(f.claude, "claude", "conv-coord", "prompt").contains("digest_due"));
+}
+
+TEST_CASE("the channel of a task is put in front of the windows that work in it", "[window][channel]") {
+    Fixture f;
+    const acm::Window lead = f.open(f.claude, "claude", "conv-lead");
+    const acm::Window side = f.open(f.claude, "claude", "conv-side");
+    const acm::Window hy = f.open(f.codex, "codex", "thread-hy");
+    const acm::Window nbs = f.open(f.codex, "codex", "thread-nbs");
+    const std::string topic =
+        f.conversations.create_conversation({{"project_id", "prj_default"}, {"task_code", "ISO-4"}, {"title", "identity run"}})
+            .at("conversation_id");
+    f.conversations.set_members(topic, {{"expected_version", 1},
+                                        {"members",
+                                         {{{"session_id", f.claude.session_id}, {"can_read", true}, {"can_write", true}},
+                                          {{"session_id", f.codex.session_id}, {"can_read", true}, {"can_write", true}}}}});
+    int key = 0;
+    const auto write = [&](const acm::Session& from, const acm::Window& window, const std::string& body,
+                           std::vector<acm::Window> to = {}) {
+        return f.messages.send(from, {{"conversation_id", topic}, {"body", body}, {"idempotency_key", "c-" + std::to_string(++key)}},
+                               &window, std::move(to));
+    };
+    const auto shown = [&](const acm::Session& session, const std::string& client, const std::string& conversation) {
+        return f.hook(session, client, conversation, "prompt").at("count").get<int>();
+    };
+    // Opened by one window, naming the one it brings in: the channel is theirs.
+    write(f.claude, lead, "channel ISO-4 is open", {hy});
+    REQUIRE(shown(f.codex, "codex", "thread-hy") == 1);
+    REQUIRE(shown(f.codex, "codex", "thread-nbs") == 0);
+    // What is said there afterwards goes to the windows that are in it, not to their siblings.
+    write(f.claude, lead, "step 1 is done");
+    REQUIRE(shown(f.codex, "codex", "thread-hy") == 1);
+    REQUIRE(shown(f.codex, "codex", "thread-nbs") == 0);
+    write(f.codex, hy, "step 1 checked");
+    REQUIRE(shown(f.claude, "claude", "conv-lead") == 1);
+    REQUIRE(shown(f.claude, "claude", "conv-side") == 0);
+    // A window joins by writing there: from then on it is shown the channel, with what its
+    // sibling wrote since it last looked.
+    write(f.codex, nbs, "I take the review");
+    write(f.claude, lead, "step 2 is done");
+    REQUIRE(shown(f.codex, "codex", "thread-nbs") == 2);
+    REQUIRE(shown(f.codex, "codex", "thread-hy") == 2);
+    // The lobby stays everybody's.
+    f.say(f.claude, &lead, "for all of you");
+    REQUIRE(shown(f.codex, "codex", "thread-nbs") == 1);
+    REQUIRE(shown(f.claude, "claude", "conv-side") == 1);
+}

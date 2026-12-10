@@ -259,10 +259,16 @@ std::vector<std::string> Windows::waiting_ids(std::string_view session_id, std::
         "JOIN conversations c ON c.conversation_id = m.conversation_id AND c.status = 'open' "
         "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.session_id = ?1 "
         "WHERE cm.removed_at IS NULL AND cm.can_read = 1 "
-        "AND m.kind IN ('message', 'handoff', 'decision') AND m.context >= 0 AND m.created_at >= ?3 "
+        "AND m.kind IN ('message', 'handoff', 'decision') AND m.context >= 0 "
+        // What a session that owes results was asked since it does stays open for longer.
+        "AND m.created_at >= CASE WHEN m.created_at >= COALESCE((SELECT result_required_since FROM agent_sessions "
+        "                         WHERE session_id = ?1), '9999') THEN ?6 ELSE ?3 END "
         "AND m.created_at <= ?5 "
         "AND NOT EXISTS (SELECT 1 FROM message_recipients r WHERE r.message_id = m.message_id AND r.session_id = ?1 "
         "                AND r.acknowledged_at IS NOT NULL) "
+        // Answered by a message that says so, or withdrawn by the one who asked.
+        "AND NOT EXISTS (SELECT 1 FROM message_answers a WHERE a.message_id = m.message_id "
+        "                AND (a.session_id = ?1 OR a.kind = 'withdrawn')) "
         "AND ("
         // From another session: its direct conversation, or for this session alone, or naming this window.
         " (COALESCE(m.sender_session_id, '') <> ?1 AND ("
@@ -282,14 +288,17 @@ std::vector<std::string> Windows::waiting_ids(std::string_view session_id, std::
         "     AND EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id AND t.window_id = ?2))) "
         // Answered: this reader wrote there afterwards. Where a window is named, it is that
         // window that has to (or one that cannot be told apart from it).
-        "AND NOT EXISTS (SELECT 1 FROM messages o WHERE o.conversation_id = m.conversation_id AND o.seq > m.seq "
+        // For a session that owes results, writing there afterwards is not an answer yet.
+        "AND (m.created_at >= COALESCE((SELECT result_required_since FROM agent_sessions WHERE session_id = ?1), '9999') "
+        " OR NOT EXISTS (SELECT 1 FROM messages o WHERE o.conversation_id = m.conversation_id AND o.seq > m.seq "
         "                AND o.sender_session_id = ?1 "
         "                AND (NOT EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id) "
         "                     OR o.author_window_id = ?2 "
-        "                     OR (o.author_window_id IS NULL AND COALESCE(m.sender_session_id, '') <> ?1))) "
+        "                     OR (o.author_window_id IS NULL AND COALESCE(m.sender_session_id, '') <> ?1)))) "
         "ORDER BY m.rowid DESC LIMIT ?4",
         session_id, window_id, to_rfc3339(clock_() - std::chrono::seconds(kWaitingSeconds)), limit,
-        to_rfc3339(clock_() - std::chrono::seconds(waited_seconds)));
+        to_rfc3339(clock_() - std::chrono::seconds(waited_seconds)),
+        to_rfc3339(clock_() - std::chrono::seconds(kOwedSeconds)));
     std::vector<std::string> ids;
     while (rows.step()) {
         ids.push_back(rows.text(0));
@@ -496,6 +505,29 @@ std::vector<Window> Windows::lookup(std::string_view project_id, const std::vect
                              window.name, *off),
                  {{"window", window.name}, {"off_since", *off}});
         }
+        if (std::ranges::none_of(found, [&](const Window& entry) { return entry.window_id == window.window_id; })) {
+            found.push_back(window);
+        }
+    }
+    return found;
+}
+
+std::vector<Window> Windows::authors(std::string_view conversation_id, const std::vector<std::string>& refs,
+                                     std::string_view except) {
+    std::vector<Window> found;
+    const auto live_since = to_rfc3339(clock_() - std::chrono::seconds(kLiveSeconds));
+    for (const auto& ref : refs) {
+        const bool by_sequence = !ref.empty() && std::ranges::all_of(ref, [](char digit) { return digit >= '0' && digit <= '9'; });
+        Statement row = database_.query(
+            "SELECT w.window_id, w.session_id, w.name FROM messages m JOIN windows w ON w.window_id = m.author_window_id "
+            "JOIN agent_sessions s ON s.session_id = w.session_id AND s.status = 'active' "
+            "WHERE m.conversation_id = ?1 AND ((?2 = 1 AND m.seq = CAST(?3 AS INTEGER)) OR (?2 = 0 AND m.message_id = ?3)) "
+            "AND w.seen_at > ?4 AND w.addressable = 1 AND w.off_at IS NULL",
+            conversation_id, static_cast<std::int64_t>(by_sequence ? 1 : 0), ref, live_since);
+        if (!row.step() || row.text(0) == except) {
+            continue;
+        }
+        const Window window{row.text(0), row.text(1), row.text(2)};
         if (std::ranges::none_of(found, [&](const Window& entry) { return entry.window_id == window.window_id; })) {
             found.push_back(window);
         }

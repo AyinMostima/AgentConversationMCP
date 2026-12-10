@@ -42,6 +42,9 @@ function refusal(detail) {
   return `Unreachable for ${LOST_FOR_MS / 60000} minutes; retrying automatically (${(detail ?? 'unknown error').slice(0, 80)}). Check network or proxy settings.`;
 }
 
+// A result that is owed is worth the operator's attention after this long.
+const OWED_AFTER_MS = 60 * 60 * 1000;
+
 /**
  * Finds active route problems from a bootstrap snapshot.
  * Each problem carries a stable key for deduplication across polling rounds.
@@ -72,6 +75,21 @@ export function findProblems(state, now = Date.now()) {
     const delivery = (state.client_hooks ?? []).find((entry) => entry.session_id === session.session_id)?.last_urgent;
     if (session.urgent_dispatch && delivery?.route === 'command' && delivery.status === 'failed') {
       problems.push({ key: `dispatch-failed:${session.session_id}:${delivery.at}`, title: `AGORA: Urgent delivery failed for ${name(session)}`, text: `${delivery.detail ?? 'Unknown error'}. The message stays unread for the next turn.` });
+    }
+  }
+  // Results a session owes (see owed_results in the control service): said once the oldest
+  // request has been open for OWED_AFTER_MS. Keyed by that request, so that the same one is
+  // not announced again before the reminder period, and a newer one is.
+  for (const owed of state.owed_results ?? []) {
+    const session = state.sessions.find((entry) => entry.session_id === owed.session_id);
+    const oldest = owed.requests?.[0];
+    if (session !== undefined && oldest !== undefined && age(owed.oldest_at) > OWED_AFTER_MS) {
+      const hours = Math.floor(age(owed.oldest_at) / 3600000);
+      problems.push({
+        key: `owed:${owed.session_id}:${oldest.message_id}`,
+        title: `AGORA: ${name(session)} owes ${owed.count}${owed.more ? '+' : ''} result(s)`,
+        text: `The oldest request (from ${oldest.from}) has been open for ${hours >= 1 ? `${hours} h` : 'over an hour'}${oldest.state === 'holding' ? '; it was only acknowledged as received' : '; nothing came back'}. See Sessions in the console.`,
+      });
     }
   }
   for (const [client, mark] of Object.entries(state.client_limits ?? {})) {

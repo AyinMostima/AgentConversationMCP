@@ -35,7 +35,8 @@
 //
 // Shared options (see bridge.mjs): --client --label --project --identity-file
 // --data-dir --core-port --mcp-port --no-autostart
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createBridge, takeBridgeOptions } from './bridge.mjs';
 import { TOOLS } from './tools.mjs';
 
@@ -268,6 +269,45 @@ if (command === 'call') {
   }
   const deadline = Date.now() + timeout * 1000;
   let unfinished = [];
+  // Requests addressed to this session that still wait for their result, as check_in lists
+  // them: short, and with what settles each. They come with every pass, also an idle one.
+  const owedOf = (caught) => (caught.awaiting_your_reply?.messages ?? []).map((message) => ({
+    message_id: message.message_id,
+    conversation_id: message.conversation_id,
+    sequence: message.sequence,
+    in: message.in,
+    from: `${message.from?.display_name ?? 'operator'}${message.from?.window ? ` window "${message.from.window}"` : message.from?.label ? ` (${message.from.label})` : ''}`,
+    asked_at: message.created_at,
+    your_reply_at_sequence: message.your_reply_at_sequence,
+    body: message.body,
+    settle_with: message.why === 'it is a direct message to you' && message.from?.session_id
+      ? `call direct_message with to_session_id=${message.from.session_id}, the result as body, and answers=${message.sequence}`
+      : `call send_message with conversation_id=${message.conversation_id}, the result as body, and answers=${message.sequence}`,
+  }));
+  // An open request is work, but the same list is not handed out pass after pass: once
+  // every OWED_AGAIN_MS, so that a worker that cannot finish one does not spin on it.
+  const OWED_AGAIN_MS = 5 * 60 * 1000;
+  const owedFile = join(options.dataDir, `owed-told-${options.client ?? 'client'}.json`);
+  const toldBefore = () => {
+    try {
+      const told = JSON.parse(readFileSync(owedFile, 'utf8'));
+      return told !== null && typeof told === 'object' ? told : {};
+    } catch {
+      return {};
+    }
+  };
+  const owedIsNews = (owed) => {
+    const told = toldBefore();
+    const news = owed.some((entry) => !(Date.now() - Number(told[entry.message_id] ?? 0) < OWED_AGAIN_MS));
+    if (news) {
+      try {
+        writeFileSync(owedFile, JSON.stringify(Object.fromEntries(owed.map((entry) => [entry.message_id, Date.now()]))));
+      } catch {
+        // Without the note the list is merely handed out again with the next pass.
+      }
+    }
+    return news;
+  };
   for (;;) {
     // Taking requests is also what tells the others that this session hosts bots.
     const pulled = await run('bot_pull', { limit: 5 });
@@ -286,12 +326,16 @@ if (command === 'call') {
         body: message.body,
       })),
     }));
-    if (pulled.requests.length > 0 || conversations.length > 0 || caught.bot_results.length > 0) {
-      print({ ok: true, result: { event: 'work', requests: pulled.requests, unanswered_requests: unfinished, conversations, bot_results: caught.bot_results, you: { session_id: caught.session_id, label: caught.label } } });
+    const owed = owedOf(caught);
+    const owedNote = owed.length > 0 ? caught.awaiting_your_reply.note : undefined;
+    // Noted as told with every pass that hands the list out, whatever else that pass carries.
+    const owedNews = owed.length > 0 && owedIsNews(owed);
+    if (pulled.requests.length > 0 || conversations.length > 0 || caught.bot_results.length > 0 || owedNews) {
+      print({ ok: true, result: { event: 'work', requests: pulled.requests, unanswered_requests: unfinished, conversations, owed_replies: owed, owed_note: owedNote, bot_results: caught.bot_results, you: { session_id: caught.session_id, label: caught.label } } });
       break;
     }
     if (Date.now() + interval * 1000 > deadline) {
-      print({ ok: true, result: { event: 'idle', waited_seconds: timeout, unanswered_requests: unfinished } });
+      print({ ok: true, result: { event: 'idle', waited_seconds: timeout, unanswered_requests: unfinished, owed_replies: owed, owed_note: owedNote } });
       break;
     }
     await new Promise((done) => setTimeout(done, interval * 1000));

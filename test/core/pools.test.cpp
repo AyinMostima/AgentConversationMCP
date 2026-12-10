@@ -439,3 +439,48 @@ TEST_CASE("an account of a multi-account tool is taken out of use as a whole, wi
     REQUIRE(error_code([&] { f.pools.switch_account("codex", "", true, "operator"); }) == "INVALID_ARGUMENT");
     REQUIRE(error_code([&] { f.pools.switch_account("codex", "not a key", true, "operator"); }) == "INVALID_ARGUMENT");
 }
+
+TEST_CASE("the operator says which accounts are used before the others, and the next task follows that", "[pools]") {
+    Fixture f;
+    f.pools.seen("codex", "cli-a", "");
+    f.pools.seen("codex", "cli-b", "");
+    // Said by name; "normal" or null puts it back, and the view says nothing then.
+    auto pool = f.change({{"app", "codex"}, {"pool", "cli-b"}, {"priority", "first"}}, "operator");
+    REQUIRE(pool.priority == "first");
+    REQUIRE(acm::AccountPools::view_of(pool).at("priority") == "first");
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-a"}, {"priority", "last"}}, "operator").priority == "last");
+    REQUIRE(f.find("codex", "cli-a")->priority == "last");
+    REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"pool", "cli-a"}, {"priority", "highest"}}); }) == "INVALID_ARGUMENT");
+    REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"pool", "cli-a"}, {"priority", 1}}); }) == "INVALID_ARGUMENT");
+    // Another change leaves it, and so does putting limits and rests back.
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-b"}, {"limit", 2}}).priority == "first");
+    REQUIRE(f.change({{"app", "claude"}, {"priority", "last"}, {"limit", 3}}, "operator").priority == "last");
+    REQUIRE(f.database.transaction([&] { return f.pools.restore("operator"); }) == 2);
+    REQUIRE(f.find("codex", "cli-b")->priority == "first");
+    // The usual account stays on record for its place in the order alone.
+    REQUIRE(f.find("claude", "default")->priority == "last");
+    pool = f.change({{"app", "codex"}, {"pool", "cli-b"}, {"priority", "normal"}}, "operator");
+    REQUIRE(pool.priority.empty());
+    REQUIRE_FALSE(acm::AccountPools::view_of(pool).contains("priority"));
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-a"}, {"priority", nullptr}}, "operator").priority.empty());
+
+    using Candidate = acm::AccountPools::Candidate;
+    const auto next = [](const std::vector<Candidate>& candidates) { return acm::AccountPools::next_of(candidates); };
+    REQUIRE(acm::AccountPools::rank_of("first") == 0);
+    REQUIRE(acm::AccountPools::rank_of("") == 1);
+    REQUIRE(acm::AccountPools::rank_of("last") == 2);
+    // Nothing to start under when there is no account, or none has room.
+    REQUIRE_FALSE(next({}).has_value());
+    REQUIRE_FALSE(next({{0, false, 90, 0}, {1, false, std::nullopt, 0}}).has_value());
+    // The place in the order decides before anything else; "last" only when no other has room.
+    REQUIRE(next({{1, true, 95, 0}, {0, true, 5, 4}, {2, true, 100, 0}}) == 1);
+    REQUIRE(next({{1, true, 10, 3}, {0, false, 90, 0}, {2, true, 100, 0}}) == 0);
+    REQUIRE(next({{1, false, 10, 3}, {0, false, 90, 0}, {2, true, 100, 0}}) == 2);
+    // Within one place: the most quota left, an account nobody reads counted as half full ...
+    REQUIRE(next({{1, true, 20, 0}, {1, true, 70, 5}}) == 1);
+    REQUIRE(next({{1, true, 20, 0}, {1, true, std::nullopt, 5}}) == 1);
+    REQUIRE(next({{1, true, 80, 5}, {1, true, std::nullopt, 0}}) == 0);
+    // ... then the fewest tasks, then the one that is listed first.
+    REQUIRE(next({{1, true, 60, 2}, {1, true, 60, 1}}) == 1);
+    REQUIRE(next({{1, true, std::nullopt, 1}, {1, true, std::nullopt, 1}}) == 0);
+}

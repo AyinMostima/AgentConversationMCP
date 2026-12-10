@@ -1,8 +1,8 @@
 // Conversation goal editor and shared task board. Agents read and update the
 // same task board through MCP tools; this view gives the operator direct control.
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Conversation, Task, TaskStatus } from './api';
-import { Dialog, useConsole } from './App';
+import { Dialog, LoadFailed, useConsole, type Failure } from './App';
 import { MoreButton, Pill, SubmitButton, formatFullTime, useBusy } from './format';
 import { useI18n } from './i18n';
 
@@ -21,9 +21,30 @@ export function useTasks(conversation: Conversation | undefined) {
   const { api, events } = useConsole();
   const id = conversation?.conversation_id;
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState<Failure | null>(null);
+  // The conversation that is shown now: an answer that comes late for another one is dropped.
+  const shown = useRef(id);
+  shown.current = id;
   const reload = useCallback(async () => {
-    if (id !== undefined) {
-      setTasks((await api.tasks(id)).tasks);
+    if (id === undefined) {
+      return;
+    }
+    try {
+      const result = await api.tasks(id);
+      if (shown.current === id) {
+        setTasks(result.tasks);
+        setFailed(null);
+      }
+    } catch (error) {
+      // Said on the board itself, with a way to try again; what was read before stays.
+      if (shown.current === id) {
+        setFailed({ error });
+      }
+    } finally {
+      if (shown.current === id) {
+        setLoading(false);
+      }
     }
   }, [api, id]);
   const relevant = useMemo(() => {
@@ -34,11 +55,15 @@ export function useTasks(conversation: Conversation | undefined) {
     }
     return 0;
   }, [events, id]);
-  useEffect(() => setTasks([]), [id]);
+  useEffect(() => {
+    setTasks([]);
+    setFailed(null);
+    setLoading(id !== undefined);
+  }, [id]);
   useEffect(() => {
     void reload();
   }, [reload, relevant]);
-  return { tasks, reload };
+  return { tasks, reload, loading, failed };
 }
 
 export function GoalLine({ conversation }: { conversation: Conversation }) {
@@ -138,8 +163,16 @@ function TaskRow({ task, conversation, onChanged }: { task: Task; conversation: 
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState('');
+  // While a change is on its way the choices do not take another: two at once would collide on the version.
+  const [busy, track] = useBusy();
+  // Resolves to whether it was saved, so that what was typed is kept when it was not.
   const change = (body: Parameters<typeof api.updateTask>[1], message: string) =>
-    run(() => api.updateTask(task.task_id, { ...body, expected_version: task.version }), message).then(onChanged);
+    track(
+      run(() => api.updateTask(task.task_id, { ...body, expected_version: task.version }), message).then((saved) => {
+        onChanged();
+        return saved !== undefined;
+      }),
+    );
   return (
     <li className="task">
       <div className="task-row">
@@ -154,17 +187,17 @@ function TaskRow({ task, conversation, onChanged }: { task: Task; conversation: 
           {task.detail !== null && <p>{task.detail}</p>}
           {task.note !== null && <p className="muted">{t.board.latestNote(task.note)}</p>}
           <div className="task-controls">
-            <label className="inline-field">
+            <label className={`inline-field ${busy ? 'is-busy' : ''}`}>
               <span>{t.board.statusLabel}</span>
-              <select value={task.status} onChange={(event) => void change({ status: event.target.value as TaskStatus }, t.board.statusUpdated)}>
+              <select value={task.status} disabled={busy} aria-busy={busy} onChange={(event) => void change({ status: event.target.value as TaskStatus }, t.board.statusUpdated)}>
                 {TASK_ORDER.map((value) => (
                   <option key={value} value={value}>{t.board.status[value]}</option>
                 ))}
               </select>
             </label>
-            <label className="inline-field">
+            <label className={`inline-field ${busy ? 'is-busy' : ''}`}>
               <span>{t.board.ownerLabel}</span>
-              <select value={task.assignee?.session_id ?? ''} onChange={(event) => void change({ assignee_session_id: event.target.value === '' ? null : event.target.value }, t.board.ownerUpdated)}>
+              <select value={task.assignee?.session_id ?? ''} disabled={busy} aria-busy={busy} onChange={(event) => void change({ assignee_session_id: event.target.value === '' ? null : event.target.value }, t.board.ownerUpdated)}>
                 <option value="">{t.board.unclaimed}</option>
                 {conversation.members.map((member) => (
                   <option key={member.session_id} value={member.session_id}>{member.display_name} · {member.label}</option>
@@ -176,7 +209,7 @@ function TaskRow({ task, conversation, onChanged }: { task: Task; conversation: 
             className="task-note"
             onSubmit={(event) => {
               event.preventDefault();
-              void change({ note: note.trim() }, t.board.noteUpdated).then(() => setNote(''));
+              void change({ note: note.trim() }, t.board.noteUpdated).then((saved) => saved && setNote(''));
             }}
           >
             <input value={note} onChange={(event) => setNote(event.target.value)} placeholder={t.board.notePlaceholder} aria-label={t.board.noteAria} />
@@ -189,7 +222,7 @@ function TaskRow({ task, conversation, onChanged }: { task: Task; conversation: 
   );
 }
 
-export function BoardView({ conversation, tasks, reload }: { conversation: Conversation; tasks: Task[]; reload: () => void }) {
+export function BoardView({ conversation, tasks, loading, failed, reload }: { conversation: Conversation; tasks: Task[]; loading: boolean; failed: Failure | null; reload: () => void }) {
   const { t } = useI18n();
   const [creating, setCreating] = useState(false);
   const open = OPEN_ORDER.flatMap((status) => tasks.filter((task) => task.status === status));
@@ -201,7 +234,9 @@ export function BoardView({ conversation, tasks, reload }: { conversation: Conve
           <p className="muted">{t.board.intro}</p>
           <button type="button" className="btn" onClick={() => setCreating(true)}>{t.board.newTaskBtn}</button>
         </div>
-        {tasks.length === 0 && (
+        {failed !== null && <LoadFailed failure={failed} onRetry={reload} />}
+        {failed === null && loading && tasks.length === 0 && <p className="muted center">{t.board.loading}</p>}
+        {failed === null && !loading && tasks.length === 0 && (
           <div className="empty">
             <h3>{t.board.emptyTitle}</h3>
             <p className="muted">{t.board.emptyDesc}</p>

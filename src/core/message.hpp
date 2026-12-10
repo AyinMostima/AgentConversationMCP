@@ -43,6 +43,9 @@ struct Draft {
     // windows it is meant for. Without targets it is for every window of its readers.
     std::optional<std::string> author_window_id;
     std::vector<Window> to_windows;
+    // Requests in the same conversation that this message answers: message ids, or their
+    // sequence numbers there. See Windows::waiting_ids for what that settles.
+    std::vector<std::string> answers;
 };
 
 class Messages {
@@ -82,8 +85,26 @@ public:
     // it has not acknowledged yet, oldest first.
     json inbox(const Session& session, const json& args);
 
-    // Agent: {message_id}. Only a recipient can acknowledge; repeating is a no-op.
+    // Agent: {message_id}. A recipient acknowledges: nothing is to be said to it. The one
+    // who wrote it withdraws it: it no longer waits for anybody. Repeating is a no-op.
     json acknowledge(const Session& session, const json& args);
+
+    // How many requests a message may answer at once.
+    static constexpr std::size_t kMaxAnswers = 16;
+    // How many of the requests a session still waits on are listed for it, and how much of each.
+    static constexpr std::int64_t kOwedListed = 8;
+    static constexpr std::size_t kOwedExcerptBytes = 160;
+    // How long a request that was closed without a result is still shown to the one who asked.
+    static constexpr std::int64_t kClosedShownSeconds = 24 * 3600;
+    /// What this session (this window of it, when known) asked of sessions that owe results
+    /// and has no result for: {requests: [{message_id, conversation_id, sequence, to, sent_at,
+    /// waited_minutes, state, their_last_sequence?, excerpt}], more}, oldest first. `state`
+    /// is "silent" (nothing came back), "holding" (they wrote there since, without saying
+    /// that it answers this) or "closed_without_result" (they acknowledged it).
+    json owed_to(const Session& session, const Window* window);
+    /// The same seen from the one who owes, for the operator: the messages with these ids
+    /// (newest first, as Windows::waiting_ids gives them), oldest first, short.
+    json owed_by(std::string_view session_id, const std::vector<std::string>& ids);
 
     // Agent: pass a message the caller can read on to others.
     //   {message_id, to_conversation_id?, recipient_session_ids?, note?, idempotency_key}

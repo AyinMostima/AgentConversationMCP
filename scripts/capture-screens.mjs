@@ -495,6 +495,8 @@ await shot('flow-running', 'light', desktop, async (page) => {
   await row.getByText('0 / 2 task(s)').waitFor({ timeout: 10000 });
   await row.getByText('Custom limit').waitFor();
   await accounts.getByRole('button', { name: 'Restore default limits' }).click();
+  // It asks first: every own limit goes at once.
+  await page.getByRole('dialog').getByRole('button', { name: 'Restore default limits' }).click();
   await row.getByText('0 / 6 task(s)').waitFor({ timeout: 10000 });
   if ((await row.getByText('Custom limit').count()) !== 0 || (await accounts.getByRole('button', { name: 'Restore default limits' }).count()) !== 0) {
     throw new Error('restoring should take every own limit away, and the button with it');
@@ -561,6 +563,8 @@ await shot('flow-reference-roles', 'light', desktop, async (page) => {
     throw new Error(`the change did not reach the service: ${JSON.stringify(stored)}`);
   }
   await section.getByRole('button', { name: 'Restore defaults' }).click();
+  // It asks first: every changed role goes back at once.
+  await page.getByRole('dialog').getByRole('button', { name: 'Restore defaults' }).click();
   await section.getByText('Default roles in use').waitFor({ timeout: 8000 });
   if ((await codex.locator('textarea').inputValue()) !== before) {
     throw new Error('restoring the defaults did not bring the role back');

@@ -122,6 +122,10 @@ json WakeHooks::claim() {
         std::optional<std::string> last_detail;
         // Signals in a row that did not get through, counting back from the latest.
         std::int64_t failures;
+        // Requests to a session that owes results that stayed open for a while, and since
+        // when the oldest of them waits.
+        std::int64_t owed;
+        std::optional<std::string> owed_since;
     };
     return database_.transaction([&] {
         std::vector<Candidate> candidates;
@@ -145,7 +149,26 @@ json WakeHooks::claim() {
             "h.last_attempt_at, h.last_status, h.last_detail, "
             "(SELECT COUNT(*) FROM wake_attempts a WHERE a.session_id = h.session_id AND a.status = 'failed' "
             " AND a.attempt_id > COALESCE((SELECT MAX(o.attempt_id) FROM wake_attempts o "
-            " WHERE o.session_id = h.session_id AND o.status = 'ok'), 0)) "
+            " WHERE o.session_id = h.session_id AND o.status = 'ok'), 0)), "
+            // What it was asked, alone, since it owes results, and neither answered nor acknowledged.
+            "(SELECT COUNT(*) FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
+            " AND c.status = 'open' JOIN message_recipients mr ON mr.message_id = m.message_id AND mr.session_id = h.session_id "
+            " WHERE s.result_required_since IS NOT NULL AND m.created_at >= s.result_required_since "
+            " AND m.created_at >= ? AND m.created_at <= ? AND COALESCE(m.sender_session_id, '') <> h.session_id "
+            " AND m.kind IN ('message', 'handoff', 'decision') AND m.context >= 0 AND mr.acknowledged_at IS NULL "
+            " AND (c.kind = 'direct' OR m.directed = 1) "
+            " AND NOT EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id) "
+            " AND NOT EXISTS (SELECT 1 FROM message_answers a WHERE a.message_id = m.message_id "
+            "                 AND (a.session_id = h.session_id OR a.kind = 'withdrawn'))), "
+            "(SELECT MIN(m.created_at) FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
+            " AND c.status = 'open' JOIN message_recipients mr ON mr.message_id = m.message_id AND mr.session_id = h.session_id "
+            " WHERE s.result_required_since IS NOT NULL AND m.created_at >= s.result_required_since "
+            " AND m.created_at >= ? AND m.created_at <= ? AND COALESCE(m.sender_session_id, '') <> h.session_id "
+            " AND m.kind IN ('message', 'handoff', 'decision') AND m.context >= 0 AND mr.acknowledged_at IS NULL "
+            " AND (c.kind = 'direct' OR m.directed = 1) "
+            " AND NOT EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id) "
+            " AND NOT EXISTS (SELECT 1 FROM message_answers a WHERE a.message_id = m.message_id "
+            "                 AND (a.session_id = h.session_id OR a.kind = 'withdrawn'))) "
             "FROM wake_hooks h JOIN agent_sessions s ON s.session_id = h.session_id "
             "WHERE h.enabled = 1 AND s.status = 'active' "
             // A session that is listening sees the work by itself.
@@ -153,12 +176,15 @@ json WakeHooks::claim() {
             // Signals a moment apart are merged into one; the operator's own test does not wait.
             "AND (h.test_requested = 1 OR h.last_attempt_at IS NULL OR h.last_attempt_at <= ?) "
             "ORDER BY h.session_id",
-            listening_since, interval_ago);
+            to_rfc3339(moment - std::chrono::seconds(kOwedWindowSeconds)),
+            to_rfc3339(moment - std::chrono::seconds(kOwedAfterSeconds)),
+            to_rfc3339(moment - std::chrono::seconds(kOwedWindowSeconds)),
+            to_rfc3339(moment - std::chrono::seconds(kOwedAfterSeconds)), listening_since, interval_ago);
         while (rows.step()) {
             Candidate candidate{rows.text(0),          rows.text(1),          rows.text(2),          rows.text(3),
                                 rows.integer(4) != 0,  rows.integer(5) != 0,  rows.integer(6),       rows.integer(7),
                                 rows.integer(8),       rows.optional_text(9), rows.optional_text(10),
-                                rows.optional_text(11), rows.integer(12)};
+                                rows.optional_text(11), rows.integer(12), rows.integer(13), rows.optional_text(14)};
             // There is no cap on how often new work is announced. What is not
             // repeated is the same announcement: work the previous signal already
             // covered is announced again only after kRepeatSeconds. A signal that the
@@ -171,7 +197,17 @@ json WakeHooks::claim() {
             const bool repeat_due = !candidate.last_attempt_at ||
                                     *candidate.last_attempt_at <= to_rfc3339(moment - std::chrono::seconds(wait));
             const bool waiting = candidate.requests + candidate.direct_messages > 0;
-            if (candidate.test || (waiting && (candidate.fresh > 0 || repeat_due))) {
+            // Results that are owed are no news, so they do not count as fresh: they are
+            // announced at their own, slower pace for as long as they are owed.
+            const std::string owed_since = candidate.owed_since.value_or("9999");
+            const std::int64_t owed_every =
+                owed_since <= to_rfc3339(moment - std::chrono::seconds(kOwedRareAfterSeconds))   ? kOwedRareRepeatSeconds
+                : owed_since <= to_rfc3339(moment - std::chrono::seconds(kOwedSlowAfterSeconds)) ? kOwedSlowRepeatSeconds
+                                                                                                  : kOwedRepeatSeconds;
+            const bool owed_due = candidate.owed > 0 &&
+                                  (!candidate.last_attempt_at ||
+                                   *candidate.last_attempt_at <= to_rfc3339(moment - std::chrono::seconds(owed_every)));
+            if (candidate.test || (waiting && (candidate.fresh > 0 || repeat_due)) || owed_due) {
                 candidates.push_back(std::move(candidate));
             }
         }
@@ -192,6 +228,9 @@ json WakeHooks::claim() {
             json body = {{"source", "acm"},
                          {"pending_requests", candidate.requests},
                          {"unread_direct_messages", candidate.direct_messages}};
+            if (candidate.owed > 0) {
+                body["owed_replies"] = candidate.owed;
+            }
             if (candidate.test) {
                 body["test"] = true;
             }

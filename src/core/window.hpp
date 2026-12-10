@@ -83,11 +83,16 @@ public:
     /// changed at that time.
     // How far back a message still counts as waiting for an answer.
     static constexpr std::int64_t kWaitingSeconds = 24 * 3600;
+    // The same for a session that owes results: what it was asked stays open for a week.
+    static constexpr std::int64_t kOwedSeconds = 7 * 24 * 3600;
     /// Messages addressed to a reader that it has neither answered nor acknowledged, newest
     /// first. Addressed means: in a direct conversation of its session, sent to its session
     /// alone, or naming its window (also by another window of its own application).
-    /// Answered means: the reader wrote in that conversation afterwards. Reading alone does
-    /// not settle a message. `window_id` is empty when the caller's window is not known:
+    /// Answered means: the reader wrote in that conversation afterwards. For a session that
+    /// owes results (agent_sessions.result_required_since) and what it was asked since then,
+    /// answered means: one of its messages says it answers this one (message_answers); a
+    /// message that only says "received" leaves it open. A request its asker withdrew does
+    /// not wait any more. Reading alone does not settle a message. `window_id` is empty when the caller's window is not known:
     /// then what names windows is left to those windows. With `waited_seconds`, only what
     /// was sent at least that long ago.
     std::vector<std::string> waiting_ids(std::string_view session_id, std::string_view window_id, std::int64_t limit,
@@ -124,6 +129,11 @@ public:
     // Live windows named by `handles` (names or window ids) within a project.
     // Fails UNKNOWN_WINDOW and lists the names that exist.
     std::vector<Window> lookup(std::string_view project_id, const std::vector<std::string>& handles);
+
+    // The windows that wrote the messages `refs` (message ids, or sequence numbers) of a
+    // conversation, as far as they can still be addressed; never `except`. Whom a reply is for.
+    std::vector<Window> authors(std::string_view conversation_id, const std::vector<std::string>& refs,
+                                std::string_view except);
 
     // Live windows of one session, for rosters: {window_id, name, title, state, last_active_at, cwd, is_you, imported}.
     // At most `limit` of them, the most recently used first; the caller's own is always among them.

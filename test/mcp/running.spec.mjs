@@ -264,6 +264,49 @@ describe('what runs on this computer', { concurrency: false, skip: process.platf
     await assert.rejects(service.admin('PUT', '/api/v1/running/pools', { app: 'notepad', limit: 1 }), { code: 'INVALID_ARGUMENT' });
   });
 
+  it('starts the next task under the account the operator put first, and under a reserve only when nothing else has room', async () => {
+    const codex = (load) => load.applications.find((entry) => entry.app === 'codex');
+    const rest = new Date(Date.now() + 3600_000).toISOString();
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 0, parallel_limit_total: 0 });
+    for (const pool of ['rank-a', 'rank-b']) {
+      await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool, label: pool });
+    }
+    const first = await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'rank-b', priority: 'first' });
+    assert.equal(first.account.priority, 'first');
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'rank-a', priority: 'last' });
+    // A session is told the order, and the one account to start under.
+    let told = codex(await call('claude', 'running_load'));
+    assert.equal(told.start_under, 'rank-b');
+    assert.deepEqual([told.pools[0].pool, told.pools[0].priority], ['rank-b', 'first']);
+    assert.deepEqual([told.pools.at(-1).pool, told.pools.at(-1).priority], ['rank-a', 'last']);
+    assert.ok(told.pools.slice(1, -1).every((pool) => !('priority' in pool)));
+    assert.match((await call('claude', 'running_load')).advice, /start_under/);
+    // The order is the operator's: a session cannot change it, and only the three places exist.
+    assert.equal(await refusal('claude', 'set_account_pool', { app: 'codex', pool: 'rank-a', priority: 'first' }), 'INVALID_ARGUMENT');
+    await assert.rejects(service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'rank-a', priority: 'top' }), { code: 'INVALID_ARGUMENT' });
+    // The first one rests: an account of usual place takes over, not the reserve.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'rank-b', rest_until: rest });
+    told = codex(await call('claude', 'running_load'));
+    assert.ok(told.start_under !== null && !['rank-a', 'rank-b'].includes(told.start_under), String(told.start_under));
+    // Nothing else has room: now the reserve.
+    for (const pool of told.pools.filter((entry) => !['rank-a', 'rank-b'].includes(entry.pool))) {
+      await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: pool.pool, rest_until: rest });
+    }
+    assert.equal(codex(await call('claude', 'running_load')).start_under, 'rank-a');
+    // Not even that: nothing to start under.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'rank-a', rest_until: rest });
+    assert.equal(codex(await call('claude', 'running_load')).start_under, null);
+    // Putting limits and rests back leaves the order; "normal" takes an account out of it.
+    const restored = await service.admin('DELETE', '/api/v1/running/pools');
+    assert.equal(codex(restored).start_under, 'rank-b');
+    const usual = await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'rank-b', priority: 'normal' });
+    assert.ok(!('priority' in usual.account));
+    for (const pool of ['rank-a', 'rank-b']) {
+      await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool, forget: true });
+    }
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
+  });
+
   it('follows a process from look to look, and forgets it once it is gone', async () => {
     const again = (await running()).processes.find((entry) => entry.pid === workers[0].pid);
     assert.ok(again.activity.watched_seconds >= 0);

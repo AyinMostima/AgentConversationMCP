@@ -67,7 +67,11 @@ public:
     // Version of the tool contract: raised whenever a tool is added or removed or
     // the parameters of one change. Must equal TOOL_CONTRACT in src/mcp/tools.mjs;
     // a bridge that reports another number was started before the change.
-    static constexpr int kToolContract = 12;
+    static constexpr int kToolContract = 13;
+    // How many requests that wait for a result are counted for one session in the operator's
+    // overview, and how many of the oldest are listed there.
+    static constexpr std::int64_t kOwedCounted = 50;
+    static constexpr std::size_t kOwedShown = 5;
     int schema_version();
 
 private:
@@ -100,6 +104,11 @@ private:
     json stats(std::int64_t days);
     // The windows named in args.to_windows, resolved within the caller's project.
     std::vector<Window> target_windows(const Session& session, const json& args);
+    /// The windows a message is for when it names none: a reply (reply_to_message_id, answers)
+    /// goes back to the window that wrote what it replies to, so that it is not read by
+    /// everybody. Not when the caller says who it is for (to_windows, also an empty list:
+    /// everybody; recipient_session_ids), and not for an urgent message.
+    std::vector<Window> reply_windows(const json& args, std::string_view conversation_id, const Window* window);
     json settings_view();
     // What runs on this computer for the applications: command lines at work, and windows per session.
     json running_view();
@@ -134,6 +143,9 @@ private:
     // What the load says about Colab: null while nothing recent is known or the app is not
     // installed. Sessions get the short form (no list of runtimes).
     json colab_view(bool everything);
+    /// Sessions that owe results and have open requests: [{session_id, count, more,
+    /// oldest_at, requests: [...oldest first, Messages::owed_by]}].
+    json owed_results();
     static constexpr std::int64_t kColabSeconds = 300;
     static constexpr std::size_t kMaxColabBytes = 32 * 1024;
     // Remote access to the console through a tunnel: the operator's settings and

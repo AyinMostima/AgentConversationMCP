@@ -78,6 +78,9 @@ public:
 
     // Operator: lift or restore the flood limits for one session.
     json set_rate_exempt(std::string_view session_id, bool exempt);
+    // Operator: whether this session owes results. While it does, a request addressed to it
+    // is settled by a reply that names it (answers), not by any reply. Counts from now on.
+    json set_result_required(std::string_view session_id, bool required);
     // Operator: whether an urgent message may start a turn in this session's client while it is idle.
     json set_urgent_dispatch(std::string_view session_id, bool enabled);
 

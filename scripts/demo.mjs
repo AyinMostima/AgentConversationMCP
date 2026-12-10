@@ -445,6 +445,8 @@ async function seed() {
   await admin('POST', `/api/v1/conversations/${finished.conversation_id}/messages`, { body: COPY.archMsg, idempotency_key: key() });
   await admin('PUT', `/api/v1/conversations/${finished.conversation_id}`, { archived: true });
 
+  // One proposal that waits for the operator, to show that view: for it, proposals are decided at the console.
+  await admin('PUT', '/api/v1/settings', { agent_channels: false });
   await tool(clients.codex1, 'propose_conversation', { task_code: 'DATA-016', title: COPY.propTitle, goal: COPY.propGoal, member_session_ids: [sessions.claude] });
 
   for (const client of Object.values(clients)) {

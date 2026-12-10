@@ -317,7 +317,9 @@ describe('MCP transport contract', { concurrency: false }, () => {
     assert.equal(seen.payload.forwarded.sender_display_name, 'Claude');
     assert.equal(seen.payload.forwarded.note, 'relaying as asked');
 
-    // An agent may only propose a conversation; it exists once the operator approves.
+    // Where the operator decides proposals, an agent may only propose a conversation; it exists
+    // once the operator approves. (By default it is open at once: see owed.spec.mjs.)
+    await service.admin('PUT', '/api/v1/settings', { agent_channels: false });
     const proposal = await callTool(clients.codex2, 'propose_conversation', { task_code: `PROP-${runId}`, title: 'Follow-up review', goal: 'Explain the spike', member_session_ids: [sessions.claude] });
     assert.equal(proposal.result.status, 'pending');
     assert.equal((await callTool(clients.codex2, 'list_conversations')).result.conversations.length, 1);

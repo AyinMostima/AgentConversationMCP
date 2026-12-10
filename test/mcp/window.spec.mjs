@@ -186,4 +186,18 @@ describe('windows', { concurrency: false }, () => {
     assert.equal((await call(codex, 'check_in', {}, hy)).result.window.name, 'hybrid');
     assert.equal(state.tool_contract, 13);
   });
+
+  it('tells a conversation that runs a task in the lobby to open the channel of that task', async () => {
+    // The lead sent three messages to windows in the lobby above. With the next one it is told where they belong ...
+    const next = await call(claude, 'send_message', { conversation_id: lobby, body: 'hybrid: one more step', to_windows: ['hybrid'], idempotency_key: `k${++key}` });
+    assert.match(next.result.channel_note, /propose_conversation/);
+    // ... and so is it by its hook, once for the time being.
+    assert.match(await hook('claude', 'prompt', { session_id: 'conv-lead' }), /belongs in a channel of its own/);
+    assert.doesNotMatch(await hook('claude', 'prompt', { session_id: 'conv-lead' }), /belongs in a channel of its own/);
+    // The channel opens at once; what is sent there is where it belongs.
+    const opened = await call(claude, 'propose_conversation', { task_code: 'G4-RUN', title: 'G4 run', goal: 'Finish the G4 run.', to_windows: ['hybrid'] });
+    assert.equal(opened.result.opened, true);
+    const there = await call(claude, 'send_message', { conversation_id: opened.result.conversation_id, body: 'hybrid: step 2, here', to_windows: ['hybrid'], idempotency_key: `k${++key}` });
+    assert.ok(!('channel_note' in there.result) && !('lobby_note' in there.result));
+  });
 });

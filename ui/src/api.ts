@@ -413,6 +413,8 @@ export interface RunningLoad {
   tasks: { running: number; limit: number | null; room: number | null };
   per_account_limit: number | null;
   over_limit: boolean;
+  /** What is kept of every account's quota (percent of a quota window, amount of a prepaid balance); null when nothing is. */
+  quota_reserve?: { percent: number | null; amount: number | null } | null;
   /** Whether sessions may tune and describe single accounts, and whether any has a limit of its own or rests. */
   accounts_adjustable: boolean;
   accounts_adjusted: boolean;
@@ -535,6 +537,12 @@ export interface RunningPool {
   off?: boolean;
   /** The operator's order: used before the others, or only when no other has room. Left out when as usual. */
   priority?: 'first' | 'last';
+  /**
+   * What the operator keeps of its quota: percent of its quota window, amount of its prepaid
+   * balance. own_* when that was said for this account, not for every account; reached when
+   * the account is down to it and takes no further task.
+   */
+  reserve?: { percent?: number; amount?: number; own_percent?: boolean; own_amount?: boolean; reached?: boolean };
   /** Other folders that run under the same account, and the tasks of all of them together. */
   shares_account_with?: string[];
   account_tasks?: number;
@@ -566,6 +574,9 @@ export interface AccountPoolChange {
   off?: boolean;
   /** Its place in the order accounts are used in. */
   priority?: 'first' | 'normal' | 'last';
+  /** What is kept of its quota; null follows the number for every account, 0 keeps nothing. */
+  reserve_percent?: number | null;
+  reserve_amount?: number | null;
   /** Instead of pool, with off: an account of the multi-account tool as a whole, by the tool's key of it. */
   account_key?: string;
   forget?: boolean;
@@ -765,6 +776,7 @@ export interface Api {
   setParallelLimits(total: number, perAccount: number): Promise<Bootstrap['settings']>;
   /** Whether the sessions that dispatch work may tune and describe single accounts. */
   setAgentsAdjust(allowed: boolean): Promise<Bootstrap['settings']>;
+  setQuotaReserve(percent: number, amount: number): Promise<Bootstrap['settings']>;
   /** Whether sessions may operate Colab on this computer through the service. */
   setColabSessions(allowed: boolean): Promise<Bootstrap['settings']>;
   /** Whether a program beside the service is started with it, where it is installed. */
@@ -819,6 +831,7 @@ export function createApi(token: string): Api {
     running: () => request('GET', '/api/v1/running'),
     setParallelLimits: (total, perAccount) => request('PUT', '/api/v1/settings', { parallel_limit_total: total, parallel_limit_per_pool: perAccount }),
     setAgentsAdjust: (allowed) => request('PUT', '/api/v1/settings', { parallel_agents_adjust: allowed }),
+    setQuotaReserve: (percent, amount) => request('PUT', '/api/v1/settings', { quota_reserve_percent: percent, quota_reserve_amount: amount }),
     setColabSessions: (allowed) => request('PUT', '/api/v1/settings', { colab_sessions: allowed }),
     setAutostart: (program, on) => request('PUT', '/api/v1/settings', { [`autostart_${program}`]: on }),
     setTraffic: (key, on) => request('PUT', '/api/v1/settings', { [key]: on }),

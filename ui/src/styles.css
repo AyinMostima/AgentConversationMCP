@@ -285,9 +285,11 @@ select {
 
 .app { display: grid; grid-template-rows: 48px minmax(0, 1fr); height: 100%; }
 .topbar { display: flex; align-items: center; gap: 12px; padding: 0 16px; font-size: 13px; font-weight: 500; }
-.brand { display: flex; align-items: center; gap: 8px; flex: none; }
-.brand-tile { fill: #131b2f; }
-.brand-tagline { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.brand { display: flex; align-items: center; gap: 10px; flex: none; }
+/* The mark keeps its own colours in both themes; a hair of an edge and a soft shadow set it on the desk. */
+.brand-mark { flex: none; border-radius: 6.5px; box-shadow: 0 0 0 0.5px rgb(0 0 0 / 22%), 0 1px 2.5px rgb(28 38 52 / 34%); }
+:root[data-theme="dark"] .brand-mark { box-shadow: 0 0 0 0.5px rgb(255 255 255 / 22%), 0 1px 3px rgb(0 0 0 / 50%); }
+.brand-tagline { padding-left: 10px; border-left: 1px solid var(--rule); color: var(--muted); font-size: 11.5px; letter-spacing: 0.01em; white-space: nowrap; }
 
 .identity-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .identity-row { display: flex; align-items: center; gap: 12px; min-height: 64px; padding: 6px 0; border-top: 1px solid var(--rule-subtle); }
@@ -333,8 +335,16 @@ select {
 .window-title { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .window-cwd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 @media (max-width: 900px) { .brand-tagline { display: none; } }
-.brand-glyph { fill: #ffffff; }
-.brand-name { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+.brand-name { font-size: 14.5px; font-weight: 650; letter-spacing: 0.005em; }
+/* A phone has no room to spare in the top bar: the mark and the name at their small size. */
+@media (max-width: 560px) {
+  .brand { gap: 7px; }
+  .brand-mark { width: 20px; height: 20px; border-radius: 5.5px; }
+  .brand-name { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; }
+  .topbar .topbar-end { gap: 0; min-width: 0; }
+  .topbar .topbar-end .status { margin-right: 2px; }
+  .topbar .topbar-end .btn-sm { gap: 4px; padding-left: 6px; padding-right: 6px; }
+}
 .crumb { color: var(--text-2); white-space: nowrap; }
 .crumb::before { content: "/"; margin-right: 12px; color: var(--disabled); }
 .topbar-end { display: flex; align-items: center; gap: 8px; flex: none; margin-left: auto; }
@@ -1149,4 +1159,167 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
 @media (max-width: 520px) {
   /* The header has no room for it there; the digest button beside it still opens the digest. */
   .digest-late { display: none; }
+}
+
+/* ---- overview and running: cards over a quiet desk -----------------------------
+   These two pages are read at a glance, so their sheet is a desk (a shade off the
+   paper) and what stands on it are cards with an edge and a soft shadow. Space is
+   spent between the cards and inside the rows; a thin bar says how much of a limit
+   or a quota is taken. */
+
+:root {
+  --desk: #f6f6f8;
+  --card: #ffffff;
+  --track: rgb(118 118 128 / 16%);
+  --shadow-card: 0 0 0 0.5px rgb(0 0 0 / 8%), 0 1px 1.5px rgb(0 0 0 / 3%), 0 10px 24px -14px rgb(0 0 0 / 14%);
+}
+:root[data-theme="dark"] {
+  --desk: #19191b;
+  --card: #242427;
+  --track: rgb(118 118 128 / 32%);
+  --shadow-card: 0 0 0 0.5px rgb(255 255 255 / 9%), 0 1px 2px rgb(0 0 0 / 36%);
+}
+
+.sheet.page-desk { background: var(--desk); }
+.page-desk .page-inner { gap: 32px; max-width: 1200px; margin: 0 auto; padding: 32px 36px 56px; }
+.page-desk .page-head { align-items: flex-end; }
+.page-desk .page-head h1 { font-size: 26px; font-weight: 700; line-height: 1.2; letter-spacing: -0.025em; }
+.page-desk .page-head p { margin-top: 6px; color: var(--muted); font-size: 13px; }
+
+/* A thin bar: the part that is taken, and a mark where what is kept begins. */
+.meter { position: relative; display: block; flex: none; height: 5px; border-radius: 9999px; background: var(--track); }
+.meter-fill { display: block; min-width: 0; height: 100%; border-radius: inherit; background: var(--ink); transform-origin: left; animation: grow 520ms var(--spring) both; transition: width 420ms var(--spring), background-color 200ms var(--ease); }
+.meter-accent .meter-fill { background: var(--accent); }
+.meter-ok .meter-fill { background: var(--canonical); }
+.meter-warn .meter-fill { background: var(--stale); }
+.meter-danger .meter-fill { background: var(--invalid); }
+.meter-muted .meter-fill { background: var(--disabled); }
+.meter-mark { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--ink); box-shadow: 0 0 0 1.5px var(--card); }
+
+/* Figures of the page. */
+.page-desk .viz-tiles { gap: 16px; }
+.page-desk .viz-tile { gap: 4px; min-height: 124px; padding: 18px 20px 18px; border-radius: 18px; background: var(--card); box-shadow: var(--shadow-card); }
+.page-desk .viz-tile-label { color: var(--muted); font-size: 12.5px; font-weight: 500; letter-spacing: 0.01em; }
+.page-desk .viz-tile-value { margin-top: 2px; font-size: 34px; font-weight: 650; line-height: 1.12; letter-spacing: -0.03em; }
+.page-desk .viz-tile > .small { color: var(--muted); }
+.page-desk .viz-tile > .meter { margin-top: auto; }
+.page-desk .viz-tile > .small + .meter { margin-top: auto; }
+.page-desk .run-of { color: var(--disabled); font-size: 20px; font-weight: 500; letter-spacing: -0.01em; }
+.page-desk .run-tile-alert { background: color-mix(in srgb, var(--invalid) 7%, var(--card)); }
+
+/* Cards. */
+.page-desk .viz-grid { gap: 20px; }
+.page-desk .viz-card { gap: 14px; padding: 20px 22px 22px; border-radius: 18px; background: var(--card); box-shadow: var(--shadow-card); }
+.page-desk .viz-head h2, .page-desk .run-section h2 { font-size: 16px; font-weight: 650; letter-spacing: -0.015em; }
+.page-desk .viz-head p { margin-top: 2px; color: var(--muted); }
+.page-desk .run-section { gap: 14px; }
+.page-desk .run-section h2 .small { margin-left: 6px; color: var(--muted); font-weight: 500; }
+.page-desk .quota-list li { padding: 11px 0; }
+.page-desk .quota-list li:last-child { padding-bottom: 0; }
+.page-desk .viz-ranked { gap: 11px; }
+.page-desk .viz-track { height: 8px; border-radius: 9999px; background: var(--track); overflow: hidden; }
+.page-desk .viz-bar { border-radius: 9999px; }
+.page-desk .viz-partbar { height: 10px; border-radius: 9999px; }
+.run-card { display: flex; flex-direction: column; min-width: 0; padding: 6px; border-radius: 18px; background: var(--card); box-shadow: var(--shadow-card); }
+.run-card > .run-empty { padding: 22px 14px; }
+
+/* The limits: one quiet strip under the figures. */
+.page-desk .run-limits { gap: 0; margin-top: -16px; padding: 6px 10px 6px 16px; border-radius: 14px; background: var(--card); box-shadow: var(--shadow-card); }
+.page-desk .run-limits-line { gap: 12px; min-height: 36px; }
+.page-desk .run-limits-line > .icon { color: var(--muted); }
+.run-limits-keep { flex: none; padding-left: 12px; border-left: 1px solid var(--rule); white-space: nowrap; }
+.page-desk .run-limits-form { display: grid; grid-template-columns: repeat(4, minmax(0, 168px)) auto; align-items: end; gap: 14px 14px; padding: 12px 0 12px 28px; }
+.page-desk .run-limits-form input { width: 100%; min-height: 32px; }
+.page-desk .run-limits-form .btn { justify-self: start; min-height: 32px; }
+.page-desk .run-limits-form p { grid-column: 1 / -1; max-width: 760px; }
+.page-desk .run-limits-form p + p { margin-top: -8px; }
+
+/* Applications. */
+.page-desk .run-apps { grid-template-columns: repeat(auto-fill, minmax(264px, 1fr)); gap: 16px; }
+.page-desk .run-app { gap: 16px; padding: 18px 20px 18px; border-radius: 18px; background: var(--card); box-shadow: var(--shadow-card); }
+.page-desk .run-app-head { gap: 14px; }
+.page-desk .run-app-head strong { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+.page-desk .run-app-facts { gap: 8px; padding-top: 14px; border-top: 1px solid var(--rule-subtle); }
+.page-desk .run-app-facts dt { font-size: 12.5px; }
+.page-desk .run-app-issue { padding-top: 12px; }
+
+/* Accounts: one card, a line of two rows for each. */
+.run-card > .run-accounts, .run-card .run-accounts-unused { border-top: 0; }
+.run-card .run-account { position: relative; border-bottom: 0; border-radius: 13px; transition: background-color 160ms var(--ease); }
+.run-card .run-account + .run-account::before { content: ""; position: absolute; top: 0; left: 58px; right: 12px; height: 1px; background: var(--rule-subtle); }
+.run-card .run-account.is-open { background: var(--surface-2); }
+.run-card .run-account.is-open::before, .run-card .run-account.is-open + .run-account::before { display: none; }
+.run-card .run-account-line { grid-template-columns: 32px minmax(0, 1fr) 132px 176px 32px; gap: 14px; min-height: 62px; padding: 9px 10px 9px 12px; }
+.run-account-line > .mark { justify-self: center; }
+.run-account-id { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.run-card .run-account-name strong { font-size: 14px; letter-spacing: -0.005em; }
+.run-account-sub { display: flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; color: var(--muted); font-size: 12px; line-height: 1.45; white-space: nowrap; }
+.run-account-sub:empty { display: none; }
+.run-account-sub .mono { font-size: 11.5px; }
+.run-account-sub > span { flex: none; }
+.run-account-sub > .run-account-where { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.run-account-sub > span + span::before { content: "·"; margin-right: 8px; color: var(--disabled); font-family: var(--sans); }
+.run-account-load, .run-account-quota { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.run-account-load .run-account-count { color: var(--text-2); white-space: nowrap; }
+.run-account-load.is-full .run-account-count { color: var(--stale); font-weight: 600; }
+.run-account-state { min-width: 0; }
+.run-account-left { overflow: hidden; color: var(--text-2); text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.run-account-left.is-low { color: var(--stale); font-weight: 600; }
+.run-account-left .muted { color: var(--muted); font-weight: 400; }
+.run-account-quota > .status { align-self: flex-start; }
+
+/* What is behind an account's "...". */
+.run-account-panel { display: flex; flex-direction: column; gap: 14px; padding: 4px 16px 18px 58px; animation: reveal 260ms var(--spring) both; }
+.run-account-panel .run-account-linked { padding: 0; }
+.run-account-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 32px; }
+.run-account-controls .run-account-use { padding: 0; }
+.run-account-panel .run-account-form { gap: 14px 14px; padding: 0; animation: none; }
+.run-account-panel .run-account-form input, .run-account-panel .run-account-form select { min-height: 32px; }
+.run-account-panel .run-account-spare { padding: 0; }
+.run-account-panel .run-accounts-nested { margin: 0; border-top: 0; border-radius: 13px; background: var(--card); box-shadow: inset 0 0 0 1px var(--rule-subtle); }
+.run-accounts-nested .run-account-line { min-height: 54px; }
+.run-accounts-nested .run-account-panel { padding-left: 16px; }
+.run-fold { grid-column: 1 / -1; min-width: 0; }
+.run-fold > summary { display: inline-flex; align-items: center; gap: 8px; min-height: 28px; padding: 0 4px; border-radius: 7px; color: var(--text-2); font-size: 12px; font-weight: 500; list-style: none; cursor: pointer; user-select: none; transition: color 160ms var(--ease), background-color 160ms var(--ease); }
+.run-fold > summary::-webkit-details-marker { display: none; }
+.run-fold > summary::before { content: ""; width: 6px; height: 6px; margin: 0 3px 0 1px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform 220ms var(--spring); }
+.run-fold[open] > summary::before { transform: rotate(45deg); }
+.run-fold > summary:hover { background: var(--hover); color: var(--ink); }
+.run-fold-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 14px; padding-top: 10px; animation: reveal 260ms var(--spring) both; }
+.run-card .run-account-new { margin: 6px; border-radius: 13px; }
+.run-card .run-account-new .run-account-form { padding: 16px; }
+.run-card .run-unused-head { min-height: 40px; padding: 0 10px 0 14px; }
+.run-card .run-unused-line { grid-template-columns: 32px minmax(0, 1fr) auto auto; gap: 14px; min-height: 52px; padding: 0 12px; }
+.run-unused-line > .mark { justify-self: center; opacity: 0.62; }
+.run-card .run-unused-hint { margin: 6px 14px 10px; }
+.run-card .run-colab-line { min-height: 54px; padding: 0 12px; }
+.run-card .run-colab-runtimes { padding: 2px 14px 14px 14px; }
+.page-desk .run-colab-stats { gap: 16px; }
+.page-desk .run-colab-stats > div { gap: 6px; padding: 16px 18px; border-radius: 16px; background: var(--card); box-shadow: var(--shadow-card); }
+.page-desk .run-colab-stats dd { font-size: 22px; font-weight: 650; letter-spacing: -0.02em; }
+.page-desk .run-colab-jobs, .page-desk .run-colab-recent { padding: 6px; border-radius: 16px; background: var(--card); box-shadow: var(--shadow-card); }
+.page-desk .run-colab-jobs li:last-child { border-bottom: 0; }
+
+/* Command lines: a card for each application. */
+.page-desk .run-group { padding: 12px 10px 6px; border-radius: 18px; background: var(--card); box-shadow: var(--shadow-card); }
+.page-desk .run-group + .run-group { margin-top: 16px; }
+.page-desk .run-group-head { gap: 10px; padding: 2px 8px 10px; font-size: 14px; }
+.page-desk .run-cols { padding: 0 10px 8px; border-bottom-color: var(--rule-subtle); }
+.page-desk .run-line { min-height: 46px; padding: 6px 10px; }
+.page-desk .run-row { border-bottom: 0; border-radius: 10px; }
+.page-desk .run-row + .run-row { box-shadow: 0 -1px 0 var(--rule-subtle); }
+.page-desk .run-row:hover, .page-desk .run-row:hover + .run-row { box-shadow: none; }
+.page-desk .run-facts { padding: 6px 10px 14px; }
+.page-desk .run-note { color: var(--muted); }
+
+@media (max-width: 900px) {
+  .page-desk .page-inner { padding: 20px 16px 40px; gap: 24px; }
+  .page-desk .page-head { align-items: flex-start; }
+  .page-desk .run-limits-form { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-left: 0; }
+  .run-limits-keep, .page-desk .run-limits-hint { display: none; }
+  .run-card .run-account-line { grid-template-columns: 32px minmax(0, 1fr) 96px 32px; gap: 10px; }
+  .run-card .run-account-line > .run-account-state { display: none; }
+  .run-account-panel { padding-left: 14px; padding-right: 12px; }
+  .run-fold-body { grid-template-columns: minmax(0, 1fr); }
+  .run-card .run-account + .run-account::before { left: 12px; }
 }

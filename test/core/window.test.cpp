@@ -1093,3 +1093,51 @@ TEST_CASE("the channel of a task is put in front of the windows that work in it"
     REQUIRE(shown(f.codex, "codex", "thread-nbs") == 1);
     REQUIRE(shown(f.claude, "claude", "conv-side") == 1);
 }
+
+TEST_CASE("a window that runs a task in the lobby is told to open the channel of that task", "[window][channel]") {
+    Fixture f;
+    const acm::Window lead = f.open(f.claude, "claude", "conv-lead");
+    const acm::Window hy = f.open(f.codex, "codex", "thread-hy");
+    const auto asked = [&](const acm::Session& session, const std::string& client, const std::string& conversation) {
+        const json shown = f.hook(session, client, conversation, "prompt");
+        return shown.value("channel_due", false);
+    };
+    // What is said to everybody is not it, and neither are a message or two to a window.
+    f.say(f.claude, &lead, "for all of you");
+    f.say(f.claude, &lead, "run step 1", false, {hy});
+    f.say(f.claude, &lead, "run step 2", false, {hy});
+    REQUIRE(f.conversations.lobby_dispatches(lead.window_id) == 2);
+    REQUIRE_FALSE(asked(f.claude, "claude", "conv-lead"));
+    // The third within kChannelSpanSeconds is: its hook says so, with what to call.
+    f.say(f.claude, &lead, "run step 3", false, {hy});
+    REQUIRE(f.conversations.lobby_dispatches(lead.window_id) == acm::Conversations::kChannelAskAfter);
+    const json told = f.hook(f.claude, "claude", "conv-lead", "prompt");
+    REQUIRE(told.at("channel_due") == true);
+    REQUIRE(told.at("text").get<std::string>().find("propose_conversation") != std::string::npos);
+    // The window it writes to is not asked, and the one that was asked is left alone for a while.
+    REQUIRE_FALSE(asked(f.codex, "codex", "thread-hy"));
+    REQUIRE_FALSE(asked(f.claude, "claude", "conv-lead"));
+    f.time.advance(std::chrono::seconds(acm::Delivery::kChannelAskSeconds + 1));
+    REQUIRE(asked(f.claude, "claude", "conv-lead"));
+    // In a channel the same traffic is where it belongs: once that of the lobby is old nothing is said.
+    const std::string topic =
+        f.conversations.create_conversation({{"project_id", "prj_default"}, {"task_code", "ISO-5"}, {"title", "unit sources"}})
+            .at("conversation_id");
+    f.conversations.set_members(topic, {{"expected_version", 1},
+                                        {"members",
+                                         {{{"session_id", f.claude.session_id}, {"can_read", true}, {"can_write", true}},
+                                          {{"session_id", f.codex.session_id}, {"can_read", true}, {"can_write", true}}}}});
+    for (int step = 4; step <= 7; ++step) {
+        f.messages.send(f.claude, {{"conversation_id", topic}, {"body", "run step " + std::to_string(step)}, {"idempotency_key", "t-" + std::to_string(step)}},
+                        &lead, {hy});
+    }
+    f.time.advance(std::chrono::seconds(acm::Conversations::kChannelSpanSeconds + 1));
+    REQUIRE(f.conversations.lobby_dispatches(lead.window_id) == 0);
+    REQUIRE_FALSE(asked(f.claude, "claude", "conv-lead"));
+    // Where sessions may not open channels nobody is asked to.
+    acm::store_text_setting(f.database, "agent_channels", "0");
+    for (int step = 8; step <= 10; ++step) {
+        f.say(f.claude, &lead, "run step " + std::to_string(step), false, {hy});
+    }
+    REQUIRE_FALSE(asked(f.claude, "claude", "conv-lead"));
+}

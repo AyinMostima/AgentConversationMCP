@@ -16,6 +16,10 @@
 // "first", as usual, or "last". Whoever dispatches is told the order, and for every
 // application the one account the next task starts under.
 //
+// And the operator may keep a part of an account's quota from being used up: a
+// percentage of the vendor's quota window, or an amount of a prepaid balance. An
+// account that is down to what is kept takes no further task.
+//
 // Kept small on purpose, because every session that asks for the load reads it:
 // at most kMaxPools accounts are remembered and every text is one short line.
 #pragma once
@@ -42,6 +46,9 @@ public:
     static constexpr std::size_t kMaxPools = 24;
     static constexpr std::int64_t kMaxLimit = 1000;
     static constexpr std::int64_t kMaxRestHours = 7 * 24;
+    // What may be kept of an account's quota: up to this percentage, or this amount.
+    static constexpr std::int64_t kMaxReservePercent = 99;
+    static constexpr double kMaxReserveAmount = 1000000000.0;
 
     AccountPools(Database& database, EventLog& events, Clock clock)
         : database_(database), events_(events), clock_(std::move(clock)) {}
@@ -65,6 +72,11 @@ public:
         // The operator's order: "first" is used before the others, "last" only when no
         // other has room; empty is as usual.
         std::string priority;
+        // What the operator keeps of its quota: no further task is started under it once that
+        // little is left. A percentage of the vendor's quota window, an amount of a prepaid
+        // balance. None follows the operator's number for every account; 0 keeps nothing.
+        std::optional<std::int64_t> reserve_percent;
+        std::optional<double> reserve_amount;
         std::string changed_by;
         std::string changed_at;
 
@@ -84,7 +96,8 @@ public:
     // settings, so that it is listed when nothing runs under it. Costs a write only the first time.
     void seen(std::string_view app, std::string_view pool, std::string_view home);
 
-    // {app, pool?, limit?, rest_until?, label?, note?, home?, launcher?, workdir?, main_account?, off?, priority?, forget?}: only
+    // {app, pool?, limit?, rest_until?, label?, note?, home?, launcher?, workdir?, main_account?, off?, priority?,
+    // reserve_percent?, reserve_amount?, forget?}: only
     // what is named changes; null (or "") takes a value away. main_account is for the usual
     // account only: the key of the account it is among those a multi-account tool manages. `ceiling` is the highest limit
     // that may be given. Must be called inside the caller's open transaction.
@@ -145,6 +158,13 @@ public:
     json link_state();
     // "abcdef@example.com" as "abc...@example.com": enough to tell accounts apart.
     static std::string shortened(std::string_view name);
+
+    // Whether an account is down to what is kept of its quota: `left` percent of its quota
+    // window against `percent`, or its prepaid `balance` (as the tool says it) against
+    // `amount`. Nothing is kept by 0, and what is not known holds nothing back.
+    static bool at_reserve(const std::optional<std::int64_t>& left, std::string_view balance, std::int64_t percent, double amount);
+    // An amount as it is told and stored: two decimals.
+    static double amount_of(double value);
 
     // The place of a priority in the order: 0 for "first", 1 as usual, 2 for "last".
     static int rank_of(std::string_view priority);

@@ -5,9 +5,8 @@
 //   ui/public/agora.ico     desktop shortcut (16 to 256 px)
 //   docs/images/logo.svg   README
 //
-// The mark: two crescents facing each other around a central diamond on an
-// ink-navy tile (#131B2F). Small icon sizes use a heavier stroke cut so 16 px
-// renders stay sharp.
+// The mark: two clean-edged gold crescents facing a central diamond on a
+// slate-blue tile. Small icon sizes use a heavier cut so 16 px renders stay sharp.
 //
 //   node scripts/build-icon.mjs
 //
@@ -19,7 +18,13 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const INK = '#131B2F';
+export const INK = '#394859';
+// The colours of the mark, each a run from the first to the last: the slate of the tile
+// from its middle to its corners, and the gold of the strokes from the upper left down.
+export const PALETTE = {
+  tile: ['#47586F', '#394859', '#28323F'],
+  gold: ['#F2D32E', '#D9B20E'],
+};
 const LABEL = 'AGORA - AgentConversationMCP';
 const round = (value) => Math.round(value * 100) / 100;
 
@@ -40,16 +45,32 @@ export function mark({ weight, reach, core }) {
   const diamond = `M256 ${256 - core}l${core} ${core}-${core} ${core}-${core}-${core}z`;
   return { crescents: `${left}${right}`, diamond, transform: `rotate(-35 256 256) translate(256 256) scale(${reach}) translate(-256 -256)` };
 }
-export const REGULAR = { weight: 70, reach: 0.84, core: 40 };
+export const REGULAR = { weight: 72, reach: 0.84, core: 40 };
 export const BOLD = { weight: 100, reach: 0.9, core: 54 };
 
-export function tile(cut, { ink = INK, paper = '#ffffff' } = {}) {
+/** The gradients the mark is filled with; `id` keeps two marks on one page apart. */
+export function paints(id = 'agora') {
+  const stops = (colors) => colors.map((color, index) => `<stop offset="${round(index / (colors.length - 1))}" stop-color="${color}"/>`).join('');
+  return [
+    `<radialGradient id="${id}-tile" cx="0.5" cy="0.46" r="0.75">${stops(PALETTE.tile)}</radialGradient>`,
+    `<linearGradient id="${id}-gold" gradientUnits="userSpaceOnUse" x1="150" y1="80" x2="370" y2="440">${stops(PALETTE.gold)}</linearGradient>`,
+  ];
+}
+
+export function tile(cut, { id = 'agora' } = {}) {
   const shape = mark(cut);
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="${LABEL}">`,
-    `  <rect width="512" height="512" rx="114" fill="${ink}"/>`,
-    `  <path transform="${shape.transform}" fill="${paper}" d="${shape.crescents}"/>`,
-    `  <path fill="${paper}" d="${shape.diamond}"/>`,
+    '  <defs>',
+    ...paints(id).map((paint) => `    ${paint}`),
+    '  </defs>',
+    `  <rect width="512" height="512" rx="114" fill="url(#${id}-tile)"/>`,
+    // A hair of light along the edge, so that the tile has one on a dark desk.
+    '  <rect x="3" y="3" width="506" height="506" rx="111" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="6"/>',
+    `  <g fill="url(#${id}-gold)">`,
+    `    <path transform="${shape.transform}" d="${shape.crescents}"/>`,
+    `    <path d="${shape.diamond}"/>`,
+    '  </g>',
     '</svg>',
     '',
   ].join('\n');

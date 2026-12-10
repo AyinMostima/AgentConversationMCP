@@ -80,23 +80,53 @@ function standing(session: RunningSession | undefined, processes: RunningProcess
   return quiet < 24 * 3600_000 ? { tone: 'muted', label: t.running.stIdle } : { tone: 'muted', label: t.running.stAway };
 }
 
-/** How many tasks may run at once: said in a line, changed behind "...". The sessions that dispatch work are given the same numbers. */
+/** A thin bar: how much of something is used or left, with a mark where what is kept of it begins. */
+function Meter({ value, tone = 'ink', mark, label }: { value: number; tone?: 'ink' | 'accent' | 'ok' | 'warn' | 'danger' | 'muted'; mark?: number; label?: string }) {
+  const part = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+  return (
+    <span className={`meter meter-${tone}`} role={label === undefined ? undefined : 'img'} aria-label={label} title={label} aria-hidden={label === undefined ? true : undefined}>
+      <span className="meter-fill" style={{ width: `${part * 100}%` }} />
+      {mark !== undefined && mark > 0 && mark < 1 && <span className="meter-mark" style={{ left: `${mark * 100}%` }} />}
+    </span>
+  );
+}
+
+/**
+ * How many tasks may run at once, and how much of every account's quota is kept from being
+ * used up: said in a line, changed behind "...". The sessions that dispatch work are given
+ * the same numbers.
+ */
 function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void }) {
   const { api, run } = useConsole();
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const total = load.tasks.limit ?? 0;
   const perAccount = load.per_account_limit ?? 0;
-  const [draft, setDraft] = useState({ total: String(total), perAccount: String(perAccount) });
+  const keepPercent = load.quota_reserve?.percent ?? 0;
+  const keepAmount = load.quota_reserve?.amount ?? 0;
+  const [draft, setDraft] = useState({ total: String(total), perAccount: String(perAccount), keepPercent: String(keepPercent), keepAmount: String(keepAmount) });
   const [busy, track] = useBusy();
   useEffect(() => {
-    setDraft({ total: String(total), perAccount: String(perAccount) });
-  }, [total, perAccount]);
-  const wanted = { total: Number(draft.total), perAccount: Number(draft.perAccount) };
-  const valid = [wanted.total, wanted.perAccount].every((value) => Number.isInteger(value) && value >= 0 && value <= 1000) && draft.total.trim() !== '' && draft.perAccount.trim() !== '';
+    setDraft({ total: String(total), perAccount: String(perAccount), keepPercent: String(keepPercent), keepAmount: String(keepAmount) });
+  }, [total, perAccount, keepPercent, keepAmount]);
+  const wanted = { total: Number(draft.total), perAccount: Number(draft.perAccount), keepPercent: Number(draft.keepPercent), keepAmount: Number(draft.keepAmount) };
+  const valid = Object.values(draft).every((value) => value.trim() !== '')
+    && [wanted.total, wanted.perAccount].every((value) => Number.isInteger(value) && value >= 0 && value <= 1000)
+    && Number.isInteger(wanted.keepPercent) && wanted.keepPercent >= 0 && wanted.keepPercent <= 99
+    && Number.isFinite(wanted.keepAmount) && wanted.keepAmount >= 0;
+  const limitsChanged = wanted.total !== total || wanted.perAccount !== perAccount;
+  const keepChanged = wanted.keepPercent !== keepPercent || wanted.keepAmount !== keepAmount;
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    void track(run(() => api.setParallelLimits(wanted.total, wanted.perAccount), t.running.limitsSaved)).then((saved) => {
+    void track(run(async () => {
+      if (limitsChanged) {
+        await api.setParallelLimits(wanted.total, wanted.perAccount);
+      }
+      if (keepChanged) {
+        await api.setQuotaReserve(wanted.keepPercent, wanted.keepAmount);
+      }
+      return true;
+    }, t.running.limitsSaved)).then((saved) => {
       if (saved !== undefined) {
         setOpen(false);
         onChanged();
@@ -104,10 +134,11 @@ function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void 
     });
   };
   return (
-    <section className="run-limits">
+    <section className={`run-limits ${open ? 'is-open' : ''}`}>
       <div className="run-limits-line">
         <Icon name="sliders" size={16} />
         <span>{t.running.limitsLine(total, perAccount)}</span>
+        {(keepPercent > 0 || keepAmount > 0) && <span className="run-limits-keep">{t.running.keepLine(keepPercent, keepAmount)}</span>}
         <span className="muted small run-limits-hint">{t.running.limitsHint}</span>
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.limitsEditAria} />
       </div>
@@ -121,8 +152,17 @@ function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void 
             <span>{t.running.limitPerAccount}</span>
             <input type="number" min={0} max={1000} step={1} value={draft.perAccount} onChange={(event) => setDraft({ ...draft, perAccount: event.target.value })} />
           </label>
-          <SubmitButton busy={busy} disabled={!valid || (wanted.total === total && wanted.perAccount === perAccount)}>{t.common.save}</SubmitButton>
+          <label>
+            <span>{t.running.limitKeepPercent}</span>
+            <input type="number" min={0} max={99} step={1} value={draft.keepPercent} onChange={(event) => setDraft({ ...draft, keepPercent: event.target.value })} />
+          </label>
+          <label>
+            <span>{t.running.limitKeepAmount}</span>
+            <input type="number" min={0} step="0.01" value={draft.keepAmount} onChange={(event) => setDraft({ ...draft, keepAmount: event.target.value })} />
+          </label>
+          <SubmitButton busy={busy} disabled={!valid || (!limitsChanged && !keepChanged)}>{t.common.save}</SubmitButton>
           <p className="muted small">{t.running.limitsNote}</p>
+          <p className="muted small">{t.running.keepNote}</p>
         </form>
       )}
     </section>
@@ -146,7 +186,7 @@ function localInput(iso: string | undefined): string {
 }
 
 /** What is decided and written down about one account; for a new one, also which it is. Only what was changed is sent. */
-function AccountForm({ account, perAccount, onDone }: { account: Account | null; perAccount: number | null; onDone: () => void }) {
+function AccountForm({ account, perAccount, keep, onDone }: { account: Account | null; perAccount: number | null; keep: RunningLoad['quota_reserve']; onDone: () => void }) {
   const { api, run } = useConsole();
   const { t } = useI18n();
   const [busy, track] = useBusy();
@@ -162,12 +202,19 @@ function AccountForm({ account, perAccount, onDone }: { account: Account | null;
     workdir: account?.workdir ?? '',
     note: account?.note ?? '',
     main: account?.main ?? '',
+    // What is kept of its quota, where that was said for this account and not for every account.
+    keepPercent: account?.reserve?.own_percent ? String(account.reserve.percent ?? 0) : '',
+    keepAmount: account?.reserve?.own_amount ? String(account.reserve.amount ?? 0) : '',
   };
   // The usual account, where a multi-account tool manages accounts: which of them it is.
   const choosable = account?.pool === 'default' && (account.tool?.length ?? 0) > 0 ? (account.tool ?? []).filter((entry) => !entry.off || entry.key === account.main) : [];
   const [draft, setDraft] = useState(known);
+  // How it is started is written down once and seldom read: folded away unless something stands there, or the account is new.
+  const [more, setMore] = useState(account === null || known.home !== '' || known.launcher !== '' || known.workdir !== '' || known.note !== '');
   const field = (name: keyof typeof known) => ({ value: draft[name], onChange: (event: { target: { value: string } }) => setDraft({ ...draft, [name]: event.target.value }) });
   const limit = draft.limit.trim() === '' ? null : Number(draft.limit);
+  const keepPercent = draft.keepPercent.trim() === '' ? null : Number(draft.keepPercent);
+  const keepAmount = draft.keepAmount.trim() === '' ? null : Number(draft.keepAmount);
   const change: AccountPoolChange = { app: account?.app ?? draft.app, pool: account?.pool ?? (draft.pool.trim() === '' ? 'default' : draft.pool.trim()) };
   let changed = 0;
   for (const name of ACCOUNT_TEXTS) {
@@ -188,11 +235,35 @@ function AccountForm({ account, perAccount, onDone }: { account: Account | null;
     change.main_account = draft.main === '' ? null : draft.main;
     changed += 1;
   }
-  const valid = changed > 0 && (limit === null || (Number.isInteger(limit) && limit >= 1 && limit <= 1000)) && (draft.rest === '' || !Number.isNaN(Date.parse(draft.rest)));
+  const kept: Pick<AccountPoolChange, 'reserve_percent' | 'reserve_amount'> = {};
+  if (draft.keepPercent.trim() !== known.keepPercent) {
+    kept.reserve_percent = keepPercent;
+    changed += 1;
+  }
+  if (draft.keepAmount.trim() !== known.keepAmount) {
+    kept.reserve_amount = keepAmount;
+    changed += 1;
+  }
+  Object.assign(change, kept);
+  const valid = changed > 0 && (limit === null || (Number.isInteger(limit) && limit >= 1 && limit <= 1000)) && (draft.rest === '' || !Number.isNaN(Date.parse(draft.rest)))
+    && (keepPercent === null || (Number.isInteger(keepPercent) && keepPercent >= 0 && keepPercent <= 99)) && (keepAmount === null || (Number.isFinite(keepAmount) && keepAmount >= 0));
+  // What can be kept of an account is what is known of it: a quota window told in percent, a prepaid balance.
+  const percentField = account !== null && (account.quota !== undefined || known.keepPercent !== '');
+  const amountField = account !== null && (account.balance !== undefined || known.keepAmount !== '');
+  const written = [draft.home, draft.workdir, draft.launcher, draft.note].filter((value) => value.trim() !== '').length;
   const name = account === null ? '' : account.label ?? (account.pool === 'default' ? t.running.poolDefault : account.pool);
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    void track(run(() => api.setAccountPool(change), t.running.accountSaved)).then((saved) => saved !== undefined && onDone());
+    void track(run(async () => {
+      const saved = await api.setAccountPool(change);
+      // What is kept is the account's: its other folders are told the same.
+      if (account !== null && Object.keys(kept).length > 0) {
+        for (const pool of account.shares_account_with ?? []) {
+          await api.setAccountPool({ app: account.app, pool, ...kept });
+        }
+      }
+      return saved;
+    }, t.running.accountSaved)).then((saved) => saved !== undefined && onDone());
   };
   return (
     <>
@@ -233,26 +304,46 @@ function AccountForm({ account, perAccount, onDone }: { account: Account | null;
         <span>{t.running.aLimit}</span>
         <input type="number" min={1} max={1000} step={1} placeholder={t.running.aLimitDefault(perAccount)} {...field('limit')} />
       </label>
-      <label className={account === null ? '' : 'is-wide'}>
+      <label className={account !== null && !percentField && !amountField ? 'is-wide' : ''}>
         <span>{t.running.aRest}</span>
         <input type="datetime-local" {...field('rest')} />
       </label>
-      <label className="is-wide" title={t.running.aHomeHint}>
-        <span>{t.running.aHome}</span>
-        <input className="mono" maxLength={200} placeholder={t.running.aHomeHint} {...field('home')} />
-      </label>
-      <label className="is-wide" title={t.running.aWorkdirHint}>
-        <span>{t.running.aWorkdir}</span>
-        <input className="mono" maxLength={200} placeholder={t.running.aWorkdirHint} {...field('workdir')} />
-      </label>
-      <label className="is-wide" title={t.running.aLauncherHint}>
-        <span>{t.running.aLauncher}</span>
-        <input maxLength={200} placeholder={t.running.aLauncherHint} {...field('launcher')} />
-      </label>
-      <label className="is-wide">
-        <span>{t.running.aNote}</span>
-        <input maxLength={120} {...field('note')} />
-      </label>
+      {percentField && (
+        <label title={t.running.aKeepHint}>
+          <span>{t.running.aKeepPercent}</span>
+          <input type="number" min={0} max={99} step={1} placeholder={t.running.aKeepPercentDefault(keep?.percent ?? null)} {...field('keepPercent')} />
+        </label>
+      )}
+      {amountField && (
+        <label title={t.running.aKeepHint}>
+          <span>{t.running.aKeepAmount}</span>
+          <input type="number" min={0} step="0.01" placeholder={t.running.aKeepAmountDefault(keep?.amount ?? null)} {...field('keepAmount')} />
+        </label>
+      )}
+      <details className="run-fold" open={more} onToggle={(event) => setMore(event.currentTarget.open)}>
+        <summary>
+          {t.running.aStartInfo}
+          {written > 0 && <span className="count">{written}</span>}
+        </summary>
+        <div className="run-fold-body">
+          <label title={t.running.aHomeHint}>
+            <span>{t.running.aHome}</span>
+            <input className="mono" maxLength={200} placeholder={t.running.aHomeHint} {...field('home')} />
+          </label>
+          <label title={t.running.aWorkdirHint}>
+            <span>{t.running.aWorkdir}</span>
+            <input className="mono" maxLength={200} placeholder={t.running.aWorkdirHint} {...field('workdir')} />
+          </label>
+          <label title={t.running.aLauncherHint}>
+            <span>{t.running.aLauncher}</span>
+            <input maxLength={200} placeholder={t.running.aLauncherHint} {...field('launcher')} />
+          </label>
+          <label>
+            <span>{t.running.aNote}</span>
+            <input maxLength={120} {...field('note')} />
+          </label>
+        </div>
+      </details>
       <div className="run-account-foot">
         <SubmitButton busy={busy} disabled={!valid}>{t.common.save}</SubmitButton>
         {account !== null && <button type="button" className="btn btn-quiet" onClick={() => setForgetting(true)}>{t.running.accountForget}</button>}
@@ -380,8 +471,8 @@ function Unused({ items, onChanged }: { items: UnusedItem[]; onChanged: () => vo
           {items.map((item) => (
             <li key={`${item.app}/${item.key}`} className="run-account">
               <div className="run-unused-line">
+                <ProviderMark provider={PROVIDER_OF_APP[item.app] ?? item.app} size="sm" />
                 <span className="run-account-name">
-                  <ProviderMark provider={PROVIDER_OF_APP[item.app] ?? item.app} size="sm" />
                   <strong>{item.name}</strong>
                   {item.plan !== '' && <span className="muted small run-account-plan">{item.plan}</span>}
                   {item.detail !== '' && <span className={`muted small ${item.mono ? 'mono' : 'run-account-plan'}`}>{item.detail}</span>}
@@ -398,27 +489,66 @@ function Unused({ items, onChanged }: { items: UnusedItem[]; onChanged: () => vo
   );
 }
 
-/** What stands at the end of an account's line: the one thing about it that matters most right now. */
+/** How much of an account is left, as its vendor counts it: the figure, and for a quota window a bar with a mark where what is kept begins. */
+function QuotaLeft({ account }: { account: RunningPool }) {
+  const { t } = useI18n();
+  const keep = account.reserve;
+  if (account.quota !== undefined) {
+    const left = account.quota.left_percent;
+    const low = left <= Math.max(10, keep?.percent ?? 0);
+    return (
+      <>
+        <span className={`small run-account-left ${low ? 'is-low' : ''}`}>
+          {t.running.accountLeft(left)}
+          {keep?.percent !== undefined && keep.percent > 0 && <span className="muted"> · {t.running.keepShort(`${keep.percent}%`)}</span>}
+        </span>
+        <Meter value={left / 100} mark={keep?.percent !== undefined ? keep.percent / 100 : undefined} tone={low ? 'warn' : 'ok'} />
+      </>
+    );
+  }
+  if (account.balance !== undefined) {
+    return (
+      <span className="small run-account-left">
+        {t.running.accountBalance(account.balance)}
+        {keep?.amount !== undefined && keep.amount > 0 && <span className="muted"> · {t.running.keepShort(keep.amount.toFixed(2))}</span>}
+      </span>
+    );
+  }
+  return null;
+}
+
+/** What stands at the end of an account's line: the one thing about it that matters most right now, and how much of it is left. */
 function AccountState({ account, full }: { account: RunningPool; full: boolean }) {
   const { t } = useI18n();
   return account.out_of_quota_until !== undefined ? <Pill tone="danger">{t.running.accountOutUntil(formatTime(account.out_of_quota_until, t.dateLocale))}</Pill>
     : account.resting_until !== undefined ? <Pill tone="warn">{t.running.accountResting(formatTime(account.resting_until, t.dateLocale))}</Pill>
-    : full ? <Pill tone="warn">{t.running.accountFull}</Pill>
-    : account.quota !== undefined ? <Pill tone={account.quota.left_percent <= 10 ? 'warn' : 'muted'}>{t.running.accountLeft(account.quota.left_percent)}</Pill>
-    : account.balance !== undefined ? <Pill tone="muted">{t.running.accountBalance(account.balance)}</Pill>
+    : account.reserve?.reached ? <span className="run-account-quota" title={t.running.keepReachedTitle}><Pill tone="warn">{t.running.keepReached}</Pill><QuotaLeft account={account} /></span>
+    : full ? <span className="run-account-quota"><Pill tone="warn">{t.running.accountFull}</Pill><QuotaLeft account={account} /></span>
+    : account.quota !== undefined || account.balance !== undefined ? <span className="run-account-quota"><QuotaLeft account={account} /></span>
     : account.own_limit ? <Pill tone="muted">{t.running.accountOwnLimit}</Pill>
     : null;
 }
 
+/** How many tasks run under an account, of how many it takes. */
+function AccountLoad({ tasks, limit, full }: { tasks: number; limit: number | null; full: boolean }) {
+  const { t } = useI18n();
+  return (
+    <span className={`run-account-load ${full ? 'is-full' : ''}`}>
+      <span className="small run-account-count">{limit === null ? t.running.poolTasks(tasks) : t.running.poolTasksOf(tasks, limit)}</span>
+      {limit !== null && <Meter value={tasks / limit} tone={full ? 'warn' : tasks > 0 ? 'ink' : 'muted'} />}
+    </span>
+  );
+}
+
 /** One account that runs under several folders: said in one line, its folders behind "...". */
-function AccountGroup({ group, perAccount, onChanged }: { group: Account[]; perAccount: number | null; onChanged: () => void }) {
+function AccountGroup({ group, perAccount, keep, onChanged }: { group: Account[]; perAccount: number | null; keep: RunningLoad['quota_reserve']; onChanged: () => void }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const first = group[0];
   const shown = first.account ?? first.account_key ?? first.pool;
   const plan = planOf(shown, first.plan);
   const tasks = first.account_tasks ?? group.reduce((sum, entry) => sum + entry.tasks, 0);
-  const full = group.every((entry) => entry.room === 0 && entry.resting_until === undefined && entry.out_of_quota_until === undefined);
+  const full = group.every((entry) => entry.room === 0 && entry.resting_until === undefined && entry.out_of_quota_until === undefined && !entry.reserve?.reached);
   const names = group.map((entry) => (entry.pool === 'default' ? t.running.poolDefault : entry.pool)).join(' · ');
   const linked = [
     first.plan,
@@ -428,31 +558,39 @@ function AccountGroup({ group, perAccount, onChanged }: { group: Account[]; perA
   return (
     <li className={`run-account ${open ? 'is-open' : ''}`}>
       <div className="run-account-line">
-        <span className="run-account-name">
-          <ProviderMark provider={PROVIDER_OF_APP[first.app] ?? first.app} size="sm" />
-          <strong>{shown}</strong>
-          {group.some((entry) => entry.pool === 'default') && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
-          {plan !== '' && <span className="muted small run-account-plan">{plan}</span>}
-          <PriorityMarks accounts={group} />
-          <span className="muted small run-account-folders">{t.running.accountFolders(group.filter((entry) => entry.pool !== 'default').length)}</span>
-        </span>
-        <span className="muted small mono run-account-where" title={names}>{names}</span>
-        <span className={`small run-account-count ${full ? 'is-full' : ''}`}>{first.limit === null ? t.running.poolTasks(tasks) : t.running.poolTasksOf(tasks, first.limit)}</span>
+        <ProviderMark provider={PROVIDER_OF_APP[first.app] ?? first.app} size="sm" />
+        <div className="run-account-id">
+          <span className="run-account-name">
+            <strong>{shown}</strong>
+            {group.some((entry) => entry.pool === 'default') && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
+            <PriorityMarks accounts={group} />
+          </span>
+          <span className="run-account-sub">
+            {plan !== '' && <span className="run-account-plan">{plan}</span>}
+            <span className="run-account-folders">{t.running.accountFolders(group.filter((entry) => entry.pool !== 'default').length)}</span>
+            <span className="mono run-account-where" title={names}>{names}</span>
+          </span>
+        </div>
+        <AccountLoad tasks={tasks} limit={first.limit} full={full} />
         <span className="run-account-state"><AccountState account={group.find((entry) => entry.out_of_quota_until !== undefined) ?? first} full={full} /></span>
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(shown)} />
       </div>
-      {open && linked.length > 0 && <p className="muted small run-account-linked">{linked.join(' · ')}</p>}
-      {open && <AccountUse app={first.app} accountKey={first.account_key} accounts={group} used name={shown} onChanged={onChanged} />}
       {open && (
-        <ul className="run-accounts run-accounts-nested">
-          {group.map((entry) => <AccountRow key={entry.pool} account={entry} perAccount={perAccount} onChanged={onChanged} folder />)}
-        </ul>
+        <div className="run-account-panel">
+          {linked.length > 0 && <p className="muted small run-account-linked">{linked.join(' · ')}</p>}
+          <div className="run-account-controls">
+            <AccountUse app={first.app} accountKey={first.account_key} accounts={group} used name={shown} onChanged={onChanged} />
+          </div>
+          <ul className="run-accounts run-accounts-nested">
+            {group.map((entry) => <AccountRow key={entry.pool} account={entry} perAccount={perAccount} keep={keep} onChanged={onChanged} folder />)}
+          </ul>
+        </div>
       )}
     </li>
   );
 }
 
-function AccountRow({ account, perAccount, onChanged, folder = false }: { account: Account; perAccount: number | null; onChanged: () => void; folder?: boolean }) {
+function AccountRow({ account, perAccount, keep, onChanged, folder = false }: { account: Account; perAccount: number | null; keep: RunningLoad['quota_reserve']; onChanged: () => void; folder?: boolean }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const name = account.pool === 'default' ? t.running.poolDefault : account.pool;
@@ -460,7 +598,7 @@ function AccountRow({ account, perAccount, onChanged, folder = false }: { accoun
   const shown = folder ? (account.label ?? name) : accountName(account, t);
   const plan = folder || account.account === undefined ? '' : planOf(shown, account.plan);
   const out = account.out_of_quota_until !== undefined;
-  const full = account.room === 0 && account.resting_until === undefined && !out;
+  const full = account.room === 0 && account.resting_until === undefined && !out && !account.reserve?.reached;
   // Where it is started from, as written down; the usual account of an application whose accounts a tool manages says when nobody said whose it is.
   const written = account.workdir ?? account.home ?? account.note;
   const unsaid = written === undefined && !folder && account.pool === 'default' && account.account === undefined && (account.tool?.length ?? 0) > 0;
@@ -475,33 +613,42 @@ function AccountRow({ account, perAccount, onChanged, folder = false }: { accoun
   return (
     <li className={`run-account ${open ? 'is-open' : ''}`}>
       <div className="run-account-line">
-        <span className="run-account-name">
-          <ProviderMark provider={PROVIDER_OF_APP[account.app] ?? account.app} size="sm" />
-          <strong>{shown}</strong>
-          {account.pool === 'default' && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
-          {plan !== '' && <span className="muted small run-account-plan">{plan}</span>}
-          <PriorityMarks accounts={[account]} />
-          {shown !== name && account.pool !== 'default' && <span className="muted small mono" title={t.running.poolTitle(account.pool)}>{name}</span>}
-        </span>
-        {unsaid
-          ? <span className="muted small run-account-where">{t.running.mainUnset}</span>
-          : <span className="muted small mono run-account-where" title={account.workdir ?? account.home}>{written ?? ''}</span>}
-        <span className={`small run-account-count ${full ? 'is-full' : ''}`}>{account.limit === null ? t.running.poolTasks(account.tasks) : t.running.poolTasksOf(account.tasks, account.limit)}</span>
+        <ProviderMark provider={PROVIDER_OF_APP[account.app] ?? account.app} size="sm" />
+        <div className="run-account-id">
+          <span className="run-account-name">
+            <strong>{shown}</strong>
+            {account.pool === 'default' && <span className="tag run-main" title={t.running.mainTitle}>{t.running.mainTag}</span>}
+            <PriorityMarks accounts={[account]} />
+          </span>
+          <span className="run-account-sub">
+            {plan !== '' && <span className="run-account-plan">{plan}</span>}
+            {shown !== name && account.pool !== 'default' && <span className="mono" title={t.running.poolTitle(account.pool)}>{name}</span>}
+            {unsaid
+              ? <span className="run-account-where">{t.running.mainUnset}</span>
+              : written !== undefined && <span className="mono run-account-where" title={account.workdir ?? account.home}>{written}</span>}
+          </span>
+        </div>
+        <AccountLoad tasks={account.tasks} limit={account.limit} full={full} />
         <span className="run-account-state"><AccountState account={account} full={full} /></span>
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(shown)} />
       </div>
-      {open && !folder && linked.length > 0 && <p className="muted small run-account-linked">{linked.join(' · ')}</p>}
-      {open && <AccountUse app={account.app} accountKey={folder ? undefined : account.account_key} accounts={[account]} used name={shown} onChanged={onChanged} />}
-      {open && <AccountPriority account={account} name={shown} onChanged={onChanged} />}
       {open && (
-        <AccountForm
-          account={account}
-          perAccount={perAccount}
-          onDone={() => {
-            setOpen(false);
-            onChanged();
-          }}
-        />
+        <div className="run-account-panel">
+          {!folder && linked.length > 0 && <p className="muted small run-account-linked">{linked.join(' · ')}</p>}
+          <div className="run-account-controls">
+            <AccountUse app={account.app} accountKey={folder ? undefined : account.account_key} accounts={[account]} used name={shown} onChanged={onChanged} />
+            <AccountPriority account={account} name={shown} onChanged={onChanged} />
+          </div>
+          <AccountForm
+            account={account}
+            perAccount={perAccount}
+            keep={keep}
+            onDone={() => {
+              setOpen(false);
+              onChanged();
+            }}
+          />
+        </div>
       )}
     </li>
   );
@@ -517,27 +664,34 @@ function SpareRow({ app, account, onChanged }: { app: string; account: ToolAccou
   return (
     <li className={`run-account ${open ? 'is-open' : ''}`}>
       <div className="run-account-line">
-        <span className="run-account-name">
-          <ProviderMark provider={PROVIDER_OF_APP[app] ?? app} size="sm" />
-          <strong>{account.account}</strong>
-          {plan !== '' && <span className="muted small run-account-plan">{plan}</span>}
-          {account.current && <span className="muted small run-account-plan">{t.running.aMainCurrent}</span>}
-        </span>
-        <span className="muted small run-account-where">{t.running.spareWhere}</span>
-        <span className="muted small run-account-count" />
+        <ProviderMark provider={PROVIDER_OF_APP[app] ?? app} size="sm" />
+        <div className="run-account-id">
+          <span className="run-account-name">
+            <strong>{account.account}</strong>
+          </span>
+          <span className="run-account-sub">
+            {plan !== '' && <span className="run-account-plan">{plan}</span>}
+            {account.current && <span className="run-account-plan">{t.running.aMainCurrent}</span>}
+            <span className="run-account-where">{t.running.spareWhere}</span>
+          </span>
+        </div>
+        <span className="run-account-load" />
         <span className="run-account-state">
           {empty ? <Pill tone="danger">{t.running.accountOutUntil(formatTime(account.quota?.resets_at ?? '', t.dateLocale))}</Pill>
-            : account.quota !== undefined ? <Pill tone={account.quota.left_percent <= 10 ? 'warn' : 'muted'}>{t.running.accountLeft(account.quota.left_percent)}</Pill>
-            : account.balance !== undefined ? <Pill tone="muted">{t.running.accountBalance(account.balance)}</Pill>
+            : account.quota !== undefined || account.balance !== undefined ? <span className="run-account-quota"><QuotaLeft account={{ pool: '', tasks: 0, limit: null, room: null, quota: account.quota, balance: account.balance }} /></span>
             : null}
         </span>
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(account.account)} />
       </div>
-      {open && <AccountUse app={app} accountKey={account.key} accounts={[]} used name={account.account} onChanged={onChanged} />}
       {open && (
-        <div className="run-account-spare">
-          <span className="muted small">{t.running.spareHint}</span>
-          <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.setAccountPool({ app, pool: 'default', main_account: account.key }), t.running.mainSet).then(onChanged)}>{t.running.setMain}</ActionButton>
+        <div className="run-account-panel">
+          <div className="run-account-controls">
+            <AccountUse app={app} accountKey={account.key} accounts={[]} used name={account.account} onChanged={onChanged} />
+          </div>
+          <div className="run-account-spare">
+            <span className="muted small">{t.running.spareHint}</span>
+            <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.setAccountPool({ app, pool: 'default', main_account: account.key }), t.running.mainSet).then(onChanged)}>{t.running.setMain}</ActionButton>
+          </div>
         </div>
       )}
     </li>
@@ -673,9 +827,11 @@ function Colab({ colab, onChanged }: { colab: ColabState; onChanged: () => void 
         </dl>
       )}
       {accounts.length > 0 && (
-        <ul className="run-accounts">
-          {accounts.map((account) => <ColabAccount key={account.id} account={account} runtimes={runtimes.filter((runtime) => runtime.account === account.id)} />)}
-        </ul>
+        <div className="run-card">
+          <ul className="run-accounts">
+            {accounts.map((account) => <ColabAccount key={account.id} account={account} runtimes={runtimes.filter((runtime) => runtime.account === account.id)} />)}
+          </ul>
+        </div>
       )}
       {jobs.length > 0 && (
         <ul className="run-colab-jobs" aria-label={t.running.colabJobs}>
@@ -790,6 +946,7 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
           </button>
         </div>
       </div>
+      <div className="run-card">
       {listed === 0 ? (
         unused.length === 0 && <p className="muted run-empty">{t.running.accountsEmpty}</p>
       ) : (
@@ -803,8 +960,8 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
               name: group[0].account ?? accountName(group[0], t),
               spare: false,
               row: group.length === 1
-                ? <AccountRow key={`${group[0].app}/${group[0].pool}`} account={group[0]} perAccount={load.per_account_limit} onChanged={onChanged} />
-                : <AccountGroup key={`${group[0].app}/${group[0].account_key}`} group={group} perAccount={load.per_account_limit} onChanged={onChanged} />,
+                ? <AccountRow key={`${group[0].app}/${group[0].pool}`} account={group[0]} perAccount={load.per_account_limit} keep={load.quota_reserve ?? null} onChanged={onChanged} />
+                : <AccountGroup key={`${group[0].app}/${group[0].account_key}`} group={group} perAccount={load.per_account_limit} keep={load.quota_reserve ?? null} onChanged={onChanged} />,
             })),
             ...spare[index].map((account) => ({ rank: RANK.normal as number, usual: false, name: account.account, spare: true, row: <SpareRow key={`${entry.app}/tool/${account.key}`} app={entry.app} account={account} onChanged={onChanged} /> })),
           ].sort((one, other) => one.rank - other.rank || Number(other.usual) - Number(one.usual) || one.name.localeCompare(other.name) || Number(one.spare) - Number(other.spare)).map((item) => item.row))}
@@ -816,6 +973,7 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
           <AccountForm
             account={null}
             perAccount={load.per_account_limit}
+            keep={load.quota_reserve ?? null}
             onDone={() => {
               setAdding(false);
               onChanged();
@@ -823,6 +981,7 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
           />
         </div>
       )}
+      </div>
       <p className="muted small run-note">
         {t.running.accountsHint}
         {load.link && (load.link.problem !== null
@@ -963,7 +1122,7 @@ export function RunningView() {
 
   if (view === null) {
     return (
-      <main className="page sheet">
+      <main className="page sheet page-desk">
         <div className="page-inner">
           <header className="page-head">
             <div>
@@ -1007,7 +1166,7 @@ export function RunningView() {
   }));
 
   return (
-    <main className="page sheet">
+    <main className="page sheet page-desk">
       <div className="page-inner run">
         <header className="page-head">
           <div>
@@ -1022,11 +1181,13 @@ export function RunningView() {
             <span className="viz-tile-label">{t.running.tileTasks}</span>
             <span className="viz-tile-value">{view.load.tasks.running}{view.load.tasks.limit !== null && <span className="run-of"> / {view.load.tasks.limit}</span>}</span>
             <span className="muted small">{view.load.over_limit ? t.running.tasksOver : view.load.tasks.room === null ? t.running.tasksNoLimit : view.load.tasks.room === 0 ? t.running.tasksFull : t.running.tasksRoom(view.load.tasks.room)}</span>
+            {view.load.tasks.limit !== null && <Meter value={view.load.tasks.running / view.load.tasks.limit} tone={view.load.over_limit ? 'danger' : view.load.tasks.room === 0 ? 'warn' : 'accent'} />}
           </div>
           <div className="viz-tile">
             <span className="viz-tile-label">{t.running.tileWindows}</span>
             <span className="viz-tile-value">{windows.busy}<span className="run-of"> / {windows.total}</span></span>
             <span className="muted small">{t.running.tileWindowsDetail}</span>
+            {windows.total > 0 && <Meter value={windows.busy / windows.total} tone="accent" />}
           </div>
           <div className={`viz-tile ${stalled > 0 ? 'run-tile-alert' : ''}`}>
             <span className="viz-tile-label">{t.running.tileStalled}</span>
@@ -1067,11 +1228,12 @@ export function RunningView() {
                       const pool = group.find((entry) => entry.out_of_quota_until !== undefined) ?? group[0];
                       const tasks = pool.account_tasks ?? pool.tasks;
                       return (
-                        <div key={pool.pool} className={pool.out_of_quota_until !== undefined ? 'run-pool-out' : group.every((entry) => entry.room === 0) ? 'run-pool-full' : ''}>
+                        <div key={pool.pool} className={pool.out_of_quota_until !== undefined ? 'run-pool-out' : group.every((entry) => entry.room === 0) ? 'run-pool-full' : ''} title={pool.reserve?.reached ? t.running.keepReachedTitle : undefined}>
                           <dt title={group.map((entry) => t.running.poolTitle(entry.pool)).join('\n')}>{group.length > 1 ? (pool.account ?? accountName(pool, t)) : accountName(pool, t)}</dt>
                           <dd>
                             {pool.out_of_quota_until !== undefined ? t.running.accountOut
                               : pool.resting_until !== undefined ? t.running.accountResting(formatTime(pool.resting_until, t.dateLocale))
+                              : pool.reserve?.reached ? t.running.keepReached
                               : <>{pool.limit === null ? t.running.poolTasks(tasks) : t.running.poolTasksOf(tasks, pool.limit)}{pool.quota !== undefined && <span className="muted"> · {t.running.accountLeft(pool.quota.left_percent)}</span>}</>}
                           </dd>
                         </div>

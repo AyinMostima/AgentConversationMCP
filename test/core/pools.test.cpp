@@ -484,3 +484,55 @@ TEST_CASE("the operator says which accounts are used before the others, and the 
     REQUIRE(next({{1, true, 60, 2}, {1, true, 60, 1}}) == 1);
     REQUIRE(next({{1, true, std::nullopt, 1}, {1, true, std::nullopt, 1}}) == 0);
 }
+
+TEST_CASE("the operator keeps a part of an account's quota from being used up", "[pools]") {
+    Fixture f;
+    f.pools.seen("codex", "cli-a", "");
+    // A percentage of the quota window, an amount of a prepaid balance; null follows the number for every account again.
+    auto pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"reserve_percent", 15}}, "operator");
+    REQUIRE(pool.reserve_percent == 15);
+    REQUIRE_FALSE(pool.reserve_amount.has_value());
+    REQUIRE(acm::AccountPools::view_of(pool).at("reserve_percent") == 15);
+    pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"reserve_amount", 20.129}}, "operator");
+    REQUIRE(pool.reserve_percent == 15);
+    REQUIRE(pool.reserve_amount == 20.13);
+    REQUIRE(f.find("codex", "cli-a")->reserve_amount == 20.13);
+    // 0 is said too: this account keeps nothing, whatever the number for every account.
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-a"}, {"reserve_percent", 0}}, "operator").reserve_percent == 0);
+    REQUIRE(acm::AccountPools::view_of(*f.find("codex", "cli-a")).at("reserve_percent") == 0);
+    for (const json& wrong : {json{{"reserve_percent", 100}}, json{{"reserve_percent", -1}}, json{{"reserve_percent", "10"}}, json{{"reserve_percent", 2.5}},
+                              json{{"reserve_amount", -0.01}}, json{{"reserve_amount", "5"}}, json{{"reserve_amount", 2000000000.0}}}) {
+        json args = {{"app", "codex"}, {"pool", "cli-a"}};
+        args.update(wrong);
+        REQUIRE(error_code([&] { f.change(args); }) == "INVALID_ARGUMENT");
+    }
+    // Another change leaves it, and so does putting limits and rests back; the usual account stays on record for it alone.
+    REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-a"}, {"limit", 2}}).reserve_amount == 20.13);
+    REQUIRE(f.change({{"app", "claude"}, {"reserve_percent", 30}, {"limit", 3}}, "operator").reserve_percent == 30);
+    REQUIRE(f.database.transaction([&] { return f.pools.restore("operator"); }) == 2);
+    REQUIRE(f.find("codex", "cli-a")->reserve_amount == 20.13);
+    REQUIRE(f.find("claude", "default")->reserve_percent == 30);
+    pool = f.change({{"app", "codex"}, {"pool", "cli-a"}, {"reserve_percent", nullptr}, {"reserve_amount", nullptr}}, "operator");
+    REQUIRE_FALSE(pool.reserve_percent.has_value());
+    REQUIRE_FALSE(pool.reserve_amount.has_value());
+    REQUIRE_FALSE(acm::AccountPools::view_of(pool).contains("reserve_amount"));
+
+    const auto at = [](std::optional<std::int64_t> left, const char* balance, std::int64_t percent, double amount) {
+        return acm::AccountPools::at_reserve(left, balance, percent, amount);
+    };
+    // Down to what is kept, or below it.
+    REQUIRE(at(15, "", 15, 0));
+    REQUIRE(at(3, "", 15, 0));
+    REQUIRE_FALSE(at(16, "", 15, 0));
+    REQUIRE(at(std::nullopt, "20.00", 0, 20));
+    REQUIRE(at(std::nullopt, "0.00", 0, 20));
+    REQUIRE_FALSE(at(std::nullopt, "20.01", 0, 20));
+    // Either of the two is enough.
+    REQUIRE(at(90, "5.00", 10, 20));
+    REQUIRE(at(5, "500.00", 10, 20));
+    // Nothing is kept by 0, and what is not known holds nothing back: an empty balance is not "used up".
+    REQUIRE_FALSE(at(0, "0.00", 0, 0));
+    REQUIRE_FALSE(at(std::nullopt, "", 50, 50));
+    REQUIRE_FALSE(at(std::nullopt, "plenty", 0, 50));
+    REQUIRE_FALSE(at(std::nullopt, "12.5 USD", 0, 50));
+}

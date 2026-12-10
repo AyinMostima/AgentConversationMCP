@@ -471,6 +471,33 @@ json Delivery::hook(const Session& session, const json& args) {
                 }
             }
         }
+        // A task that this window runs in the lobby, window to window: what it sends says so,
+        // and so does this hook, at most every kChannelAskSeconds, until the traffic is in a
+        // channel of its own (where sessions may open one).
+        if (!urgent_only && text_setting(database_, "agent_channels").value_or("1") == "1") {
+            Statement asked = database_.query("SELECT channel_asked_at FROM windows WHERE window_id = ?", window.window_id);
+            asked.step();
+            if (asked.optional_text(0).value_or("") <= to_rfc3339(moment - std::chrono::seconds(kChannelAskSeconds))) {
+                Conversations conversations(database_, events_, clock_);
+                if (const std::int64_t count = conversations.lobby_dispatches(window.window_id); count >= Conversations::kChannelAskAfter) {
+                    const std::string block =
+                        std::format("[ACM] This conversation sent {} messages to windows in the lobby within the last {} hours: "
+                                    "that is one task's traffic, and it belongs in a channel of its own. If check_in shows a "
+                                    "channel for that task, write there. If not, open it now, before the next such message: "
+                                    "one call of propose_conversation with task_code, title, goal and to_windows (the windows "
+                                    "you work with). It opens at once and returns a conversation_id: write there from then on, "
+                                    "and give workers that conversation_id for their reports. The lobby is for what every "
+                                    "session should see.",
+                                    count, Conversations::kChannelSpanSeconds / 3600);
+                    const std::string rest = result.at("text").get<std::string>();
+                    result["text"] = rest.empty() ? block : block + "\n\n" + rest;
+                    result["channel_due"] = true;
+                    if (!peek) {
+                        database_.execute("UPDATE windows SET channel_asked_at = ? WHERE window_id = ?", now, window.window_id);
+                    }
+                }
+            }
+        }
         // A conversation that was summarized since this window last read it: the digest is
         // put in front of the window once, in place of the messages it covers.
         if (!urgent_only) {

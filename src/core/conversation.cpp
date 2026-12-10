@@ -409,6 +409,16 @@ std::optional<Conversations::DigestOwed> Conversations::digest_owed(std::string_
     return owed;
 }
 
+std::int64_t Conversations::lobby_dispatches(std::string_view window_id) {
+    Statement count = database_.query(
+        "SELECT COUNT(*) FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id AND c.kind = 'lobby' "
+        "WHERE m.rowid > (SELECT COALESCE(MAX(rowid), 0) FROM messages) - ? AND m.author_window_id = ? AND m.created_at >= ? "
+        "AND EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id)",
+        kChannelScanMessages, window_id, to_rfc3339(clock_() - std::chrono::seconds(kChannelSpanSeconds)));
+    count.step();
+    return count.integer(0);
+}
+
 bool Conversations::digest_due(const Session& session, std::string_view conversation_id, const std::string* window_id) {
     return digest_due(session.session_id, conversation_id, window_id);
 }

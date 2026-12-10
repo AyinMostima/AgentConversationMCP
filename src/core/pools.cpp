@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <chrono>
 #include <format>
 
@@ -92,6 +94,12 @@ AccountPools::Pool parse(std::string_view key, const std::string& stored) {
     pool.main = text("main");
     pool.off = value.contains("off") && value.at("off").is_boolean() && value.at("off").get<bool>();
     pool.priority = text("priority") == "first" || text("priority") == "last" ? text("priority") : std::string();
+    if (value.contains("reserve_percent") && value.at("reserve_percent").is_number_integer()) {
+        pool.reserve_percent = value.at("reserve_percent").get<std::int64_t>();
+    }
+    if (value.contains("reserve_amount") && value.at("reserve_amount").is_number()) {
+        pool.reserve_amount = value.at("reserve_amount").get<double>();
+    }
     pool.changed_by = text("by");
     pool.changed_at = text("at");
     return pool;
@@ -117,6 +125,22 @@ std::optional<std::string> named_text(const json& args, const char* field, std::
 }
 
 }  // namespace
+
+double AccountPools::amount_of(double value) {
+    return std::round(value * 100.0) / 100.0;
+}
+
+bool AccountPools::at_reserve(const std::optional<std::int64_t>& left, std::string_view balance, std::int64_t percent, double amount) {
+    if (percent > 0 && left && *left <= percent) {
+        return true;
+    }
+    if (amount > 0.0 && !balance.empty()) {
+        double has = 0.0;
+        const auto [end, error] = std::from_chars(balance.data(), balance.data() + balance.size(), has);
+        return error == std::errc() && end == balance.data() + balance.size() && has <= amount;
+    }
+    return false;
+}
 
 int AccountPools::rank_of(std::string_view priority) {
     return priority == "first" ? 0 : priority == "last" ? 2 : 1;
@@ -168,6 +192,12 @@ json AccountPools::view_of(const Pool& pool) {
     }
     if (!pool.priority.empty()) {
         view["priority"] = pool.priority;
+    }
+    if (pool.reserve_percent) {
+        view["reserve_percent"] = *pool.reserve_percent;
+    }
+    if (pool.reserve_amount) {
+        view["reserve_amount"] = *pool.reserve_amount;
     }
     if (!pool.changed_by.empty()) {
         view["changed_by"] = pool.changed_by;
@@ -247,6 +277,12 @@ void AccountPools::store(const Pool& pool) {
     }
     if (!pool.priority.empty()) {
         value["priority"] = pool.priority;
+    }
+    if (pool.reserve_percent) {
+        value["reserve_percent"] = *pool.reserve_percent;
+    }
+    if (pool.reserve_amount) {
+        value["reserve_amount"] = *pool.reserve_amount;
     }
     if (!pool.changed_by.empty()) {
         value["by"] = pool.changed_by;
@@ -390,8 +426,24 @@ AccountPools::Pool AccountPools::change(const json& args, std::string_view by, s
         changed.push_back("priority");
         pool.priority = wanted == "normal" ? std::string() : wanted;
     }
+    if (args.contains("reserve_percent")) {
+        const json& percent = args.at("reserve_percent");
+        if (!percent.is_null() && (!percent.is_number_integer() || percent.get<std::int64_t>() < 0 || percent.get<std::int64_t>() > kMaxReservePercent)) {
+            fail("INVALID_ARGUMENT", std::format("reserve_percent must be 0 to {} (percent of the quota that is kept), or null to follow the number for every account", kMaxReservePercent));
+        }
+        changed.push_back("reserve_percent");
+        pool.reserve_percent = percent.is_null() ? std::nullopt : std::optional<std::int64_t>(percent.get<std::int64_t>());
+    }
+    if (args.contains("reserve_amount")) {
+        const json& amount = args.at("reserve_amount");
+        if (!amount.is_null() && (!amount.is_number() || !(amount.get<double>() >= 0.0) || amount.get<double>() > kMaxReserveAmount)) {
+            fail("INVALID_ARGUMENT", "reserve_amount must be an amount of 0 or more (what is kept of a prepaid balance), or null to follow the number for every account");
+        }
+        changed.push_back("reserve_amount");
+        pool.reserve_amount = amount.is_null() ? std::nullopt : std::optional<double>(amount_of(amount.get<double>()));
+    }
     if (changed.empty()) {
-        fail("INVALID_ARGUMENT", "name what to change: limit, rest_until, label, note, home, launcher, workdir, main_account, off, priority, or forget");
+        fail("INVALID_ARGUMENT", "name what to change: limit, rest_until, label, note, home, launcher, workdir, main_account, off, priority, reserve_percent, reserve_amount, or forget");
     }
     if (!stored && !known_.contains(key) && known_.size() >= kMaxPools) {
         fail("TOO_MANY_POOLS", std::format("{} accounts are on record already; forget one that is gone first", kMaxPools));
@@ -407,6 +459,8 @@ AccountPools::Pool AccountPools::change(const json& args, std::string_view by, s
                     {"limit", pool.limit ? json(*pool.limit) : json(nullptr)},
                     {"rest_until", pool.rest_until.empty() ? json(nullptr) : json(pool.rest_until)},
                     {"priority", pool.priority.empty() ? json("normal") : json(pool.priority)},
+                    {"reserve_percent", pool.reserve_percent ? json(*pool.reserve_percent) : json(nullptr)},
+                    {"reserve_amount", pool.reserve_amount ? json(*pool.reserve_amount) : json(nullptr)},
                     {"by", std::string(by)}});
     return pool;
 }
@@ -686,7 +740,7 @@ std::int64_t AccountPools::restore(std::string_view by) {
         pool.limit.reset();
         pool.rest_until.clear();
         // The usual account is on record only for what was set: when nothing is left, neither is it.
-        if (pool.pool == "default" && !pool.described() && !pool.off && pool.priority.empty()) {
+        if (pool.pool == "default" && !pool.described() && !pool.off && pool.priority.empty() && !pool.reserve_percent && !pool.reserve_amount) {
             erase_setting(database_, key);
             known_.erase(key);
         } else {

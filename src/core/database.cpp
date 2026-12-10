@@ -604,6 +604,11 @@ constexpr const char* kMigrations[] = {
     );
     ALTER TABLE windows ADD COLUMN digest_asked_at TEXT;
     )sql",
+    // 037 - when a window was last told by its hook to open a channel for the task it runs
+    // in the lobby.
+    R"sql(
+    ALTER TABLE windows ADD COLUMN channel_asked_at TEXT;
+    )sql",
 };
 
 }  // namespace

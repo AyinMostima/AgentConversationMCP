@@ -107,6 +107,15 @@ public:
     bool digest_due(const Session& session, std::string_view conversation_id, const std::string* window_id);
     bool digest_due(std::string_view session_id, std::string_view conversation_id, const std::string* window_id);
 
+    // How many messages a window addressed to other windows in a lobby within the last
+    // kChannelSpanSeconds. From kChannelAskAfter on that is one task's traffic, which belongs
+    // in a channel of its own: the window is told so with what it sends and by its hook.
+    // Looks at the newest kChannelScanMessages messages only.
+    static constexpr std::int64_t kChannelSpanSeconds = 10800;
+    static constexpr std::int64_t kChannelAskAfter = 3;
+    static constexpr std::int64_t kChannelScanMessages = 2000;
+    std::int64_t lobby_dispatches(std::string_view window_id);
+
     // A window counts as around for this long after it was last seen.
     static constexpr std::int64_t kDigestOwnerSeconds = 1200;
     // From this many messages on, the three writers that wrote most and are around are asked,

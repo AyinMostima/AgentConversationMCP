@@ -163,6 +163,8 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     await register(cockpit, INSTANCES);
     const ports = { mcpPort: await freePort(), corePort: await freePort() };
     service = await startService({ dataDir, ...ports });
+    // Keep parallel ceilings high so ambient CLI tasks on the host do not zero out pool room during quota tests.
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 200, parallel_limit_total: 500 });
     instance = ['--data-dir', dataDir, '--core-port', String(ports.corePort), '--mcp-port', String(ports.mcpPort)];
     codex = await bridge('codex');
     claude = await bridge('claude', { CLAUDE_CODE_SESSION_ID: 'conv-lead' });
@@ -443,6 +445,62 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     // What is asked for is checked.
     await assert.rejects(service.admin('PUT', '/api/v1/running/pools', { app: 'codex', account_key: 'not a key', off: true }), { code: 'INVALID_ARGUMENT' });
     await assert.rejects(service.admin('PUT', '/api/v1/running/pools', { app: 'codex', account_key: second.key }), { code: 'INVALID_ARGUMENT' });
+  });
+
+  it('keeps the part of an account\'s quota the operator sets aside: nothing more is started under an account that is down to it', async () => {
+    const view = async () => (await service.admin('GET', '/api/v1/running')).load;
+    const codex = (load) => load.applications.find((entry) => entry.app === 'codex');
+    const set = (name, change) => service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: name, ...change });
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 0, parallel_limit_total: 0 });
+    // Nothing is kept until the operator says so.
+    let load = await view();
+    assert.equal(load.quota_reserve, null);
+    assert.ok(codex(load).pools.every((entry) => !('reserve' in entry)));
+    const left = (await pool('cli-bbb')).quota.left_percent;
+    assert.equal((await pool('cli-key')).balance, '12.50');
+    // Said for one account: a percentage of its quota window. Its other folder shares the account, and what is kept of it.
+    const kept = await set('cli-bbb', { reserve_percent: left });
+    assert.equal(kept.account.reserve_percent, left);
+    for (const name of ['cli-bbb', 'inst-ccc']) {
+      const entry = await pool(name);
+      assert.deepEqual([entry.room, entry.reserve], [0, { percent: left, own_percent: true, reached: true }], name);
+    }
+    // One percent less is kept: it takes tasks again.
+    await set('cli-bbb', { reserve_percent: left - 1 });
+    assert.deepEqual([(await pool('cli-bbb')).room, (await pool('cli-bbb')).reserve], [null, { percent: left - 1, own_percent: true }]);
+    // A prepaid key: an amount of its balance.
+    await set('cli-key', { reserve_amount: 12.5 });
+    assert.deepEqual([(await pool('cli-key')).room, (await pool('cli-key')).reserve], [0, { amount: 12.5, own_amount: true, reached: true }]);
+    const told = (await call(claude, 'running_load')).result;
+    assert.match(told.advice, /reserve\.reached/);
+    assert.equal(codex(told).accounts_at_reserve, 1);
+    assert.notEqual(codex(told).start_under, 'cli-key');
+    await set('cli-key', { reserve_amount: 12.49 });
+    assert.equal((await pool('cli-key')).room, null);
+    // For every account at once; an account that was given a number of its own keeps that, also 0.
+    const settings = await service.admin('PUT', '/api/v1/settings', { quota_reserve_percent: 99, quota_reserve_amount: 500 });
+    assert.deepEqual([settings.quota_reserve_percent, settings.quota_reserve_amount], [99, 500]);
+    load = (await call(claude, 'running_load')).result;
+    assert.deepEqual(load.quota_reserve, { percent: 99, amount: 500 });
+    assert.deepEqual((await pool('cli-aaa')).reserve, { percent: 99, amount: 500, reached: true });
+    assert.equal((await pool('cli-bbb')).reserve.reached, undefined);
+    assert.equal((await pool('cli-key')).reserve.reached, undefined);
+    await set('cli-key', { reserve_amount: null });
+    assert.deepEqual((await pool('cli-key')).reserve, { percent: 99, amount: 500, reached: true });
+    await set('cli-key', { reserve_amount: 0 });
+    assert.equal((await pool('cli-key')).room, null);
+    // It is the operator's: a session cannot set it, and only what makes sense is taken.
+    const refused = await call(claude, 'set_account_pool', { app: 'codex', pool: 'cli-aaa', reserve_percent: 0 });
+    assert.equal(refused.ok, false);
+    await assert.rejects(set('cli-aaa', { reserve_percent: 100 }), { code: 'INVALID_ARGUMENT' });
+    await assert.rejects(service.admin('PUT', '/api/v1/settings', { quota_reserve_amount: -1 }), { code: 'INVALID_ARGUMENT' });
+    // Putting limits and rests back leaves what is kept; it is taken away by name.
+    await service.admin('DELETE', '/api/v1/running/pools');
+    assert.equal((await pool('cli-bbb')).reserve.percent, left - 1);
+    await set('cli-bbb', { reserve_percent: null });
+    await set('cli-key', { reserve_amount: null });
+    await service.admin('PUT', '/api/v1/settings', { quota_reserve_percent: 0, quota_reserve_amount: 0, parallel_limit_per_pool: 6, parallel_limit_total: 12 });
+    assert.ok(codex(await view()).pools.every((entry) => !('reserve' in entry)));
   });
 
   it('shortens names, reads quotas of any shape and falls back to the lists beside the register', async () => {

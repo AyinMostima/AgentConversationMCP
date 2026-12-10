@@ -4,7 +4,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { Stats } from './api';
 import { LoadFailed, useConsole, type Failure } from './App';
-import { CLIENT_OF_PROVIDER, MoreButton, Segmented, clientDisplayName, formatTime } from './format';
+import { CLIENT_OF_PROVIDER, MoreButton, ProviderMark, Segmented, clientDisplayName, formatTime } from './format';
 import { useI18n, type Messages } from './i18n';
 
 type Range = '1' | '7' | '30';
@@ -206,12 +206,18 @@ function Parts({ parts, total, label }: { parts: { key: string; label: string; v
   );
 }
 
-function Tile({ label, value, note }: { label: string; value: string; note?: string }) {
+/** One figure of the period; `share` (0 to 1) draws a thin bar under it. */
+function Tile({ label, value, note, share, tone = 'accent' }: { label: string; value: string; note?: string; share?: number; tone?: 'accent' | 'ok' | 'warn' }) {
   return (
     <div className="viz-tile">
       <span className="viz-tile-label">{label}</span>
       <strong className="viz-tile-value">{value}</strong>
       {note !== undefined && <span className="muted small">{note}</span>}
+      {share !== undefined && (
+        <span className={`meter meter-${tone}`} aria-hidden="true">
+          <span className="meter-fill" style={{ width: `${Math.max(0, Math.min(1, share)) * 100}%` }} />
+        </span>
+      )}
     </div>
   );
 }
@@ -237,7 +243,7 @@ function QuotaCard() {
     .map((session) => {
       const agent = data.agents.find((entry) => entry.agent_id === session.agent_id);
       const client = CLIENT_OF_PROVIDER[agent?.provider ?? ''];
-      return { id: session.session_id, name: `${agent?.display_name ?? session.label} · ${session.label}`, client, limit: client === undefined ? undefined : limits[client] };
+      return { id: session.session_id, name: `${agent?.display_name ?? session.label} · ${session.label}`, provider: agent?.provider ?? null, client, limit: client === undefined ? undefined : limits[client] };
     })
     .filter((row) => row.client !== undefined);
   if (rows.length === 0) {
@@ -255,6 +261,7 @@ function QuotaCard() {
         {rows.map((row) => (
           <li key={row.id} className={row.limit === undefined ? '' : 'is-out'}>
             <div className="quota-row">
+              <ProviderMark provider={row.provider} size="sm" />
               <span className="quota-name">{row.name}</span>
               {row.limit === undefined ? (
                 <span className="state state-done">{t.overview.quotaOk}</span>
@@ -302,7 +309,7 @@ export function OverviewView() {
   const handed = stats === null ? 0 : stats.deliveries.ok + stats.deliveries.failed;
   const out = Object.entries(data.client_limits ?? {});
   return (
-    <main className="page sheet">
+    <main className="page sheet page-desk">
       <div className="page-inner viz">
         <header className="page-head">
           <div>
@@ -334,10 +341,10 @@ export function OverviewView() {
         ) : (
           <>
             <div className="viz-tiles">
-              <Tile label={t.overview.messages} value={String(stats.messages)} />
-              <Tile label={t.overview.urgent} value={String(stats.urgent)} />
-              <Tile label={t.overview.activeWindows} value={String(stats.active_windows)} />
-              <Tile label={t.overview.handedOver} value={handed === 0 ? '—' : `${Math.round((stats.deliveries.ok / handed) * 100)}%`} note={handed === 0 ? t.overview.handedOverNone : `${stats.deliveries.ok} / ${handed}`} />
+              <Tile label={t.overview.messages} value={String(stats.messages)} note={range === '1' ? undefined : t.overview.dailyAverage((stats.messages / Number(range)).toFixed(stats.messages / Number(range) >= 10 ? 0 : 1))} />
+              <Tile label={t.overview.urgent} value={String(stats.urgent)} note={stats.messages === 0 ? undefined : t.overview.urgentShare(Math.round((stats.urgent / stats.messages) * 100))} share={stats.messages === 0 ? undefined : stats.urgent / stats.messages} tone="warn" />
+              <Tile label={t.overview.activeWindows} value={String(stats.active_windows)} note={t.overview.activeWindowsNote} />
+              <Tile label={t.overview.handedOver} value={handed === 0 ? '—' : `${Math.round((stats.deliveries.ok / handed) * 100)}%`} note={handed === 0 ? t.overview.handedOverNone : `${stats.deliveries.ok} / ${handed}`} share={handed === 0 ? undefined : stats.deliveries.ok / handed} tone="ok" />
             </div>
             <QuotaCard />
             <TimeChart stats={stats} />

@@ -108,15 +108,27 @@ function Brand() {
   const { t } = useI18n();
   return (
     <div className="brand">
-      {/* The AGORA mark in its heavy cut for small sizes; scripts/build-icon.mjs draws the same shapes. */}
-      <svg width="20" height="20" viewBox="0 0 512 512" aria-hidden="true">
-        <rect width="512" height="512" rx="114" className="brand-tile" />
-        <path
-          transform="rotate(-35 256 256) translate(256 256) scale(0.9) translate(-256 -256)"
-          d="M241 93.520A170 170 0 1 0 241 418.480A170 170 0 0 1 241 93.520ZM271 93.520A170 170 0 1 1 271 418.480A170 170 0 0 0 271 93.520Z"
-          className="brand-glyph"
-        />
-        <path d="M256 202l54 54-54 54-54-54z" className="brand-glyph" />
+      {/* The AGORA mark in its heavy cut for small sizes; scripts/build-icon.mjs draws the same shapes in the same colours. */}
+      <svg className="brand-mark" width="24" height="24" viewBox="0 0 512 512" aria-hidden="true">
+        <defs>
+          <radialGradient id="brand-tile" cx="0.5" cy="0.46" r="0.75">
+            <stop offset="0" stopColor="#47586F" />
+            <stop offset="0.5" stopColor="#394859" />
+            <stop offset="1" stopColor="#28323F" />
+          </radialGradient>
+          <linearGradient id="brand-gold" gradientUnits="userSpaceOnUse" x1="150" y1="80" x2="370" y2="440">
+            <stop offset="0" stopColor="#F2D32E" />
+            <stop offset="1" stopColor="#D9B20E" />
+          </linearGradient>
+        </defs>
+        <rect width="512" height="512" rx="114" fill="url(#brand-tile)" />
+        <g fill="url(#brand-gold)">
+          <path
+            transform="rotate(-35 256 256) translate(256 256) scale(0.9) translate(-256 -256)"
+            d="M241 93.52A170 170 0 1 0 241 418.48A170 170 0 0 1 241 93.52ZM271 93.52A170 170 0 1 1 271 418.48A170 170 0 0 0 271 93.52Z"
+          />
+          <path d="M256 202l54 54-54 54-54-54z" />
+        </g>
       </svg>
       <span className="brand-name">{t.brandName}</span>
       <span className="brand-tagline">{t.brandTagline}</span>

@@ -300,6 +300,22 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
                                  "channel (list_conversations shows them; propose_conversation opens one), and a report "
                                  "or question for one conversation goes to its window (to_windows).";
         }
+        // Work on a task that is run in the lobby, window to window: its sender is told to
+        // open the channel of that task, where sessions may open one.
+        if (window && !sent.at("to_windows").empty() && text_setting(database_, "agent_channels").value_or("1") == "1" &&
+            database_.query("SELECT 1 FROM conversations WHERE conversation_id = ? AND kind = 'lobby'",
+                            sent.at("conversation_id").get<std::string>())
+                .step()) {
+            if (const std::int64_t count = conversations_.lobby_dispatches(window->window_id); count >= Conversations::kChannelAskAfter) {
+                sent["channel_note"] =
+                    std::format("That is {} messages from this conversation to windows in the lobby within {} hours: one "
+                                "task's traffic. If check_in shows a channel for that task, write there. If not, open it "
+                                "once with propose_conversation (task_code, title, goal, and to_windows: the windows you "
+                                "work with); it opens at once and returns a conversation_id. Write there from then on, and "
+                                "give workers that conversation_id for their reports.",
+                                count, Conversations::kChannelSpanSeconds / 3600);
+            }
+        }
         return sent;
     }
     if (tool == "get_inbox") {
@@ -540,7 +556,29 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         // How many command-line tasks may run at once, in all and per account; 0 is no limit.
         const auto parallel_total = optional_integer(args, "parallel_limit_total", 0, 1000);
         const auto parallel_per_pool = optional_integer(args, "parallel_limit_per_pool", 0, 1000);
+        // How much of every account's quota is kept: percent of a quota window, amount of a prepaid balance; 0 keeps nothing.
+        const auto reserve_percent = optional_integer(args, "quota_reserve_percent", 0, AccountPools::kMaxReservePercent);
+        std::optional<double> reserve_amount;
+        if (args.contains("quota_reserve_amount")) {
+            const json& amount = args.at("quota_reserve_amount");
+            if (!amount.is_number() || !(amount.get<double>() >= 0.0) || amount.get<double>() > AccountPools::kMaxReserveAmount) {
+                fail("INVALID_ARGUMENT", "quota_reserve_amount must be an amount of 0 or more");
+            }
+            reserve_amount = AccountPools::amount_of(amount.get<double>());
+        }
         database_.transaction([&] {
+            if (reserve_percent || reserve_amount) {
+                if (reserve_percent) {
+                    store_text_setting(database_, "quota_reserve_percent", std::to_string(*reserve_percent));
+                }
+                if (reserve_amount) {
+                    store_text_setting(database_, "quota_reserve_amount", std::format("{:.2f}", *reserve_amount));
+                }
+                load_at_ = {};
+                events_.append("settings.changed", {}, "quota_reserve",
+                               {{"quota_reserve_percent", reserve_percent ? json(*reserve_percent) : json(nullptr)},
+                                {"quota_reserve_amount", reserve_amount ? json(*reserve_amount) : json(nullptr)}});
+            }
             if (parallel_total || parallel_per_pool) {
                 if (parallel_total) {
                     store_text_setting(database_, "parallel_limit_total", std::to_string(*parallel_total));
@@ -1738,6 +1776,9 @@ json ControlService::change_pool(const json& args, std::string_view by, bool by_
         if (args.contains("priority")) {
             fail("INVALID_ARGUMENT", "which accounts are used before the others is the operator's to say; running_load tells the order");
         }
+        if (args.contains("reserve_percent") || args.contains("reserve_amount")) {
+            fail("INVALID_ARGUMENT", "how much of an account's quota is kept is the operator's to say; running_load tells which accounts are down to it");
+        }
         // An account that is out of use is not a session's to write about, or to tune.
         if (args.contains("app") && args.at("app").is_string() &&
             pools_.is_off(args.at("app").get<std::string>(), args.contains("pool") && args.at("pool").is_string() ? args.at("pool").get<std::string>() : std::string())) {
@@ -1788,6 +1829,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     const json settings = settings_view();
     const std::int64_t total_limit = settings.at("parallel_limit_total").get<std::int64_t>();
     const std::int64_t pool_limit = settings.at("parallel_limit_per_pool").get<std::int64_t>();
+    const std::int64_t keep_percent = settings.at("quota_reserve_percent").get<std::int64_t>();
+    const double keep_amount = settings.at("quota_reserve_amount").get<double>();
     const auto room = [](std::int64_t limit, std::int64_t running) -> json {
         return limit == 0 ? json(nullptr) : json(std::max<std::int64_t>(0, limit - running));
     };
@@ -1847,6 +1890,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     bool over = total_limit != 0 && tasks > total_limit;
     bool full = total_limit != 0 && tasks >= total_limit;
     bool some_out = false;
+    bool some_kept = false;
     bool some_next = false;
     json listed = json::array();
     for (const auto& [app, tally] : applications) {
@@ -1899,6 +1943,9 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
         struct Shared {
             std::int64_t tasks = 0;
             std::string out_until;
+            // What is kept of the account, said for any of its folders: the most of them.
+            std::optional<std::int64_t> keep_percent;
+            std::optional<double> keep_amount;
         };
         std::map<std::string, Shared> shared;
         for (const Line& line : lines) {
@@ -1906,10 +1953,17 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 Shared& group = shared[line.link->key];
                 group.tasks += line.count;
                 group.out_until = std::max(group.out_until, line.out_until);
+                if (line.record != nullptr && line.record->reserve_percent) {
+                    group.keep_percent = std::max(group.keep_percent.value_or(0), *line.record->reserve_percent);
+                }
+                if (line.record != nullptr && line.record->reserve_amount) {
+                    group.keep_amount = std::max(group.keep_amount.value_or(0.0), *line.record->reserve_amount);
+                }
             }
         }
         json pools = json::array();
         std::size_t out = 0;
+        std::size_t kept_back = 0;
         std::size_t in_use = 0;
         std::string earliest;
         for (Line& line : lines) {
@@ -1919,9 +1973,14 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             }
             std::int64_t counted = line.count;
             json siblings = json::array();
+            // What is kept of its quota: said for this account, else the number for every account.
+            std::optional<std::int64_t> own_percent = line.record != nullptr ? line.record->reserve_percent : std::nullopt;
+            std::optional<double> own_amount = line.record != nullptr ? line.record->reserve_amount : std::nullopt;
             if (line.link && !line.link->key.empty()) {
                 const Shared& group = shared.at(line.link->key);
                 counted = group.tasks;
+                own_percent = group.keep_percent;
+                own_amount = group.keep_amount;
                 line.out_until = std::max(line.out_until, group.out_until);
                 for (const Line& other : lines) {
                     if (&other != &line && other.link && other.link->key == line.link->key && (everything || !other.off)) {
@@ -1960,16 +2019,44 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             const bool known = line.record != nullptr;
             const bool resting = known && !line.record->rest_until.empty();
             const bool is_out = !line.out_until.empty();
+            const std::int64_t percent = own_percent.value_or(keep_percent);
+            const double amount = own_amount.value_or(keep_amount);
+            // Down to what the operator keeps of it: nothing more is started under it.
+            const bool kept = !is_out && line.link &&
+                              AccountPools::at_reserve(line.link->left, line.link->balance, percent, amount);
             over = over || (line.limit != 0 && counted > line.limit);
             json entry = {{"pool", line.pool},
                           {"tasks", line.count},
                           {"limit", line.limit == 0 ? json(nullptr) : json(line.limit)},
-                          // An account that rests or is out of quota takes no task, whatever its limit.
-                          {"room", resting || is_out ? json(0) : room(line.limit, counted)}};
+                          // An account that rests, is out of quota or is down to what is kept takes no task, whatever its limit.
+                          {"room", resting || is_out || kept ? json(0) : room(line.limit, counted)}};
             if (line.rank != 1) {
                 entry["priority"] = line.record->priority;
             }
-            candidates.push_back({line.rank, !full && !resting && !is_out && (line.limit == 0 || counted < line.limit),
+            // What is kept of it, where that is more than nothing or the operator said so for this account.
+            if (percent > 0 || amount > 0.0 || (everything && (own_percent || own_amount))) {
+                json reserve = json::object();
+                if (percent > 0 || (everything && own_percent)) {
+                    reserve["percent"] = percent;
+                }
+                if (amount > 0.0 || (everything && own_amount)) {
+                    reserve["amount"] = amount;
+                }
+                // Said for this account, not the number for every account.
+                if (own_percent) {
+                    reserve["own_percent"] = true;
+                }
+                if (own_amount) {
+                    reserve["own_amount"] = true;
+                }
+                if (kept) {
+                    reserve["reached"] = true;
+                    kept_back += 1;
+                    some_kept = true;
+                }
+                entry["reserve"] = std::move(reserve);
+            }
+            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && (line.limit == 0 || counted < line.limit),
                                   line.link ? line.link->left : std::nullopt, counted});
             candidate_pools.push_back(line.pool);
             if (is_out) {
@@ -2052,6 +2139,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                           // Only when every account of the application is out: until the first of them is back.
                           {"out_of_quota_until", in_use != 0 && out == in_use ? json(earliest) : json(nullptr)},
                           {"accounts_out_of_quota", out},
+                          // Down to what the operator keeps of their quota: they take no further task.
+                          {"accounts_at_reserve", kept_back},
                           {"pools", std::move(pools)}});
         // For the operator: the accounts the multi-account tool manages, to say which the usual one is.
         if (everything) {
@@ -2075,6 +2164,10 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     if (some_out) {
         advice += " An account listed with out_of_quota_until takes no task before then: start under one that has room.";
     }
+    if (some_kept) {
+        advice += " An account listed with reserve.reached is down to the part of its quota the operator keeps: start no "
+                  "task under it.";
+    }
     if (some_next) {
         advice += " Start the next task of an application under the account its start_under names: that is the operator's "
                   "order (priority \"first\" before the others, \"last\" only when no other has room), then the most quota left.";
@@ -2084,6 +2177,11 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             // Under one account of one application (the default one, or an instance of a multi-account tool).
             {"per_account_limit", pool_limit == 0 ? json(nullptr) : json(pool_limit)},
             {"over_limit", over},
+            // What is kept of every account's quota, where the operator set it: accounts at it take no task.
+            {"quota_reserve", keep_percent > 0 || keep_amount > 0.0
+                                  ? json{{"percent", keep_percent > 0 ? json(keep_percent) : json(nullptr)},
+                                         {"amount", keep_amount > 0.0 ? json(keep_amount) : json(nullptr)}}
+                                  : json(nullptr)},
             // Whether a session may tune a single account (set_account_pool), and whether any is tuned now.
             {"accounts_adjustable", adjustable},
             {"accounts_adjusted", adjusted},
@@ -2255,7 +2353,10 @@ json ControlService::settings_view() {
             {"parallel_limit_total", std::stoll(text_setting(database_, "parallel_limit_total").value_or(std::to_string(kDefaultParallelTotal)))},
             {"parallel_limit_per_pool", std::stoll(text_setting(database_, "parallel_limit_per_pool").value_or(std::to_string(kDefaultParallelPerPool)))},
             // Whether sessions may tune single accounts within these limits.
-            {"parallel_agents_adjust", text_setting(database_, "parallel_agents_adjust").value_or("1") == "1"}};
+            {"parallel_agents_adjust", text_setting(database_, "parallel_agents_adjust").value_or("1") == "1"},
+            // What is kept of every account's quota: percent of its quota window, amount of a prepaid balance. 0 keeps nothing.
+            {"quota_reserve_percent", std::stoll(text_setting(database_, "quota_reserve_percent").value_or("0"))},
+            {"quota_reserve_amount", AccountPools::amount_of(std::stod(text_setting(database_, "quota_reserve_amount").value_or("0")))}};
 }
 
 // The name the tunnel asks for when the operator gave none: this installation's own, once made and kept.

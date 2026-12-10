@@ -60,6 +60,9 @@ public:
     static constexpr std::int64_t kReminderSeconds = 600;
     // A window that a digest falls to is told so with a prompt, at most this often.
     static constexpr std::int64_t kDigestAskSeconds = 1800;
+    // A window that runs a task in the lobby, window to window, is told by its hook to open
+    // the channel of that task, at most this often, for as long as it goes on.
+    static constexpr std::int64_t kChannelAskSeconds = 1800;
     static constexpr std::int64_t kReminderListed = 5;
     static constexpr std::size_t kReminderBytes = 200;
     static constexpr std::size_t kBodyBytes = 1200;

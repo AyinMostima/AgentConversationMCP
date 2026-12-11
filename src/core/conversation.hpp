@@ -52,6 +52,11 @@ public:
     // are not reused. Returns {deleted_messages}.
     json clear_messages(std::string_view conversation_id, const json& args);
 
+    // Deletes for good the messages whose ids are in the temporary table
+    // chosen_messages(message_id), with everything that hangs on them (see Tidy).
+    // Returns how many.
+    std::int64_t delete_chosen();
+
     // remove: deletes a conversation for good with everything in it. Not the
     // lobby, which every session of the project needs; clear it instead.
     json remove(std::string_view conversation_id);

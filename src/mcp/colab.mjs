@@ -281,7 +281,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
       body: JSON.stringify({ body: `[Colab] ${body}`.slice(0, 1800), recipient_session_ids: [owner.session_id], idempotency_key: `colab-${job.id}-${job.state}`, ...extra }),
       signal: AbortSignal.timeout(10_000),
-    }).then((response) => response.json(), () => ({ ok: false }));
+    }).then((response) => response.json()).catch(() => ({ ok: false }));
     // The window that asked is named when it still is one; otherwise the session reads it at its next check.
     const named = owner.window ? await send({ to_windows: [owner.window], urgent }) : { ok: false };
     if (!named.ok) {

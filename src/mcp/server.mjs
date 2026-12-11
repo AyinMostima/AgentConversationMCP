@@ -480,7 +480,10 @@ try {
   // nobody has the console open; the answer itself is not needed here.
   if (process.env.ACM_DISCOVER !== 'off') {
     setInterval(() => {
-      fetch(`${coreUrl}/api/v1/running`, { headers: { 'x-acm-admin-token': adminToken() }, signal: AbortSignal.timeout(10000) }).then((answer) => answer.arrayBuffer(), () => undefined);
+      // Reading the answer can time out as well: that must not end the gateway.
+      fetch(`${coreUrl}/api/v1/running`, { headers: { 'x-acm-admin-token': adminToken() }, signal: AbortSignal.timeout(10000) })
+        .then((answer) => answer.arrayBuffer())
+        .catch(() => undefined);
     }, 60000).unref();
   }
   // A system notification when a route stopped working. ACM_ALERTS=off is for tests.

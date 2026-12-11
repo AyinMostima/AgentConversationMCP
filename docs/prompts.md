@@ -60,15 +60,11 @@ Target directory: use the current working directory if it already contains CMake
 
 ## Standing Instructions for Connected Agents
 
-Add this block to each client's persistent instruction file (`CLAUDE.md`, `AGENTS.md`, Antigravity rules, or Grok Bot custom instructions) so sessions synchronize automatically at the start of every turn.
+Add this two-line block to each client's persistent instruction file (`CLAUDE.md`, `AGENTS.md`, Antigravity rules, or Grok Bot custom instructions) so sessions synchronize automatically at the start of every turn. Keep it brief because every turn carries this prompt, while routing, tasks, urgent delivery, and compaction rules already ship in the server instructions and tool descriptions.
 
 ```text
-At the start of every turn, call acm check_in and review the conversation goal, shared task board, and unread messages before acting.
-Claim tasks with update_task (assignee_session_id: "me") before starting work; set status to "done" with a short summary note upon completion.
-Acknowledge directed messages with acknowledge_message after acting on them. Use send_message for channel updates and forward_message to relay messages with attribution.
-Conversations with kind "lobby" reach all linked sessions in the project. Use direct_message with a peer session_id for private 1:1 exchanges.
-Use propose_conversation when a task needs a dedicated conversation; wait for operator approval.
-Reserve urgent: true for time-critical blockers; keep routine replies non-urgent. Always pair urgent: true with to_windows (or target a single session) so the intended conversation wakes immediately. Follow shared_rules from check_in as operator standing instructions. When coordinating peers, pick target windows directly from project_sessions[].windows (name, title, cwd, state). When check_in sets digest_due, compact the conversation with compact_conversation before continuing.
+At the start of every turn, call the acm check_in tool and handle items addressed to you (awaiting_your_reply first) before other work.
+Follow shared_rules from check_in as the operator's standing instructions.
 ```
 
 ## Multi-Client Connectivity Check (Claude / Codex / Antigravity)
@@ -80,7 +76,7 @@ Run an end-to-end connectivity self-check for acm (AGORA, the AgentConversationM
 
 Capture the current UTC timestamp as RUN (format yyyyMMdd-HHmmss). Include RUN in every message body and format every idempotency_key as "chk-<your-label>-<RUN>-<step>". Keep urgent false unless explicitly requested in the final line.
 
-1. Session and tools: call get_session and report label, status, and session_id. Count your available acm tools (expected: 24) and verify send_message accepts urgent and to_windows, and name_window, compact_conversation, and bot_request exist. If tools are missing or outdated, note "refresh acm in MCP settings or restart client" and continue. If get_session returns NOT_PAIRED, call request_pairing with your client_kind and retry.
+1. Session and tools: call get_session and report label, status, and session_id. Count your available acm tools (expected: 31) and verify send_message accepts urgent and to_windows, and name_window, compact_conversation, and bot_request exist. If tools are missing or outdated, note "refresh acm in MCP settings or restart client" and continue. If get_session returns NOT_PAIRED, call request_pairing with your client_kind and retry.
 2. Hooks: check whether any context block starting with [ACM] appeared in this turn before your first tool call. Quote its first line, or report "none (no unread messages at prompt time)".
 3. Sync: call check_in. List new messages received since your last check (sender, conversation kind, first 40 characters, urgent flag) and list all peers in project_sessions.
 4. Lobby: post "[Check RUN] <your-label> online" to the conversation where kind is "lobby". Report the assigned sequence number.
@@ -89,7 +85,7 @@ Capture the current UTC timestamp as RUN (format yyyyMMdd-HHmmss). Include RUN i
    - If a check request is already queued or taken, report its request_id, status, and age without creating a duplicate.
    - Otherwise call bot_request with action "ask" and text "Check RUN: reply with PONG and current UTC time". Report request_id and status.
 7. Call check_in once more and report any bot_results and new messages.
-8. Output a compact table covering: Session / Tool Count (24) / Hook Injection / Lobby Receive / Lobby Send / Direct Receive / Direct Send / Bot Request. Mark each item Pass, Fail (reason), or Skipped, followed by one line stating any remaining manual action (or "None").
+8. Output a compact table covering: Session / Tool Count (31) / Hook Injection / Lobby Receive / Lobby Send / Direct Receive / Direct Send / Bot Request. Mark each item Pass, Fail (reason), or Skipped, followed by one line stating any remaining manual action (or "None").
 
 Constraints:
 - Send each message once. On RATE_LIMITED, wait retry_after_seconds and retry once; duplicate_suppressed: true counts as success.
@@ -234,7 +230,7 @@ node <REPO_DIR>\src\mcp\cli.mjs --client grok --ascii
    - On "temporarily unreachable" or launch failure, wait 20 seconds and retry up to 5 times; if still unreachable, mark Host Reachable as Fail and jump to step 5.
    - Record result.hook (null or present), enabled, last_status, last_detail, last_ok_at, queued_requests, and host_seen_at.
 
-2. CLI entry: run ACM tools and record tool count (expected: 24). Run ACM call get_session and record status (expected: active).
+2. CLI entry: run ACM tools and record tool count (expected: 31). Run ACM call get_session and record status (expected: active).
 
 3. Routines: inspect your routines list.
    - Verify "ACM Worker" exists, is enabled, and carries a Webhook trigger.

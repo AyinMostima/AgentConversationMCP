@@ -246,7 +246,11 @@ json Conversations::compact(const Session* session, const json& args, const std:
                 fail("INVALID_ARGUMENT", std::format("the digest already covers up to message {}; it cannot go back", previous));
             }
             // The same range written again is a restructuring; a new range has to be worth a digest.
-            if (upto != previous && upto - previous < kDigestMinMessages) {
+            // Counted as they are in the store: what tidying archived cannot be summed up any more.
+            Statement range = database_.query(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND seq > ? AND seq <= ?", conversation_id, previous, upto);
+            range.step();
+            if (upto != previous && range.integer(0) < kDigestMinMessages) {
                 fail("DIGEST_NOT_NEEDED",
                      std::format("the last digest covers this conversation up to message {}; a new one needs at least "
                                  "{} messages after that (keep, drop and restore work at any time)",
@@ -382,13 +386,16 @@ json Conversations::use_digest(std::string_view conversation_id, std::int64_t di
 }
 
 std::optional<Conversations::DigestOwed> Conversations::digest_owed(std::string_view conversation_id) {
-    Statement row = database_.query("SELECT next_seq - 1, digest_seq FROM conversations WHERE conversation_id = ?",
-                                    conversation_id);
-    if (!row.step() || row.integer(0) - row.integer(1) < kDigestDueMessages) {
+    // What the store still holds after the digest: what tidying archived is not asked to be summed up.
+    Statement row = database_.query(
+        "SELECT COUNT(*) FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
+        "WHERE c.conversation_id = ? AND m.seq > c.digest_seq",
+        conversation_id);
+    if (!row.step() || row.integer(0) < kDigestDueMessages) {
         return std::nullopt;
     }
     DigestOwed owed;
-    owed.behind = row.integer(0) - row.integer(1);
+    owed.behind = row.integer(0);
     // Not each member writes it. It falls to the one that wrote most since the last digest and
     // can still be told: a window that left (or a session that is closed) would never write it,
     // and the conversation would stay without one. When it is late, to the three that wrote most.
@@ -519,9 +526,19 @@ json Conversations::update(std::string_view conversation_id, const json& args) {
 }
 
 std::int64_t Conversations::delete_messages(std::string_view conversation_id, const std::optional<std::string>& before) {
-    // The messages to go, by the same condition in every statement.
-    const std::string chosen = "SELECT message_id FROM messages WHERE conversation_id = ?1 AND (?2 IS NULL OR created_at < ?2)";
-    const auto run = [&](const std::string& sql) { return database_.execute(sql, conversation_id, before); };
+    database_.execute("CREATE TEMP TABLE IF NOT EXISTS chosen_messages (message_id TEXT PRIMARY KEY)");
+    database_.execute("DELETE FROM chosen_messages");
+    database_.execute(
+        "INSERT INTO chosen_messages SELECT message_id FROM messages WHERE conversation_id = ?1 "
+        "AND (?2 IS NULL OR created_at < ?2)",
+        conversation_id, before);
+    return delete_chosen();
+}
+
+std::int64_t Conversations::delete_chosen() {
+    // The messages to go, the same in every statement.
+    const std::string chosen = "SELECT message_id FROM chosen_messages";
+    const auto run = [&](const std::string& sql) { return database_.execute(sql); };
     // Artifact references registered by one of these messages go with it, and with them every mention of them.
     run("DELETE FROM message_artifacts WHERE message_id IN (" + chosen + ") OR artifact_id IN "
         "(SELECT artifact_id FROM artifact_refs WHERE message_id IN (" + chosen + "))");
@@ -529,11 +546,13 @@ std::int64_t Conversations::delete_messages(std::string_view conversation_id, co
     run("DELETE FROM artifact_refs WHERE message_id IN (" + chosen + ")");
     run("DELETE FROM message_recipients WHERE message_id IN (" + chosen + ")");
     run("DELETE FROM message_windows WHERE message_id IN (" + chosen + ")");
-    run("DELETE FROM message_answers WHERE message_id IN (" + chosen + ") OR answer_message_id IN (" + chosen + ")");
+    // A request that stays is still answered when only the answer goes: its id then points into the archive.
+    run("DELETE FROM message_answers WHERE message_id IN (" + chosen + ")");
     // What stays may point at what goes: a later reply, or a copy forwarded into another conversation.
     run("UPDATE messages SET reply_to_message_id = NULL WHERE reply_to_message_id IN (" + chosen + ")");
     run("UPDATE messages SET forwarded_from = NULL WHERE forwarded_from IN (" + chosen + ")");
-    const std::int64_t deleted = run("DELETE FROM messages WHERE conversation_id = ?1 AND (?2 IS NULL OR created_at < ?2)");
+    const std::int64_t deleted = run("DELETE FROM messages WHERE message_id IN (" + chosen + ")");
+    database_.execute("DELETE FROM chosen_messages");
     if (deleted > 0) {
         // Row positions of deleted messages can be given out again, so nothing may
         // remember a position beyond the last message that still exists.

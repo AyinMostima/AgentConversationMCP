@@ -16,6 +16,7 @@
 #include "progress.hpp"
 #include "pools.hpp"
 #include "roles.hpp"
+#include "tidy.hpp"
 #include "wake.hpp"
 #include "operator.hpp"
 #include "processes.hpp"
@@ -58,6 +59,11 @@ public:
     json operator_account(const json& args, std::string_view authority, bool remote);
     std::optional<std::string> operator_check(std::string_view token);
     void operator_logout(std::string_view token, bool all);
+
+    // Timer entry, called every few seconds: the next batch of a tidying run under way, or a
+    // new run when one is due (see Tidy). The lock is held for one batch only. Returns what
+    // the batch did, or null.
+    json tidy_when_due();
     json operator_view();
 
     // Committed events with event_id > after, plus the current watermark.
@@ -67,7 +73,7 @@ public:
     // Version of the tool contract: raised whenever a tool is added or removed or
     // the parameters of one change. Must equal TOOL_CONTRACT in src/mcp/tools.mjs;
     // a bridge that reports another number was started before the change.
-    static constexpr int kToolContract = 13;
+    static constexpr int kToolContract = 14;
     // How many requests that wait for a result are counted for one session in the operator's
     // overview, and how many of the oldest are listed there.
     static constexpr std::int64_t kOwedCounted = 50;
@@ -79,6 +85,12 @@ private:
     json check_in(const Session& session, const json& args, const Window* window);
     // The sessions a caller can address, each with its windows.
     json roster(const Session& session, const Window* window, bool all_windows = false);
+    /// The operator's shared rules as a check-in gives them: the text once per conversation and
+    /// version, afterwards a pointer to it.
+    json shared_rules_for(const Window* window);
+    /// The caller's proposals that are open or were decided within the last day, in short.
+    json proposal_news(const Session& session);
+    static constexpr std::size_t kProposalNews = 5;
     json custom_avatars();
     // How a session stands with its vendors' quotas. Its conversations may run under several
     // accounts of the application: `out` is the mark when every account in use is out (else
@@ -123,6 +135,8 @@ private:
     // is told how accounts are started only as far as kLoadDetailBytes go, and asks for the
     // rest one account at a time.
     static constexpr std::size_t kLoadDetailBytes = 3000;
+    // Accounts that run more than they may are named in the load, this many at most.
+    static constexpr std::size_t kLoadOverAccounts = 8;
     json load_of(const json& processes, const json& sessions, bool everything);
     // One account gets a limit of its own or a rest, or what is written down about it changes
     // (label, note, home, launcher, workdir); the load as it is afterwards, with that account.
@@ -168,6 +182,10 @@ private:
     OperatorAccount operator_;
     Roles roles_;
     AccountPools pools_;
+    Tidy tidy_;
+    // Whether the tidying run under way has another batch, and when to ask again whether one is due.
+    bool tidy_more_ = false;
+    std::chrono::steady_clock::time_point tidy_next_look_ = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     // What was measured of each running process at the last look, to tell work from standstill.
     ActivityWatch activity_;
     // The last load summary and when it was made.

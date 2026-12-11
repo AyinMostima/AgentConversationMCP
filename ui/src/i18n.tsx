@@ -431,6 +431,10 @@ const en = {
     linkProblem: (source: string, problem: string) => `${source}: ${problem}`,
     accountOwnLimit: 'Custom limit',
     accountFull: 'Full',
+    accountOver: 'Over limit',
+    accountOverTitle: 'Active tasks exceed this account\'s concurrency limit; dispatching sessions are advised to use another account.',
+    balanceEmpty: 'Balance used up',
+    balanceEmptyTitle: 'Prepaid balance reads 0, excluding this account from new dispatch. Set this account\'s "Balance reserve" to 0 if the reading is inaccurate and the key remains active.',
     accountChanged: (by: string, time: string) => `Updated by ${by}, ${time}`,
     byOperator: 'operator',
     aApp: 'Application',
@@ -653,6 +657,8 @@ const en = {
     revoked: { label: 'Revoked', hint: 'Token revoked; history preserved' },
     expired: { label: 'Expired', hint: 'Pairing window elapsed before activation' },
   } as Record<SessionStatus, { label: string; hint: string }>,
+  receiptShown: 'Shown',
+  receiptShownTitle: 'Delivered to the session via its client hook; pending check_in read',
   receiptStatus: {
     available: 'Unread',
     read: 'Read',
@@ -680,10 +686,11 @@ const en = {
     digestLateTitle: (asked: string) => (asked === '' ? 'Digest overdue. No recent writer is active; the next reading session will be prompted to write it.' : `Digest overdue. Assigned to ${asked} (reminded via prompt hook every 30 minutes until updated).`),
     filters: { all: 'All', talk: 'Messages', handoff: 'Handoff', progress: 'Progress', artifact: 'Artifacts' },
     readMessagesFailed: (msg: string) => `Failed to load messages: ${msg}`,
-    receiptSummary: (total: number, seen: number, ack: number) => {
+    receiptSummary: (total: number, seen: number, ack: number, shown = 0) => {
       if (ack === total) return total === 1 ? 'Acknowledged' : `Acknowledged by all ${total}`;
-      if (seen === 0) return total === 1 ? 'Unread' : `Unread by ${total}`;
-      return `Read ${seen}/${total}${ack > 0 ? `, acknowledged ${ack}` : ''}`;
+      if (seen === 0 && shown === 0) return total === 1 ? 'Unread' : `Unread by ${total}`;
+      if (seen === 0) return `Shown to ${shown}/${total}`;
+      return `Read ${seen}/${total}${shown > 0 ? `, shown to ${shown}` : ''}${ack > 0 ? `, acknowledged ${ack}` : ''}`;
     },
     progressAria: 'Agent-reported progress',
     artifactInput: 'Input',
@@ -721,6 +728,11 @@ const en = {
     composerUrgentAria: 'Mark as urgent',
     composerUrgentTitle: 'Interrupts active or idle recipients via their client hooks. See Settings > Route Status for per-client behavior.',
     composerUrgentHint: 'Interrupts readers immediately',
+    composerInstant: 'Instant wake',
+    composerInstantTitle: 'Wakes a webhook-driven recipient (such as Grok Bot) immediately outside its wake budget for urgent data requests or Colab authorizations. Requires a direct thread or a single selected recipient.',
+    instantNone: 'No',
+    instantKind: { data_request: 'Data request', colab_auth: 'Colab authorization' } as Record<string, string>,
+    instantTagTitle: 'Wakes the recipient immediately outside its wake limit',
     composerRecipientsLegend: 'Direct to specific readers (leave unselected to share with all readable members)',
     composerWindowsLegend: 'Target windows (leave empty for all windows; with Urgent, wakes only selected windows)',
     composerWindowsN: (n: number) => `${n} window(s)`,
@@ -1034,12 +1046,11 @@ const en = {
     standingSummary: 'Standing instruction for per-turn check-in (recommended)',
     standingDesc: 'Add this snippet to CLAUDE.md, AGENTS.md, Antigravity rules, or Grok Bot custom instructions so each turn syncs automatically.',
     standingTitle: 'Standing instruction',
+    // Every turn of every conversation of that client carries this text: the rest is in the
+    // service's own instructions, which the client already has.
     standingText: [
-      'At the start of every turn, call acm check_in and act on the conversation goal, task board, and unread messages.',
-      'Claim tasks with update_task (assignee_session_id: "me") before starting work; mark status "done" with a short note when finished.',
-      'Acknowledge directed messages with acknowledge_message after handling them. Use send_message for thread updates and forward_message to relay messages.',
-      'Conversations with kind "lobby" are shared project-wide; use direct_message with a peer session_id for private 1:1 exchanges.',
-      'Use propose_conversation when a new dedicated task conversation is needed.',
+      'At the start of every turn, call the acm check_in tool and handle items addressed to you (awaiting_your_reply first) before other work.',
+      'Follow shared_rules from check_in as the operator\'s standing instructions.',
     ].join('\n'),
     footerOpen: 'Once the client calls request_pairing, the session activates and appears below.',
     footerClosed: 'Once the client calls request_pairing, it appears under Pending Approvals.',
@@ -1069,6 +1080,13 @@ const en = {
     wakeIncludeTextTitle: 'Includes queued instruction text in the webhook payload so the routine can act immediately; when off, sends counts only.',
     wakeIncludeTextOn: 'Wake payload now includes instruction text',
     wakeIncludeTextOff: 'Wake payload now sends counts only',
+    wakeBudgetLabel: 'Wake limit',
+    wakeBudgetTitle: 'Each wake signal launches a run and consumes quota. Work arriving at the cap queues for the next available signal; urgent messages bypass this cap. Set 0 for unlimited.',
+    wakePerHour: 'per hour',
+    wakePerDay: 'per day',
+    wakeBudgetSaved: 'Wake limit saved',
+    wakeBudgetUse: (hour: number, perHour: number, day: number, perDay: number, urgent: number, until: string | null) =>
+      `Last hour ${hour}${perHour > 0 ? `/${perHour}` : ''} · last 24 h ${day}${perDay > 0 ? `/${perDay}` : ''}${urgent > 0 ? ` · urgent ${urgent}` : ''}${until !== null ? ` · limit reached, next wake from ${until}` : ''}`,
     wakeNeverSent: 'No wake signal sent yet',
     wakeLastAttempt: (time: string, status: string, detail: string | null) =>
       `Last attempt ${time}: ${status}${detail !== null ? ` (${detail})` : ''}`,
@@ -1192,6 +1210,7 @@ const en = {
     types: {
       'message.created': 'Message created',
       'message.read': 'Message read',
+      'message.shown': 'Message shown via hook',
       'message.acknowledged': 'Message acknowledged',
       'pairing.created': 'Pairing issued',
       'pairing.requested': 'Pairing requested',
@@ -1328,6 +1347,17 @@ const en = {
     roleAddStandIn: (name: string) => `Add stand-in for ${name}`,
     roleRemoveStandIn: (name: string) => `Remove ${name}`,
     roleDefaults: { agt_claude: '', agt_codex: '', agt_antigravity: '', agt_grok: '', agt_grok_build: '', agt_cursor: '' },
+    tidyTitle: 'Automatic tidying',
+    tidyOff: 'Off: messages remain in SQLite until cleared manually.',
+    tidySummary: (days: number, hours: number) => `Every ${hours} h: archive messages older than ${days} days and archive threads idle for ${days} days.`,
+    tidyLast: (at: string, archived: number, putAway: number) => `Last run ${at}: ${archived} messages archived, ${putAway} threads archived.`,
+    tidyAria: 'Configure automatic tidying',
+    tidyIntro: 'Messages are flushed to JSONL archive files before deletion from SQLite. Retained: pinned messages, unread single-recipient messages, open required-result requests (up to 30 days), artifact references, the latest message per window in direct threads and channels, and messages awaiting a digest (up to twice the retention age). Idle direct threads and task channels without open tasks are archived without deleting content (direct threads reopen on the next message; the lobby is exempt). Events and hook records are purged after 30 days. Set 0 to disable.',
+    tidyDaysLabel: 'Retention (days)',
+    tidyWhere: 'Archive folder (one subfolder per conversation, one JSONL file per run):',
+    tidyNow: 'Run tidy now',
+    tidySaved: 'Automatic tidying updated',
+    tidyDone: 'Tidying complete',
     floodTitle: 'Rate & Flood Limits',
     unlimited: 'unlimited',
     perMinUnit: '/min',
@@ -1708,6 +1738,10 @@ const zhCN: typeof en = {
     linkProblem: (source: string, problem: string) => `${source}：${problem}`,
     accountOwnLimit: '自定义上限',
     accountFull: '已满',
+    accountOver: '超出上限',
+    accountOverTitle: '该账号当前运行任务已超出并发上限；调度会话将优先选择其他可用账号。',
+    balanceEmpty: '余额用尽',
+    balanceEmptyTitle: '预付费余额为 0，已暂停向该账号派发新任务。若读数不准且密钥实际可用，请将该账号的“保留余额”设为 0。',
     accountChanged: (by: string, time: string) => `由 ${by} 于 ${time} 更新`,
     byOperator: '操作员',
     aApp: '应用',
@@ -1930,6 +1964,8 @@ const zhCN: typeof en = {
     revoked: { label: '已撤销', hint: '凭证已失效，历史记录保留' },
     expired: { label: '已过期', hint: '超过配对有效期' },
   },
+  receiptShown: '已显示',
+  receiptShownTitle: '已通过客户端钩子注入会话上下文，尚未经 check_in 读取',
   receiptStatus: {
     available: '未读',
     read: '已读',
@@ -1957,10 +1993,11 @@ const zhCN: typeof en = {
     digestLateTitle: (asked: string) => (asked === '' ? '摘要已超期。近期发言窗口均不在线，下一位读取本对话的会话将被提示更新摘要。' : `摘要已超期。已指派 ${asked} 更新（每 30 分钟随提示钩子提醒，直至完成）。`),
     filters: { all: '全部', talk: '消息', handoff: '交接', progress: '进度', artifact: '产物' },
     readMessagesFailed: (msg: string) => `读取消息失败：${msg}`,
-    receiptSummary: (total: number, seen: number, ack: number) => {
+    receiptSummary: (total: number, seen: number, ack: number, shown = 0) => {
       if (ack === total) return total === 1 ? '已确认' : `${total} 个会话均已确认`;
-      if (seen === 0) return total === 1 ? '未读' : `${total} 个会话未读`;
-      return `已读 ${seen}/${total}${ack > 0 ? `，已确认 ${ack}` : ''}`;
+      if (seen === 0 && shown === 0) return total === 1 ? '未读' : `${total} 个会话未读`;
+      if (seen === 0) return `已显示 ${shown}/${total}`;
+      return `已读 ${seen}/${total}${shown > 0 ? `，已显示 ${shown}` : ''}${ack > 0 ? `，已确认 ${ack}` : ''}`;
     },
     progressAria: '代理上报进度',
     artifactInput: '输入',
@@ -1998,6 +2035,11 @@ const zhCN: typeof en = {
     composerUrgentAria: '标为紧急',
     composerUrgentTitle: '通过客户端钩子立即提醒接收会话。各客户端支持情况见 设置 > 通路状态。',
     composerUrgentHint: '立即提醒接收会话',
+    composerInstant: '即时唤醒',
+    composerInstantTitle: '用于紧急数据请求或 Colab 授权：立即唤醒外部 Webhook 接收方（如 Grok Bot），不受唤醒上限限制。需在私聊中使用或在下方选定单个接收方。',
+    instantNone: '否',
+    instantKind: { data_request: '数据请求', colab_auth: 'Colab 授权' } as Record<string, string>,
+    instantTagTitle: '立即唤醒接收方，不受唤醒上限限制',
     composerRecipientsLegend: '指定收件会话（留空则发给全部可读成员）',
     composerWindowsLegend: '目标窗口（留空则面向全部窗口；配合紧急开关时仅唤醒选中窗口）',
     composerWindowsN: (n: number) => `${n} 个窗口`,
@@ -2312,11 +2354,8 @@ const zhCN: typeof en = {
     standingDesc: '写入客户端的常驻指令（CLAUDE.md、AGENTS.md、Antigravity 规则或 Grok Bot 自定义指令），使代理在每回合开头自动同步。',
     standingTitle: '常驻指令',
     standingText: [
-      '每个回合开始时调用 acm 的 check_in，按总体目标、任务公屏和未读消息推进工作。',
-      '开始任务前调用 update_task 认领（assignee_session_id 填 me），完成后更新状态为 done 并附简短备注。',
-      '处理发给自己的消息后调用 acknowledge_message 确认；对外同步使用 send_message，转发消息使用 forward_message。',
-      'kind 为 lobby 的对话为项目公共频道；私下联系单个会话请使用 direct_message 并传入对方 session_id。',
-      '需要新开专题任务对话时调用 propose_conversation 提交申请。',
+      '每个回合开始时调用 acm 的 check_in 工具，优先处理发给你的消息（awaiting_your_reply 优先），再执行其他任务。',
+      '遵守 check_in 返回的 shared_rules，按操作员常驻指令执行。',
     ].join('\n'),
     footerOpen: '客户端调用 request_pairing 后，会话自动激活并显示在下方列表。',
     footerClosed: '客户端调用 request_pairing 后，申请将显示在待审批列表。',
@@ -2346,6 +2385,13 @@ const zhCN: typeof en = {
     wakeIncludeTextTitle: '开启后在唤醒信号中附带待处理指令原文，关闭时仅发送计数。',
     wakeIncludeTextOn: '唤醒信号已开启附带指令原文',
     wakeIncludeTextOff: '唤醒信号已切换为仅发计数',
+    wakeBudgetLabel: '唤醒上限',
+    wakeBudgetTitle: '每次唤醒都会触发一轮运行并消耗额度。达到上限后新工作将合并至下次唤醒通知；紧急消息不受此限。设为 0 表示不限。',
+    wakePerHour: '每小时',
+    wakePerDay: '每天',
+    wakeBudgetSaved: '唤醒上限已保存',
+    wakeBudgetUse: (hour: number, perHour: number, day: number, perDay: number, urgent: number, until: string | null) =>
+      `近 1 小时 ${hour}${perHour > 0 ? `/${perHour}` : ''} · 近 24 小时 ${day}${perDay > 0 ? `/${perDay}` : ''}${urgent > 0 ? ` · 紧急 ${urgent}` : ''}${until !== null ? ` · 已达上限，下次最早 ${until}` : ''}`,
     wakeNeverSent: '尚未发送唤醒信号',
     wakeLastAttempt: (time: string, status: string, detail: string | null) =>
       `上次 ${time}：${status}${detail !== null ? `（${detail}）` : ''}`,
@@ -2469,6 +2515,7 @@ const zhCN: typeof en = {
     types: {
       'message.created': '消息已写入',
       'message.read': '已读',
+      'message.shown': '钩子已显示消息',
       'message.acknowledged': '已确认',
       'pairing.created': '配对已签发',
       'pairing.requested': '申请配对',
@@ -2612,6 +2659,17 @@ const zhCN: typeof en = {
       agt_grok_build: '常规执行：处理简单、重复、批量的常规任务与定向核查。',
       agt_cursor: '后备代理：在 Claude 或 Antigravity 额度不足时接替，平时作为额外执行人手。',
     },
+    tidyTitle: '自动整理',
+    tidyOff: '已关闭：消息将持续保留在数据库中，直至手动清理。',
+    tidySummary: (days: number, hours: number) => `每 ${hours} 小时：归档超过 ${days} 天的消息，并归档闲置 ${days} 天的对话。`,
+    tidyLast: (at: string, archived: number, putAway: number) => `上次运行 ${at}：归档 ${archived} 条消息，归档 ${putAway} 个对话。`,
+    tidyAria: '配置自动整理',
+    tidyIntro: '旧消息先完整写入 JSONL 归档文件后再从数据库删除。保留项：上下文保留消息、单发未读消息、待交付结果请求（最长 30 天）、产物发布记录、私聊与频道中各窗口最新一条消息，以及尚未纳入摘要的消息（宽限至两倍保留天数）。无未完成任务的闲置私聊与任务频道会自动归档且保留全部内容（私聊收到新消息后自动恢复，大厅永不归档）。事件与钩子记录保留 30 天。设为 0 可关闭。',
+    tidyDaysLabel: '保留天数',
+    tidyWhere: '归档目录（按对话分目录，每次整理生成一个 JSONL 文件）：',
+    tidyNow: '立即整理',
+    tidySaved: '自动整理已更新',
+    tidyDone: '整理完成',
     floodTitle: '防刷屏限流',
     unlimited: '不限',
     perMinUnit: '条/分',

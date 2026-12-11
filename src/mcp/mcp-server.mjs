@@ -2,6 +2,7 @@
 // builds an official-SDK MCP server whose tools forward to the control service.
 // Neither entry point holds state or decides rules.
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { SERVER_INSTRUCTIONS, TOOLS } from './tools.mjs';
 
 export const VERSION = '0.9.0';
@@ -91,5 +92,39 @@ export function buildMcpServer(invoke) {
       async (args, extra) => toolResult(await invoke(tool.name, args, extra?._meta)),
     );
   }
+  // The list as clients carry it in their context: without what says nothing to a caller.
+  const listTools = server.server._requestHandlers?.get('tools/list');
+  if (typeof listTools === 'function') {
+    server.server.setRequestHandler(ListToolsRequestSchema, async (request, extra) => {
+      const listed = await listTools(request, extra);
+      return { ...listed, tools: listed.tools.map(leanTool) };
+    });
+  }
   return server;
+}
+
+/**
+ * One tool as it is listed, without the parts that only cost: the schema dialect, the
+ * default task support, and the one limit that says nothing (an integer up to the largest
+ * there is). Every limit a caller can run into is still listed, and the service enforces all.
+ */
+export function leanTool(tool) {
+  const lean = (node) => {
+    if (Array.isArray(node)) {
+      return node.map(lean);
+    }
+    if (node === null || typeof node !== 'object') {
+      return node;
+    }
+    const kept = {};
+    for (const [key, value] of Object.entries(node)) {
+      const says_nothing = key === '$schema' || (key === 'maximum' && value === Number.MAX_SAFE_INTEGER);
+      if (!says_nothing) {
+        kept[key] = lean(value);
+      }
+    }
+    return kept;
+  };
+  const { execution, ...rest } = tool;
+  return { ...rest, inputSchema: lean(tool.inputSchema), ...(execution && execution.taskSupport !== 'forbidden' ? { execution } : {}) };
 }

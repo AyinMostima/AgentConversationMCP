@@ -5,6 +5,7 @@
 #include "core/settings.hpp"
 #include "test_support.hpp"
 
+#include <set>
 #include <catch2/catch_test_macros.hpp>
 
 using acm::json;
@@ -230,4 +231,57 @@ TEST_CASE("a request goes to the session that hosts bots", "[bot][host]") {
     Fixture empty;
     empty.identity.revoke_session(empty.grok.session_id);
     REQUIRE(error_code([&] { empty.ask(empty.claude, "anyone", "k-1"); }) == "NO_BOT_HOST");
+}
+
+TEST_CASE("a check-in hands out a bounded part of the finished requests and says that more wait", "[bot][bounds]") {
+    Fixture f;
+    acm::set_message_limits(f.database, {.per_minute = 0, .per_hour = 0, .duplicate_window_seconds = 0, .urgent_per_hour = 0});
+    // Seven requests, each with a long question and a long answer (in characters of three bytes).
+    std::string wide;
+    for (int i = 0; i < 6000; ++i) {
+        wide += "\xE4\xB8\xAD";
+    }
+    std::vector<std::string> ids;
+    for (int i = 0; i < 7; ++i) {
+        ids.push_back(f.ask(f.claude, "question " + std::to_string(i) + " " + wide.substr(0, 900), "b-" + std::to_string(i)).at("request_id"));
+    }
+    f.bots.pull(f.grok, {{"limit", 20}});
+    for (int i = 0; i < 7; ++i) {
+        f.bots.respond(f.grok, {{"request_id", ids[i]}, {"result", "answer " + std::to_string(i) + " " + wide}});
+    }
+    // The oldest five, each cut where a character ends, all of them within the bound; two wait.
+    const json first = f.bots.news(f.claude);
+    REQUIRE(first.at("results").size() == acm::BotControl::kNewsListed);
+    REQUIRE(first.at("more") == 2);
+    std::size_t total = 0;
+    for (const auto& entry : first.at("results")) {
+        const std::string result = entry.at("result");
+        REQUIRE(entry.at("result_cut") == true);
+        REQUIRE(result.size() <= acm::BotControl::kNewsResultBytes + 48);
+        REQUIRE(result.contains("bot_requests has the rest"));
+        // Of its own question only enough to know which one it was.
+        REQUIRE(entry.at("text_cut") == true);
+        REQUIRE(entry.at("text").get<std::string>().size() <= acm::BotControl::kNewsAskedBytes + 48);
+        total += result.size();
+    }
+    // The bound, and at most a beginning of each one that no longer fits.
+    REQUIRE(total <= acm::BotControl::kNewsTotalBytes + acm::BotControl::kNewsListed * (acm::BotControl::kNewsLeastBytes + 48));
+    std::set<std::string> handed;
+    for (const auto& entry : first.at("results")) {
+        handed.insert(entry.at("request_id").get<std::string>());
+    }
+    // Listing one request in full marks that one as seen, not the ones the list did not hold.
+    const json listed = f.bots.list(f.claude, {{"limit", 1}});
+    REQUIRE(listed.at("requests").size() == 1);
+    REQUIRE(listed.at("requests").at(0).at("result").get<std::string>().size() > 18000);
+    const bool was_new = handed.insert(listed.at("requests").at(0).at("request_id").get<std::string>()).second;
+    const json second = f.bots.news(f.claude);
+    REQUIRE(second.at("results").size() == (was_new ? 1u : 2u));
+    REQUIRE(second.at("more") == 0);
+    for (const auto& entry : second.at("results")) {
+        REQUIRE(handed.insert(entry.at("request_id").get<std::string>()).second);
+    }
+    // Each of the seven was handed out once.
+    REQUIRE(handed == std::set<std::string>(ids.begin(), ids.end()));
+    REQUIRE(f.bots.news(f.claude).at("results").empty());
 }

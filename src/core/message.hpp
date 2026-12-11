@@ -39,6 +39,9 @@ struct Draft {
     std::optional<std::string> idempotency_key;
     // Asks for the readers to be interrupted: see delivery.hpp.
     bool urgent = false;
+    // One of the kinds that have to be acted on at once (data_request, colab_auth): a reader
+    // that is woken from outside is woken for it whatever its wake budget says (wake.hpp).
+    std::optional<std::string> instant;
     // Which window of the author's session wrote it, when that is known, and the
     // windows it is meant for. Without targets it is for every window of its readers.
     std::optional<std::string> author_window_id;
@@ -135,8 +138,11 @@ public:
     /// reader's to answer, and with its text within the sizes above.
     json waiting_view(const Session& session, const std::vector<std::string>& ids, const Window* window);
     /// `budget` is what is left of kCheckInBytes for this check-in; it is counted down.
+    /// `only_addressed`: for a reader every pass of which is paid for (a bot host). What was said
+    /// to everybody is counted (to_everybody) and not shown; what is for this reader, urgent, kept
+    /// or the operator's is shown as ever.
     json unread(const Session& session, std::string_view conversation_id, std::int64_t limit,
-                const Window* window = nullptr, std::size_t* budget = nullptr);
+                const Window* window = nullptr, std::size_t* budget = nullptr, bool only_addressed = false);
 
     // Moves the caller's read cursor forward; it never moves back.
     void advance_cursor(const Session& session, std::string_view conversation_id, std::int64_t sequence,

@@ -187,11 +187,12 @@ json BotControl::list(const Session& session, const json& args) {
     json requests = json::array();
     for (const auto& id : ids) {
         requests.push_back(row(id));
+        // Seen is what this answer holds: a finished request it does not list still comes with a check-in.
+        database_.execute(
+            "UPDATE bot_requests SET seen_by_requester = 1 WHERE request_id = ? AND status IN ('done', 'failed', "
+            "'rejected')",
+            id);
     }
-    database_.execute(
-        "UPDATE bot_requests SET seen_by_requester = 1 WHERE requester_session_id = ? AND status IN ('done', "
-        "'failed', 'rejected')",
-        session.session_id);
     return {{"requests", requests}};
 }
 
@@ -273,20 +274,48 @@ json BotControl::news(const Session& session) {
     std::vector<std::string> finished;
     Statement rows = database_.query(
         "SELECT request_id FROM bot_requests WHERE requester_session_id = ? AND seen_by_requester = 0 AND "
-        "status IN ('done', 'failed', 'rejected') ORDER BY finished_at, request_id",
-        session.session_id);
+        "status IN ('done', 'failed', 'rejected') ORDER BY finished_at, request_id LIMIT ?",
+        session.session_id, static_cast<std::int64_t>(kNewsListed));
     while (rows.step()) {
         finished.push_back(rows.text(0));
     }
+    // Cut at a character boundary: the text is UTF-8 and goes into a model's context.
+    const auto cut = [](json& entry, const char* field, std::size_t limit, const char* flag) {
+        if (!entry.at(field).is_string() || entry.at(field).get_ref<const std::string&>().size() <= limit) {
+            return;
+        }
+        std::string text = entry.at(field).get<std::string>();
+        std::size_t end = limit;
+        while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+            --end;
+        }
+        text.resize(end);
+        entry[field] = text + " [... cut; bot_requests has the rest]";
+        entry[flag] = true;
+    };
     json results = json::array();
+    std::size_t left = kNewsTotalBytes;
     for (const auto& id : finished) {
-        results.push_back(row(id));
+        json entry = row(id);
+        cut(entry, "result", std::min(kNewsResultBytes, std::max(left, kNewsLeastBytes)), "result_cut");
+        cut(entry, "text", kNewsAskedBytes, "text_cut");
+        if (entry.at("result").is_string()) {
+            left -= std::min(left, entry.at("result").get_ref<const std::string&>().size());
+        }
+        results.push_back(std::move(entry));
         database_.execute("UPDATE bot_requests SET seen_by_requester = 1 WHERE request_id = ?", id);
     }
+    // Finished and not handed out yet: they come with the next check-in.
+    Statement rest = database_.query(
+        "SELECT COUNT(*) FROM bot_requests WHERE requester_session_id = ? AND seen_by_requester = 0 AND "
+        "status IN ('done', 'failed', 'rejected')",
+        session.session_id);
+    rest.step();
+    const std::int64_t more = rest.integer(0);
     Statement waiting = database_.query(
         "SELECT COUNT(*) FROM bot_requests WHERE host_session_id = ? AND status = 'queued'", session.session_id);
     waiting.step();
-    return {{"results", results}, {"waiting_for_you", waiting.integer(0)}};
+    return {{"results", results}, {"more", more}, {"waiting_for_you", waiting.integer(0)}};
 }
 
 json BotControl::admin_list() {

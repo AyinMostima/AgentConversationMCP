@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { TOOL_CONTRACT } from '../../src/mcp/tools.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
 const runId = randomBytes(4).toString('hex');
@@ -111,7 +112,8 @@ describe('windows', { concurrency: false }, () => {
     assert.match(seen.window.name, /^claude-/);
     const theirs = seen.project_sessions.find((entry) => entry.display_name === 'Codex').windows;
     assert.deepEqual(theirs.map((entry) => entry.name).sort(), ['hy', 'nbs']);
-    assert.ok(theirs.every((entry) => ['idle', 'busy', 'watching'].includes(entry.state) && entry.is_you === false));
+    // Another's window is listed by name and state: no id, and is_you only where it is true.
+    assert.ok(theirs.every((entry) => ['idle', 'busy', 'watching'].includes(entry.state) && !('is_you' in entry) && !('window_id' in entry)));
     assert.deepEqual(seen.project_sessions.find((entry) => entry.is_you).windows.map((entry) => entry.is_you), [true]);
   });
 
@@ -184,7 +186,7 @@ describe('windows', { concurrency: false }, () => {
     const renamed = await service.admin('PUT', `/api/v1/windows/${entry.windows.find((window) => window.name === 'hy').window_id}`, { name: 'hybrid' });
     assert.equal(renamed.name, 'hybrid');
     assert.equal((await call(codex, 'check_in', {}, hy)).result.window.name, 'hybrid');
-    assert.equal(state.tool_contract, 13);
+    assert.equal(state.tool_contract, TOOL_CONTRACT);
   });
 
   it('tells a conversation that runs a task in the lobby to open the channel of that task', async () => {

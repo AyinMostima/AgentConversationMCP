@@ -561,13 +561,15 @@ std::string Windows::client_of(std::string_view window_id) {
     return row.step() ? row.optional_text(0).value_or("") : std::string();
 }
 
-json Windows::of_session(std::string_view session_id, const Window* self, std::int64_t limit) {
+json Windows::of_session(std::string_view session_id, const Window* self, std::int64_t limit, bool named_first) {
     json windows = json::array();
     Statement rows = database_.query(
         "SELECT window_id, name, event, seen_at, watch_seen_at, cwd, imported, title, model, off_at, pool FROM windows WHERE session_id = ?1 "
-        "AND seen_at > ?2 AND addressable = 1 ORDER BY (window_id = ?3) DESC, seen_at DESC LIMIT ?4",
+        "AND seen_at > ?2 AND addressable = 1 ORDER BY (window_id = ?3) DESC, "
+        "(?5 = 1 AND name NOT GLOB (CASE WHEN COALESCE(client, '') = '' THEN 'window' ELSE client END) || "
+        "'-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]') DESC, seen_at DESC LIMIT ?4",
         session_id, to_rfc3339(clock_() - std::chrono::seconds(kLiveSeconds)),
-        self != nullptr ? self->window_id : std::string(), limit);
+        self != nullptr ? self->window_id : std::string(), limit, static_cast<std::int64_t>(named_first ? 1 : 0));
     while (rows.step()) {
         windows.push_back({{"window_id", rows.text(0)},
                            {"name", rows.text(1)},

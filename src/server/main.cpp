@@ -468,6 +468,10 @@ private:
         }
 
         const std::string& resource = path[2];
+        // Tidy up now: old messages to the archive, quiet conversations put away.
+        if (path.size() == 3 && resource == "tidy" && method == drogon::Post) {
+            return ok(service_.admin("tidy_now", "", json::object()));
+        }
         // One account of an application: its own limit, a rest, a label; or everything back as it was.
         if (path.size() == 4 && resource == "running" && is(3, "pools") && method == drogon::Put) {
             return ok(service_.admin("set_pool", "", parse_body(request)));
@@ -748,6 +752,22 @@ int wmain(int argc, wchar_t** argv) {
             .setClientMaxBodySize(20 * 1024 * 1024)
             .setClientMaxMemoryBodySize(20 * 1024 * 1024)
             .addListener(options.host, options.port);
+        // Tidying up, when it is due (asked a while after the start, then every ten minutes),
+        // a batch at a time: between two batches everything else gets its turn.
+        drogon::app().registerBeginningAdvice([&service] {
+            const auto tidy = [&service] {
+                try {
+                    if (const json done = service.tidy_when_due(); !done.is_null()) {
+                        std::printf("[OK] tidied up: %s\n", done.dump().c_str());
+                        std::fflush(stdout);
+                    }
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "[WARN] tidying up failed: %s\n", error.what());
+                    std::fflush(stderr);
+                }
+            };
+            drogon::app().getLoop()->runEvery(2.0, tidy);
+        });
         std::printf("[OK] acm-core %s listening on http://%s:%u schema=%d\n", kVersion, options.host.c_str(),
                     static_cast<unsigned>(options.port), service.schema_version());
         std::fflush(stdout);

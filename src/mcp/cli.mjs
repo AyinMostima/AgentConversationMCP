@@ -29,7 +29,8 @@
 // A file is the reliable way to pass long or non-ASCII text through a shell.
 //
 // Output is one JSON document on stdout: {"ok":true,"result":...} or
-// {"ok":false,"error":{code,message,details}}. With --ascii every non-ASCII
+// {"ok":false,"error":{code,message,details}}, on one line (--pretty indents
+// it for a person reading along). With --ascii every non-ASCII
 // character is written as \uXXXX. Exit code 0 on success, 1 when the service
 // refused the call, 2 for a usage error. Diagnostics go to stderr.
 //
@@ -44,7 +45,7 @@ const argv = process.argv.slice(2);
 
 function usage(message) {
   console.error(`[acm] ${message}`);
-  console.error('usage: cli.mjs [--client NAME] tools | call <tool> [--json J | --json-file F | --json-b64 B] [--arg k=v] [--str k=v] [--file k=PATH] | listen [--timeout S] | respond <request_id> [--failed] (--text T | --file PATH) | wake set --url URL (--key K | --key-file PATH) [--with-text] | wake test [--wait S] | wake status | wake remove');
+  console.error('usage: cli.mjs [--client NAME] [--pretty] [--ascii] tools | call <tool> [--json J | --json-file F | --json-b64 B] [--arg k=v] [--str k=v] [--file k=PATH] | listen [--timeout S] | respond <request_id> [--failed] (--text T | --file PATH) | wake set --url URL (--key K | --key-file PATH) [--with-text] | wake test [--wait S] | wake status | wake remove');
   process.exit(2);
 }
 
@@ -55,10 +56,13 @@ try {
   usage(error.message);
 }
 const ascii = argv.includes('--ascii') && argv.splice(argv.indexOf('--ascii'), 1).length === 1;
+// One line by default: indenting adds a third to what the reader (an AI session, mostly) is
+// handed. --pretty is for a person reading along.
+const pretty = argv.includes('--pretty') && argv.splice(argv.indexOf('--pretty'), 1).length === 1;
 const [command, ...rest] = argv;
 
 function print(document) {
-  const text = JSON.stringify(document, null, 2);
+  const text = JSON.stringify(document, null, pretty ? 2 : undefined);
   process.stdout.write(`${ascii ? text.replace(/[\u0080-￿]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`) : text}\n`);
 }
 const readText = (path) => readFileSync(path, 'utf8').replace(/^﻿/, '');
@@ -278,6 +282,7 @@ if (command === 'call') {
     in: message.in,
     from: `${message.from?.display_name ?? 'operator'}${message.from?.window ? ` window "${message.from.window}"` : message.from?.label ? ` (${message.from.label})` : ''}`,
     asked_at: message.created_at,
+    ...(message.instant && { instant: message.instant }),
     your_reply_at_sequence: message.your_reply_at_sequence,
     body: message.body,
     settle_with: message.why === 'it is a direct message to you' && message.from?.session_id
@@ -313,16 +318,19 @@ if (command === 'call') {
     const pulled = await run('bot_pull', { limit: 5 });
     unfinished = pulled.unfinished;
     const caught = await run('check_in', {});
-    const conversations = caught.conversations.filter((entry) => (entry.new_messages ?? []).length > 0).map((entry) => ({
+    // Kept messages that are urgent come along: the operator's call to everybody may be what woke this session.
+    const listed = (entry) => [...(entry.kept_messages ?? []).filter((message) => message.urgent), ...(entry.new_messages ?? [])];
+    const conversations = caught.conversations.filter((entry) => listed(entry).length > 0).map((entry) => ({
       conversation_id: entry.conversation_id,
       kind: entry.kind,
       title: entry.title,
       with: entry.with,
-      new_messages: entry.new_messages.map((message) => ({
+      new_messages: listed(entry).map((message) => ({
         message_id: message.message_id,
         from: `${message.sender.display_name ?? 'operator'}${message.sender.label ? ` (${message.sender.label})` : ''}`,
         sender_session_id: message.sender.session_id,
         addressed_to_you_only: message.directed,
+        ...(message.instant && { instant: message.instant }),
         body: message.body,
       })),
     }));

@@ -36,10 +36,24 @@
 // A signal the other side answered with a refusal says something is set up
 // wrongly, so that one waits the full kRepeatSeconds.
 //
-// There is no cap on the number of signals: every new piece of work is
-// announced. Only the same announcement is not repeated back to back. The
-// vendor's own limit on how often a routine may run still applies on its side
-// and shows up here as a refused signal.
+// Every signal starts a run of the woken client, which costs its user something.
+// So each woken session has a budget the operator sets: at most max_per_hour
+// signals in any hour and max_per_day in any day (0: no limit). It belongs to the
+// session (agent_sessions), so removing the hook and setting a new one keeps it.
+// Work that becomes due while the budget is used up is not lost and not announced
+// one by one later: the next signal that fits announces all of it. A signal
+// counts when it was accepted, or was sent and got no answer; one that was
+// refused or never left does not. The operator's test is neither counted nor
+// held; a test the session asks for itself is paid from the budget. Neither is an
+// urgent message, nor one of the kinds that have to be acted on at once
+// (messages.instant: data_request, colab_auth): one that the previous signal could
+// not have announced (in a direct conversation, or addressed to the session) is
+// announced at once, and again until that signal got through; the signal says how
+// many there are, by kind. How often a session may write an urgent message is
+// limited where messages are sent. Others see in the roster when the
+// session will be woken next (next_wake_at). The vendor's own
+// limit on how often a routine may run still applies on its side and shows up
+// here as a refused signal.
 #pragma once
 
 #include "common.hpp"
@@ -67,26 +81,43 @@ public:
     static constexpr std::int64_t kOwedRareAfterSeconds = 12 * 3600;
     static constexpr std::int64_t kOwedRareRepeatSeconds = 6 * 3600;
     static constexpr std::int64_t kOwedWindowSeconds = 7 * 24 * 3600;
+    // The budget a new hook starts with, and the most that can be set.
+    static constexpr std::int64_t kDefaultPerHour = 2;
+    static constexpr std::int64_t kDefaultPerDay = 16;
+    static constexpr std::int64_t kMostPerHour = 60;
+    static constexpr std::int64_t kMostPerDay = 1000;
+    // A listening session polls every few seconds: one that was not seen for this long is
+    // not reading, so an urgent message is announced to it.
+    static constexpr std::int64_t kUrgentListeningSeconds = 8;
+    // A signal that was claimed and never reported on is given up after this long.
+    static constexpr std::int64_t kLostAfterSeconds = 120;
+    // Instruction text one signal carries along (include_text), the first request always.
+    static constexpr std::size_t kCarriedBytes = 16000;
 
     WakeHooks(Database& database, EventLog& events, Clock clock)
         : database_(database), events_(events), clock_(std::move(clock)) {}
 
-    // Operator: {url, key?, enabled?, include_text?}. The address must be https (plain http is
-    // accepted for this machine only). The key is required the first time and
-    // kept when omitted later. Returns the hook without its key.
+    // Operator: {url, key?, enabled?, include_text?, max_per_hour?, max_per_day?}. The address
+    // must be https (plain http is accepted for this machine only). The key is required the
+    // first time and kept when omitted later. Returns the hook without its key.
     json set(std::string_view session_id, const json& args);
 
     // Operator: remove the hook of a session. Idempotent.
     json remove(std::string_view session_id);
 
-    // Operator: send one signal at the next opportunity whether or not work waits.
-    json request_test(std::string_view session_id);
+    // Send one signal at the next opportunity whether or not work waits. The operator's goes
+    // out at once; the session's own (own = true) is paid from its budget.
+    json request_test(std::string_view session_id, bool own = false);
 
     // Operator view of every hook; never contains a key.
     json list();
 
     // The hook of one session without its key, or null when it has none.
     json find(std::string_view session_id);
+
+    // When the next work signal may go out for a session whose budget is used up; nothing
+    // when a signal may go out now, or when the session has no enabled hook.
+    std::optional<std::string> held_until(std::string_view session_id);
 
     // Gateway: the signals to send now, each with its address and key. Handing
     // one out counts as an attempt, so a second call does not repeat it.

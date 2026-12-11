@@ -26,6 +26,15 @@ namespace acm {
 
 class BotControl {
 public:
+    // What one check-in hands a requester of its finished requests: the oldest few (the rest come
+    // with the next check-in), each result up to kNewsResultBytes (bot_requests has all of it),
+    // and of its own request text only enough to know which one it was.
+    static constexpr std::size_t kNewsListed = 5;
+    static constexpr std::size_t kNewsResultBytes = 12000;
+    // All results of one check-in together; one that no longer fits still comes as a beginning.
+    static constexpr std::size_t kNewsTotalBytes = 24000;
+    static constexpr std::size_t kNewsLeastBytes = 1000;
+    static constexpr std::size_t kNewsAskedBytes = 200;
     BotControl(Database& database, EventLog& events, Clock clock)
         : database_(database), events_(events), clock_(std::move(clock)) {}
 

@@ -86,7 +86,9 @@ function post(url, headers, body, proxy) {
   const secure = target.protocol === 'https:';
   const port = Number(target.port || (secure ? 443 : 80));
   return new Promise((done, fail) => {
-    const timer = setTimeout(() => fail(Object.assign(new Error('no answer in time'), { code: 'ETIMEDOUT' })), CALL_TIMEOUT_MS);
+    // True once the whole request was handed to the connection: from then on the other side may act on it.
+    let written = false;
+    const timer = setTimeout(() => fail(Object.assign(new Error('no answer in time'), { code: 'ETIMEDOUT', sent: written })), CALL_TIMEOUT_MS);
     const settle = (action) => (value) => {
       clearTimeout(timer);
       action(value);
@@ -100,7 +102,10 @@ function post(url, headers, body, proxy) {
         response.resume();
         response.on('end', () => settle(done)(response.statusCode));
       });
-      call.on('error', settle(fail));
+      call.on('finish', () => {
+        written = true;
+      });
+      call.on('error', (error) => settle(fail)(Object.assign(error, { sent: written })));
       call.end(body);
     };
     if (proxy === undefined) {
@@ -132,9 +137,12 @@ function post(url, headers, body, proxy) {
 }
 
 /**
- * Sends one signal. Resolves to {ok, http_status?, detail?, route?}: `route`
- * says which way got an answer. A refusal by the other side comes back at once;
- * only "nothing got through" is tried a second time.
+ * Sends one signal. Resolves to {ok, http_status?, detail?, route?, maybe_delivered?}:
+ * `route` says which way got an answer. A refusal by the other side comes back at once;
+ * only "nothing got through" is tried a second time. `maybe_delivered` is set when a
+ * request was sent in full and no answer came: the other side may have acted on it, so
+ * it is not sent again from here (each signal starts a paid run); the control service
+ * decides whether and when an urgent one goes out once more.
  */
 export async function sendSignal(signal, env = process.env) {
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${signal.key}` };
@@ -142,6 +150,7 @@ export async function sendSignal(signal, env = process.env) {
   const proxy = proxyFor(signal.url, env);
   const routes = proxy === undefined ? [undefined] : [proxy, undefined];
   let problem = '';
+  let sent = false;
   for (let round = 0; round < 2; round += 1) {
     if (round > 0) {
       await new Promise((done) => setTimeout(done, Number(env.ACM_WAKE_SECOND_ROUND_MS ?? SECOND_ROUND_AFTER_MS)));
@@ -154,10 +163,14 @@ export async function sendSignal(signal, env = process.env) {
         return status === 200 ? { ok: true, http_status: 200, route: name } : { ok: false, http_status: status, detail: `HTTP ${status}`, route: name };
       } catch (error) {
         problem = `${error.code ?? error.name}: ${error.message}`.slice(0, 200);
+        sent = sent || error.sent === true;
+        if (sent) {
+          return { ok: false, detail: `${problem} (${name}; sent in full, no answer)`.slice(0, 300), maybe_delivered: true };
+        }
       }
     }
   }
-  return { ok: false, detail: `${problem} (${routes.length === 2 ? 'through the proxy and directly' : 'directly'}, tried twice)`.slice(0, 300) };
+  return { ok: false, detail: `${problem} (${routes.length === 2 ? 'through the proxy and directly' : 'directly'}, tried twice)`.slice(0, 300), ...(sent && { maybe_delivered: true }) };
 }
 
 /**
@@ -191,7 +204,7 @@ export function startWakeDispatcher({ coreUrl, adminToken, intervalMs = 5000, sa
       const { signals } = await local('/api/v1/wake/claim');
       for (const signal of signals) {
         const outcome = await sendSignal(signal);
-        await local('/api/v1/wake/report', { attempt_id: signal.attempt_id, ok: outcome.ok, http_status: outcome.http_status, detail: outcome.detail });
+        await local('/api/v1/wake/report', { attempt_id: signal.attempt_id, ok: outcome.ok, http_status: outcome.http_status, detail: outcome.detail, maybe_delivered: outcome.maybe_delivered });
         say(`wake signal for ${signal.session_id}: ${outcome.ok ? `accepted (${outcome.route})` : outcome.detail}`);
       }
       lastProblem = '';

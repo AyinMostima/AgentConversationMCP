@@ -163,6 +163,9 @@ public:
     // window against `percent`, or its prepaid `balance` (as the tool says it) against
     // `amount`. Nothing is kept by 0, and what is not known holds nothing back.
     static bool at_reserve(const std::optional<std::int64_t>& left, std::string_view balance, std::int64_t percent, double amount);
+    // Whether a prepaid `balance` (as the tool says it) is known to be used up: a number, and
+    // not above zero. A balance that is not told, or not a number, is not "used up".
+    static bool balance_empty(std::string_view balance);
     // An amount as it is told and stored: two decimals.
     static double amount_of(double value);
 

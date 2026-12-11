@@ -38,6 +38,8 @@ async function pair(label, project = 'prj_open', agent = 'agt_codex') {
 }
 const join_ = (label, kind = 'codex-desktop') => callTool(clients[label], 'request_pairing', { client_kind: kind });
 const conversationsOf = async (label) => (await callTool(clients[label], 'check_in')).result.conversations;
+// What a session is a member of: a check-in leaves out a direct conversation with nothing new.
+const membershipOf = async (label) => (await callTool(clients[label], 'list_conversations')).result.conversations;
 
 describe('default interconnection', { concurrency: false }, () => {
   before(async () => {
@@ -152,7 +154,7 @@ describe('default interconnection', { concurrency: false }, () => {
 
   it('lets the operator take one session out of the interconnection and put it back', async () => {
     await callTool(clients.codex2, 'direct_message', { to_session_id: sessions.claude, body: `${mark('pre')} before unlink`, idempotency_key: `pre-${runId}` });
-    assert.equal((await conversationsOf('codex2')).length, 2);
+    assert.equal((await membershipOf('codex2')).length, 2);
 
     const off = await service.admin('PUT', `/api/v1/sessions/${sessions.codex2}`, { linked: false });
     assert.equal(off.linked, false);
@@ -165,7 +167,7 @@ describe('default interconnection', { concurrency: false }, () => {
     const seenByPeer = (await callTool(clients.claude, 'check_in')).result.project_sessions.find((item) => item.session_id === sessions.codex2);
     assert.equal(seenByPeer.linked, false);
     // The others are untouched.
-    assert.equal((await conversationsOf('codex1')).length, 2);
+    assert.equal((await membershipOf('codex1')).length, 2);
 
     const on = await service.admin('PUT', `/api/v1/sessions/${sessions.codex2}`, { linked: true });
     assert.equal(on.linked, true);
@@ -253,7 +255,7 @@ describe('default interconnection', { concurrency: false }, () => {
     // Conversations that already exist keep working.
     const kept = await callTool(clients.claude, 'direct_message', { to_session_id: sessions.codex1, body: `${mark('kept')} still here`, idempotency_key: `kept-${runId}` });
     assert.equal(kept.result.conversation_id, directId);
-    assert.equal((await conversationsOf('codex1')).length, 2);
+    assert.equal((await membershipOf('codex1')).length, 2);
 
     await service.admin('PUT', '/api/v1/settings', { open_mode: true });
     assert.deepEqual((await conversationsOf('late')).map((item) => item.kind), ['lobby']);

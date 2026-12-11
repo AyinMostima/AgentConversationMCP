@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import { findProblems } from '../../src/mcp/alerts.mjs';
+import { TOOL_CONTRACT } from '../../src/mcp/tools.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
 const runId = randomBytes(4).toString('hex');
@@ -57,7 +58,7 @@ describe('results that are owed, and where traffic belongs', { concurrency: fals
 
   it('keeps a request to the bot host open until the result is there', async () => {
     const state = await service.admin('GET', '/api/v1/bootstrap');
-    assert.equal(state.tool_contract, 13);
+    assert.equal(state.tool_contract, TOOL_CONTRACT);
     assert.equal(state.sessions.find((entry) => entry.session_id === sessions.grok).result_required, true);
     assert.equal(state.sessions.find((entry) => entry.session_id === sessions.codex).result_required, false);
     assert.deepEqual(state.owed_results, []);
@@ -70,7 +71,7 @@ describe('results that are owed, and where traffic belongs', { concurrency: fals
     assert.equal(first.owed_replies.length, 1);
     assert.equal(first.owed_replies[0].message_id, asked.message_id);
     assert.match(first.owed_replies[0].settle_with, new RegExp(`direct_message .* answers=${asked.sequence}$`));
-    assert.match(first.owed_note, /does NOT settle/);
+    assert.match(first.owed_note, /settles nothing/);
 
     // "Received" settles nothing: it stays on the host's list, pass after pass, without
     // being handed out as new work each time.

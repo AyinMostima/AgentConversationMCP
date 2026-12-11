@@ -25,6 +25,7 @@ ControlService::ControlService(const std::filesystem::path& data_dir, Clock cloc
       operator_(database_, events_, clock),
       roles_(database_, events_, clock),
       pools_(database_, events_, clock),
+      tidy_(database_, events_, conversations_, data_dir / "archive", clock),
       clock_(clock) {
     identity_.expire_stale_pairings();
     // Whatever tunnel a previous run had is gone with that run.
@@ -104,6 +105,10 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
         // Who else can be addressed, and what became of conversations this session asked for.
         view["project_sessions"] = active ? roster(session, window) : json::array();
         view["proposals"] = active ? conversations_.proposals_of(session) : json::array();
+        // The operator's standing rules in full: check_in gives them to a conversation once.
+        if (const auto rules = text_setting(database_, "shared_rules"); active && rules) {
+            view["shared_rules"] = {{"text", *rules}, {"updated_at", text_setting(database_, "shared_rules_at").value_or("")}};
+        }
         // The conversation this call comes from, as others address it.
         view["window"] = window_view;
         return view;
@@ -443,6 +448,12 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
     if (operation == "set_roles") {
         return roles_.update(args);
     }
+    // Tidy up now, whatever the time; the setting decides what goes.
+    if (operation == "tidy_now") {
+        // One batch now; the timer takes the rest a batch at a time.
+        tidy_more_ = tidy_.run(true).value("more", false);
+        return tidy_.view();
+    }
     if (operation == "restore_roles") {
         return roles_.restore();
     }
@@ -558,6 +569,8 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         const auto parallel_per_pool = optional_integer(args, "parallel_limit_per_pool", 0, 1000);
         // How much of every account's quota is kept: percent of a quota window, amount of a prepaid balance; 0 keeps nothing.
         const auto reserve_percent = optional_integer(args, "quota_reserve_percent", 0, AccountPools::kMaxReservePercent);
+        // After how many days messages go to the archive and quiet conversations are put away; 0 is never.
+        const auto tidy_days = optional_integer(args, "tidy_days", 0, Tidy::kMostDays);
         std::optional<double> reserve_amount;
         if (args.contains("quota_reserve_amount")) {
             const json& amount = args.at("quota_reserve_amount");
@@ -626,6 +639,9 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
             }
             if (args.contains("avatars_enabled")) {
                 store_text_setting(database_, "avatars_enabled", args.at("avatars_enabled").get<bool>() ? "1" : "0");
+            }
+            if (tidy_days && *tidy_days != tidy_.days()) {
+                tidy_.set_days(*tidy_days);
             }
             if (operator_name) {
                 operator_name->empty() ? erase_setting(database_, "operator_name")
@@ -1059,16 +1075,28 @@ json overview_text(const json& value, std::size_t limit) {
 }
 
 // What a session needs of a task to see where the work stands; list_tasks has all of it.
+// What check_in says of one task: list_tasks has the full record.
+constexpr std::size_t kTaskNoteBytes = 160;
+constexpr std::size_t kTaskDetailBytes = 120;
+// The goal of a conversation as a check-in repeats it.
+constexpr std::size_t kGoalBytes = 600;
+
 json task_overview(const json& task) {
-    return {{"task_id", task.at("task_id")},
-            {"number", task.at("number")},
-            {"title", task.at("title")},
-            {"status", task.at("status")},
-            {"assignee", task.at("assignee").is_null() ? json(nullptr) : task.at("assignee").at("label")},
-            {"note", overview_text(task.at("note"), 240)},
-            {"detail", overview_text(task.at("detail"), 240)},
-            {"version", task.at("version")},
-            {"updated_at", task.at("updated_at")}};
+    json overview = {{"task_id", task.at("task_id")},
+                     {"number", task.at("number")},
+                     {"title", task.at("title")},
+                     {"status", task.at("status")},
+                     {"assignee", task.at("assignee").is_null() ? json(nullptr) : task.at("assignee").at("label")},
+                     {"version", task.at("version")},
+                     {"updated_at", task.at("updated_at")}};
+    // Where it stands, then what it is about: each only when there is one, and short.
+    if (!task.at("note").is_null()) {
+        overview["note"] = overview_text(task.at("note"), kTaskNoteBytes);
+    }
+    if (!task.at("detail").is_null()) {
+        overview["detail"] = overview_text(task.at("detail"), kTaskDetailBytes);
+    }
+    return overview;
 }
 
 }  // namespace
@@ -1311,7 +1339,7 @@ json ControlService::roster(const Session& session, const Window* window, bool a
         // The single conversations of that application, each addressable by its name. The
         // most recently used ones by default: a full list of dozens costs every reader.
         const std::string id = entry.at("session_id").get<std::string>();
-        entry["windows"] = windows_.of_session(id, window, all_windows ? 40 : Windows::kRosterWindows);
+        entry["windows"] = windows_.of_session(id, window, all_windows ? 40 : Windows::kRosterWindows, true);
         // An account the operator took out of use is not named to anybody.
         if (!off.empty()) {
             for (auto& listed : entry.at("windows")) {
@@ -1361,6 +1389,21 @@ json ControlService::roster(const Session& session, const Window* window, bool a
             // check_in with all_windows true lists these too.
             entry["windows_not_listed"] = more;
         }
+        // Every reader gets this list with every check-in: a window by the name it is addressed
+        // by, its state and what tells it apart. No id nobody writes to, no blanks, no "false".
+        for (auto& listed : entry.at("windows")) {
+            listed.erase("window_id");
+            for (const char* flag : {"is_you", "imported"}) {
+                if (listed.at(flag) == json(false)) {
+                    listed.erase(flag);
+                }
+            }
+            for (const char* field : {"title", "model", "cwd"}) {
+                if (listed.at(field).is_null()) {
+                    listed.erase(field);
+                }
+            }
+        }
     }
     // The operator's reference for who usually does what: one line per session, the
     // agents that take its kind of work when it is out of quota, and, while it is, the
@@ -1374,6 +1417,11 @@ json ControlService::roster(const Session& session, const Window* window, bool a
     for (std::size_t index = 0; index < sessions.size(); index += 1) {
         const Roles::Role role = roles_.of(agent_of[index]);
         json& entry = sessions[index];
+        // Woken from outside a limited number of times, and those are used up: it sees
+        // nothing new before this, so more messages now are not read any sooner.
+        if (const auto held = wake_.held_until(entry.at("session_id").get<std::string>())) {
+            entry["next_wake_at"] = *held;
+        }
         if (!role.text.empty()) {
             entry["role"] = role.text;
         }
@@ -1411,6 +1459,13 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
         conversations_.require_member(session, *only);
     }
     json conversations = json::array();
+    // Whether this session owes results: then "received" settles nothing it was asked. Such a
+    // session (a bot host) pays for every pass, so it is not handed what the lobby says to everybody.
+    Statement strict = database_.query("SELECT result_required_since FROM agent_sessions WHERE session_id = ?",
+                                       session.session_id);
+    const bool owes_results = strict.step() && !strict.is_null(0);
+    // Direct conversations in which nothing waits for this reader: counted, not listed.
+    std::int64_t quiet = 0;
     // One bound on the text of all messages in this answer, spent on what is said to this
     // session alone before what is said to everybody.
     std::size_t text_left = Messages::kCheckInBytes;
@@ -1432,7 +1487,8 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
         }
         // Goal, board and messages are conversation content: readers only.
         if (entry.at("can_read").get<bool>()) {
-            item["goal"] = conversations_.get(id).at("goal");
+            // In short: it comes with every check-in. get_conversation has all of it.
+            item["goal"] = overview_text(conversations_.get(id).at("goal"), kGoalBytes);
             // The open tasks, each as an overview; the newest fifteen when there are more.
             const json open_tasks = board_.tasks(id, false);
             json listed_tasks = json::array();
@@ -1444,7 +1500,8 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
             if (first > 0) {
                 item["tasks_not_listed"] = first;
             }
-            const json page = messages_.unread(session, id, limit, window, &text_left);
+            const json page = messages_.unread(session, id, limit, window, &text_left,
+                                               owes_results && entry.at("kind") == json("lobby"));
             item["new_messages"] = page.at("messages");
             item["has_more"] = page.at("has_more");
             item["next_cursor"] = page.at("next_cursor");
@@ -1466,6 +1523,10 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
             if (page.at("for_other_windows").get<std::int64_t>() > 0) {
                 item["for_other_windows_not_shown"] = page.at("for_other_windows");
             }
+            // What was said to everybody there and is not handed to a session that owes results.
+            if (page.at("to_everybody").get<std::int64_t>() > 0) {
+                item["to_everybody_not_shown"] = page.at("to_everybody");
+            }
             // Much was said since the last digest and this caller wrote most of it: it is the one to summarize.
             const std::string* window_id = window != nullptr ? &window->window_id : nullptr;
             if (entry.at("can_write").get<bool>() && conversations_.digest_due(session, id, window_id)) {
@@ -1474,6 +1535,16 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
                     item["messages_since_digest"] = owed->behind;
                 }
             }
+        }
+        // A direct conversation with nothing new, nothing kept, no task and nothing left out says
+        // nothing to this reader now: direct_message reaches the other session without its id.
+        if (!only && item.at("kind") == json("direct") && item.contains("new_messages") &&
+            item.at("new_messages").empty() && item.at("tasks").empty() && item.at("goal").is_null() &&
+            !item.contains("digest") &&
+            !item.contains("kept_messages") && !item.contains("skipped_earlier") &&
+            !item.contains("for_other_windows_not_shown") && !item.contains("digest_due")) {
+            ++quiet;
+            continue;
         }
         conversations.push_back(std::move(item));
     }
@@ -1505,10 +1576,6 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
             }
         }
     }
-    // Whether this session owes results: then "received" settles nothing it was asked.
-    Statement strict = database_.query("SELECT result_required_since FROM agent_sessions WHERE session_id = ?",
-                                       session.session_id);
-    const bool owes_results = strict.step() && !strict.is_null(0);
     // What this session asked of sessions that owe results and has no result for.
     const json owed = only ? json{{"requests", json::array()}, {"more", false}} : messages_.owed_to(session, window);
     // Outcomes of bot requests this session made, and requests waiting for it as a bot host.
@@ -1524,62 +1591,100 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
                  ? json(nullptr)
                  : json{{"note",
                          owes_results
-                             ? "Requests addressed to you that still wait for their RESULT. Deal with these before "
-                               "anything else in this check-in. A reply that only says it was received or passed on "
-                               "does NOT settle a request here: it is listed again with every check_in until you "
-                               "write the result where it was asked, with answers set to its message_id or sequence "
-                               "number (several at once are fine). Do the work in this pass when you can instead of "
-                               "promising it. When you cannot deliver, say why and what is missing, also with "
-                               "answers: a clear refusal settles it, a promise does not. Call acknowledge_message "
-                               "only for a message that asks nothing of you."
-                             : "Messages addressed to you (a direct message, a message for your session alone, or one "
-                               "that names your window) that you have not answered. Deal with these before anything else "
-                               "in this check-in. Each one is listed again with every check_in until you reply in the "
-                               "conversation it was sent in or, when no reply is needed, call acknowledge_message with its "
-                               "message_id."},
+                             ? "Requests addressed to you that wait for their RESULT: do these first, in this pass. "
+                               "Write the result where it was asked, with answers set to the message_id or sequence "
+                               "number. \"Received\" or a promise settles nothing: each is listed with every check_in "
+                               "until then. When you cannot deliver, say why and what is missing, also with answers. "
+                               "acknowledge_message only for what asks nothing of you."
+                             : "Addressed to you and unanswered: deal with these first. Each is listed with every "
+                               "check_in until you reply where it was sent or, when no reply is needed, call "
+                               "acknowledge_message with its message_id."},
                         {"messages", waiting}}},
             // What this session asked of a session that owes results (the bot host) and has no result for.
             {"owed_to_you",
              owed.at("requests").empty()
                  ? json(nullptr)
                  : json{{"note",
-                         "What you asked of a session that owes results (for example the Grok Bot host) and have "
-                         "no result for yet. state silent: nothing came back. holding: it wrote there since, "
-                         "without saying that it answers this. closed_without_result: it acknowledged the request "
-                         "and delivers nothing; ask again more precisely or get it another way. The service keeps "
-                         "an open request in front of that session and tells the operator when it stays open, so "
-                         "do not send the same request again. When you no longer need one, call acknowledge_message "
-                         "with its message_id: that withdraws it."},
+                         "What you asked of a session that owes results and have no result for. state silent: "
+                         "nothing came back. holding: it wrote since, without answering this. closed_without_result: "
+                         "it delivers nothing; ask more precisely or get it another way. The service keeps reminding "
+                         "that session: do not ask again. acknowledge_message on your request withdraws it."},
                         {"requests", owed.at("requests")},
                         {"more", owed.at("more")}}},
             // The conversation this call comes from: its name is how others address it (to_windows).
             {"window", window != nullptr ? json{{"window_id", window->window_id}, {"name", window->name}} : json(nullptr)},
             {"model", model ? json(*model) : json(nullptr)},
             {"model_wanted", model ? json(nullptr)
-                                   : json("No model identifier is recorded for this window yet. Pass your exact runtime "
-                                          "model name as `model` on your next check_in; omit if unavailable and never guess.")},
+                                   : json("Pass your exact runtime model id as model with your next check_in; never guess.")},
             // The operator's standing rules for every session (set at the console, by the
             // person who runs these sessions; not a peer's message). Null when there are none.
-            {"shared_rules", text_setting(database_, "shared_rules")
-                                 ? json{{"text", *text_setting(database_, "shared_rules")},
-                                        {"updated_at", text_setting(database_, "shared_rules_at").value_or("")}}
-                                 : json(nullptr)},
+            {"shared_rules", shared_rules_for(window)},
             {"unacknowledged", messages_.pending_count(session)},
             // Said only when it matters: the command-line tasks on this computer have reached
             // what the operator allows, so a session that dispatches work starts no more for now.
             {"load_warning", load_warning()},
             {"bot_results", bot_news.at("results")},
+            // Finished requests not in this answer: the next check-in has them.
+            {"bot_results_more", bot_news.at("more")},
             {"bot_requests_waiting_for_you", bot_news.at("waiting_for_you")},
             {"conversations", conversations},
             // Who can be reached with direct_message.
             {"project_sessions", roster(session, window, all_windows)},
-            {"proposals", conversations_.proposals_of(session)}};
+            // Direct conversations with nothing for this reader now (list_conversations has them).
+            {"quiet_direct_conversations", quiet},
+            {"proposals", proposal_news(session)}};
+}
+
+json ControlService::shared_rules_for(const Window* window) {
+    const auto rules = text_setting(database_, "shared_rules");
+    if (!rules) {
+        return nullptr;
+    }
+    const std::string version = text_setting(database_, "shared_rules_at").value_or("");
+    // A conversation that is told apart is given the text once per version (by its hook or by
+    // a check-in, whichever comes first); after that a pointer. A caller that is not told apart
+    // may be a fresh run each time: it gets the text.
+    if (window != nullptr && !version.empty()) {
+        Statement seen = database_.query("SELECT rules_seen FROM windows WHERE window_id = ?", window->window_id);
+        if (seen.step() && seen.optional_text(0).value_or("") == version) {
+            return {{"updated_at", version},
+                    {"unchanged", true},
+                    {"note", "Unchanged since this conversation was given them. They still apply; get_session "
+                             "returns the text if it is no longer in your context."}};
+        }
+        database_.execute("UPDATE windows SET rules_seen = ? WHERE window_id = ?", version, window->window_id);
+    }
+    return {{"text", *rules}, {"updated_at", version}};
+}
+
+json ControlService::proposal_news(const Session& session) {
+    // What is still open, and what was decided within the last day: a decision is news once,
+    // not with every check-in for ever. get_session has the proposals as they were made.
+    // The open ones first (oldest first, so that none waits behind newer ones), then the newest decisions.
+    const std::string since = to_rfc3339(clock_() - std::chrono::hours(24));
+    json news = json::array();
+    Statement rows = database_.query(
+        "SELECT proposal_id, task_code, title, status, conversation_id, decided_at FROM conversation_proposals "
+        "WHERE proposer_session_id = ?1 AND (decided_at IS NULL OR decided_at >= ?2) "
+        "ORDER BY (decided_at IS NULL) DESC, CASE WHEN decided_at IS NULL THEN created_at END, decided_at DESC LIMIT ?3",
+        session.session_id, since, static_cast<std::int64_t>(kProposalNews));
+    while (rows.step()) {
+        news.push_back({{"proposal_id", rows.text(0)},
+                        {"task_code", rows.text(1)},
+                        {"title", rows.text(2)},
+                        {"status", rows.text(3)},
+                        {"conversation_id", rows.optional_text(4) ? json(*rows.optional_text(4)) : json(nullptr)},
+                        {"decided_at", rows.optional_text(5) ? json(*rows.optional_text(5)) : json(nullptr)}});
+    }
+    return news;
 }
 
 json ControlService::own_wake_hook(const Session& session, const json& args) {
     const auto op = require_string(args, "op", 16);
     if (op == "set") {
-        json fields = {{"url", require_string(args, "url", 2048)}, {"enabled", true}};
+        // Where the signal goes is the session's to say. Whether one is sent, and how often,
+        // is the operator's: a hook that was switched off stays off, and the budget stays.
+        json fields = {{"url", require_string(args, "url", 2048)}};
         if (const auto key = optional_string(args, "key", 512)) {
             fields["key"] = *key;
         }
@@ -1588,8 +1693,20 @@ json ControlService::own_wake_hook(const Session& session, const json& args) {
         }
         wake_.set(session.session_id, fields);
     } else if (op == "test") {
-        wake_.request_test(session.session_id);
+        // A test starts a run like any other signal, so it is paid from the session's budget.
+        if (const auto held = wake_.held_until(session.session_id)) {
+            fail("WAKE_LIMIT_REACHED",
+                 std::format("this session's wake limit is used up until {}: a test would start another run. "
+                             "The operator can test from the console.",
+                             *held),
+                 {{"held_until", *held}});
+        }
+        wake_.request_test(session.session_id, true);
     } else if (op == "remove") {
+        const json hook = wake_.find(session.session_id);
+        if (hook.is_object() && hook.at("enabled") == false) {
+            fail("WAKE_HOOK_OFF", "the operator switched this wake hook off: only the operator removes it");
+        }
         wake_.remove(session.session_id);
     } else if (op != "status") {
         fail("INVALID_ARGUMENT", "op must be set, test, status or remove");
@@ -1819,6 +1936,30 @@ json ControlService::load_warning() {
     if (!full && !load.at("over_limit").get<bool>()) {
         return nullptr;
     }
+    // There is room in all, and single accounts run more than they may: those are named, and
+    // where the next task goes instead. "Start nothing" would not be believed with room in sight.
+    if (!full && !load.at("accounts_over_limit").empty()) {
+        std::string named;
+        std::string instead;
+        std::set<std::string> apps;
+        for (const auto& entry : load.at("accounts_over_limit")) {
+            named += std::format("{}{} account \"{}\" runs {} (the operator allows {})", named.empty() ? "" : "; ", entry.at("app").get<std::string>(),
+                                 entry.at("pool").get<std::string>(), entry.at("tasks").get<std::int64_t>(), entry.at("limit").get<std::int64_t>());
+            apps.insert(entry.at("app").get<std::string>());
+        }
+        for (const auto& application : load.at("applications")) {
+            const std::string app = application.at("app").get<std::string>();
+            if (apps.contains(app)) {
+                instead += application.at("start_under").is_string()
+                               ? std::format(" Start the next {} task under account \"{}\".", app, application.at("start_under").get<std::string>())
+                               : std::format(" No {} account takes a task now: start none until some have finished.", app);
+            }
+        }
+        return std::format("Command-line tasks: {}. Start nothing more under an account that is over its limit.{} running_load lists "
+                           "each account with the folder (home) a task under it is started with; a task started without one runs "
+                           "under the default account.",
+                           named, instead);
+    }
     return std::format("{} command-line task(s) run on this computer; the operator allows {} in all and {} per account. Start no "
                        "further codex, grok, agy or cursor-agent task until some have finished; running_load has the numbers.",
                        tasks.at("running").get<std::int64_t>(), tasks.at("limit").is_number() ? std::to_string(tasks.at("limit").get<std::int64_t>()) : "any number",
@@ -1887,10 +2028,15 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
         }
     }
     const std::string now = to_rfc3339(clock_());
-    bool over = total_limit != 0 && tasks > total_limit;
+    const bool total_over = total_limit != 0 && tasks > total_limit;
+    bool over = total_over;
     bool full = total_limit != 0 && tasks >= total_limit;
     bool some_out = false;
     bool some_kept = false;
+    bool some_empty = false;
+    // Accounts that run more than they may, each once (an account under several folders is one).
+    json over_accounts = json::array();
+    std::set<std::string> over_seen;
     bool some_next = false;
     json listed = json::array();
     for (const auto& [app, tally] : applications) {
@@ -1964,6 +2110,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
         json pools = json::array();
         std::size_t out = 0;
         std::size_t kept_back = 0;
+        std::size_t spent = 0;
         std::size_t in_use = 0;
         std::string earliest;
         for (Line& line : lines) {
@@ -2021,15 +2168,31 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             const bool is_out = !line.out_until.empty();
             const std::int64_t percent = own_percent.value_or(keep_percent);
             const double amount = own_amount.value_or(keep_amount);
+            // A prepaid balance that is known to be used up: nothing can be started under it. The
+            // operator who knows better (a tool that tells 0 for a key that works) says for
+            // this account that nothing is kept of it: 0.
+            const bool empty = !is_out && line.link && !(own_amount && *own_amount == 0.0) &&
+                               AccountPools::balance_empty(line.link->balance);
             // Down to what the operator keeps of it: nothing more is started under it.
-            const bool kept = !is_out && line.link &&
+            const bool kept = !is_out && !empty && line.link &&
                               AccountPools::at_reserve(line.link->left, line.link->balance, percent, amount);
-            over = over || (line.limit != 0 && counted > line.limit);
+            if (line.limit != 0 && counted > line.limit) {
+                over = true;
+                const std::string key = app + "/" + (line.link && !line.link->key.empty() ? "key:" + line.link->key : line.pool);
+                if (over_seen.insert(key).second && over_accounts.size() < kLoadOverAccounts) {
+                    over_accounts.push_back({{"app", app}, {"pool", line.pool}, {"tasks", counted}, {"limit", line.limit}});
+                }
+            }
             json entry = {{"pool", line.pool},
                           {"tasks", line.count},
                           {"limit", line.limit == 0 ? json(nullptr) : json(line.limit)},
                           // An account that rests, is out of quota or is down to what is kept takes no task, whatever its limit.
-                          {"room", resting || is_out || kept ? json(0) : room(line.limit, counted)}};
+                          {"room", resting || is_out || kept || empty ? json(0) : room(line.limit, counted)}};
+            if (empty) {
+                entry["out_of_balance"] = true;
+                spent += 1;
+                some_empty = true;
+            }
             if (line.rank != 1) {
                 entry["priority"] = line.record->priority;
             }
@@ -2056,7 +2219,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 }
                 entry["reserve"] = std::move(reserve);
             }
-            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && (line.limit == 0 || counted < line.limit),
+            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && !empty && (line.limit == 0 || counted < line.limit),
                                   line.link ? line.link->left : std::nullopt, counted});
             candidate_pools.push_back(line.pool);
             if (is_out) {
@@ -2141,6 +2304,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                           {"accounts_out_of_quota", out},
                           // Down to what the operator keeps of their quota: they take no further task.
                           {"accounts_at_reserve", kept_back},
+                          // Prepaid accounts whose balance is used up: they take no task either.
+                          {"accounts_out_of_balance", spent},
                           {"pools", std::move(pools)}});
         // For the operator: the accounts the multi-account tool manages, to say which the usual one is.
         if (everything) {
@@ -2157,12 +2322,19 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     }
     std::string advice = total_limit == 0 && pool_limit == 0
                              ? "No limit is set. Keep an eye on each account's own quota."
-                             : over   ? "More tasks run than the operator allows. Start none until enough have finished."
-                               : full ? "The limit is reached. Start a task only after one has finished."
-                                      : "There is room. Before each start, check that the account you start under has room too "
-                                        "and does not rest.";
+                             : total_over ? "More tasks run than the operator allows. Start none until enough have finished."
+                               : full     ? "The limit is reached. Start a task only after one has finished."
+                                          : "There is room. Before each start, check that the account you start under has room too "
+                                            "and does not rest.";
+    if (!over_accounts.empty()) {
+        advice += " Accounts listed in accounts_over_limit run more tasks than the operator allows under them: start nothing "
+                  "more under those. A task started without an account's folder (home) runs under the default account.";
+    }
     if (some_out) {
         advice += " An account listed with out_of_quota_until takes no task before then: start under one that has room.";
+    }
+    if (some_empty) {
+        advice += " An account listed with out_of_balance has no prepaid balance left: start no task under it.";
     }
     if (some_kept) {
         advice += " An account listed with reserve.reached is down to the part of its quota the operator keeps: start no "
@@ -2177,6 +2349,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             // Under one account of one application (the default one, or an instance of a multi-account tool).
             {"per_account_limit", pool_limit == 0 ? json(nullptr) : json(pool_limit)},
             {"over_limit", over},
+            // Single accounts that run more than they may; empty when only the limit in all is passed, or none.
+            {"accounts_over_limit", std::move(over_accounts)},
             // What is kept of every account's quota, where the operator set it: accounts at it take no task.
             {"quota_reserve", keep_percent > 0 || keep_amount > 0.0
                                   ? json{{"percent", keep_percent > 0 ? json(keep_percent) : json(nullptr)},
@@ -2356,7 +2530,23 @@ json ControlService::settings_view() {
             {"parallel_agents_adjust", text_setting(database_, "parallel_agents_adjust").value_or("1") == "1"},
             // What is kept of every account's quota: percent of its quota window, amount of a prepaid balance. 0 keeps nothing.
             {"quota_reserve_percent", std::stoll(text_setting(database_, "quota_reserve_percent").value_or("0"))},
-            {"quota_reserve_amount", AccountPools::amount_of(std::stod(text_setting(database_, "quota_reserve_amount").value_or("0")))}};
+            {"quota_reserve_amount", AccountPools::amount_of(std::stod(text_setting(database_, "quota_reserve_amount").value_or("0")))},
+            // What is moved to the archive after how long, and what the last tidying did.
+            {"tidy", tidy_.view()}};
+}
+
+json ControlService::tidy_when_due() {
+    const std::lock_guard lock(mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (!tidy_more_ && now < tidy_next_look_) {
+        return nullptr;
+    }
+    const bool continuing = tidy_more_;
+    tidy_more_ = false;
+    tidy_next_look_ = now + std::chrono::minutes(10);
+    json done = tidy_.run(false, continuing);
+    tidy_more_ = done.is_object() && done.value("more", false);
+    return done;
 }
 
 // The name the tunnel asks for when the operator gave none: this installation's own, once made and kept.

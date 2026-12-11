@@ -609,6 +609,33 @@ constexpr const char* kMigrations[] = {
     R"sql(
     ALTER TABLE windows ADD COLUMN channel_asked_at TEXT;
     )sql",
+    // 038 - the operator's budget for waking a session: at most this many signals in any
+    // hour and in any day (0: no limit). Each signal starts a run of the woken client. The
+    // kind of a message that has to be acted on at once (data_request, colab_auth), which
+    // is announced whatever the budget says. Per signal: after which message the urgent
+    // ones it announced came (to announce them again while it did not get through), and
+    // whether it was sent without an answer (it may have started a run all the same).
+    // Per receipt: when a client's hook first put the message in front of the session's
+    // model. That is not reading it (check_in still has it as unread), but the operator
+    // sees that it reached the session.
+    // And indexes on the columns that point at a message, so that deleting messages does
+    // not search every table that may point at each of them.
+    R"sql(
+    ALTER TABLE agent_sessions ADD COLUMN wake_per_hour INTEGER NOT NULL DEFAULT 2;
+    ALTER TABLE agent_sessions ADD COLUMN wake_per_day INTEGER NOT NULL DEFAULT 16;
+    ALTER TABLE messages ADD COLUMN instant TEXT;
+    ALTER TABLE wake_attempts ADD COLUMN urgent_from_rowid INTEGER;
+    ALTER TABLE wake_attempts ADD COLUMN maybe_delivered INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE message_recipients ADD COLUMN shown_at TEXT;
+    -- The messages a started window was handed (JSON array of ids): once it reports them
+    -- delivered they count as shown to the session, and no other window of it is given them meanwhile.
+    ALTER TABLE deliveries ADD COLUMN message_ids TEXT;
+    CREATE INDEX messages_by_reply ON messages (reply_to_message_id);
+    CREATE INDEX messages_by_forward ON messages (forwarded_from);
+    CREATE INDEX progress_events_by_message ON progress_events (message_id);
+    CREATE INDEX artifact_refs_by_message ON artifact_refs (message_id);
+    CREATE INDEX message_artifacts_by_message ON message_artifacts (message_id);
+    )sql",
 };
 
 }  // namespace

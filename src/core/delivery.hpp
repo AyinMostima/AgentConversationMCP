@@ -157,6 +157,7 @@ private:
         bool personal = false;
         // Written by another window of this same session.
         bool own = false;
+        std::string conversation_id;
     };
     // Messages for window `window_id` of `session_id` after row `floor`.
     std::vector<Pending> pending(std::string_view session_id, std::string_view window_id, std::int64_t floor,
@@ -164,8 +165,10 @@ private:
     // The urgent ones among them that interrupt this window: an urgent message
     // interrupts the windows it names. One that names no window but is for a
     // session alone (it is the only reader named, or it is that session's direct
-    // conversation) interrupts the window that session used last, once. A message
-    // to everybody interrupts nobody: it waits for each window's next prompt.
+    // conversation) interrupts the window that session used last, once. So does the
+    // operator's own urgent message to everybody: for every session, once. A message
+    // that another session sent to everybody interrupts nobody: it waits for each
+    // window's next prompt.
     std::vector<Pending> interrupting(std::string_view session_id, std::string_view window_id, std::int64_t floor);
     std::int64_t last_rowid();
     static std::string compose(const std::vector<Pending>& listed, std::int64_t more, std::string_view route,

@@ -520,9 +520,12 @@ function QuotaLeft({ account }: { account: RunningPool }) {
 /** What stands at the end of an account's line: the one thing about it that matters most right now, and how much of it is left. */
 function AccountState({ account, full }: { account: RunningPool; full: boolean }) {
   const { t } = useI18n();
+  const over = account.limit !== null && (account.account_tasks ?? account.tasks) > account.limit;
   return account.out_of_quota_until !== undefined ? <Pill tone="danger">{t.running.accountOutUntil(formatTime(account.out_of_quota_until, t.dateLocale))}</Pill>
     : account.resting_until !== undefined ? <Pill tone="warn">{t.running.accountResting(formatTime(account.resting_until, t.dateLocale))}</Pill>
+    : account.out_of_balance ? <span className="run-account-quota" title={t.running.balanceEmptyTitle}><Pill tone="danger">{t.running.balanceEmpty}</Pill><QuotaLeft account={account} /></span>
     : account.reserve?.reached ? <span className="run-account-quota" title={t.running.keepReachedTitle}><Pill tone="warn">{t.running.keepReached}</Pill><QuotaLeft account={account} /></span>
+    : over ? <span className="run-account-quota" title={t.running.accountOverTitle}><Pill tone="danger">{t.running.accountOver}</Pill><QuotaLeft account={account} /></span>
     : full ? <span className="run-account-quota"><Pill tone="warn">{t.running.accountFull}</Pill><QuotaLeft account={account} /></span>
     : account.quota !== undefined || account.balance !== undefined ? <span className="run-account-quota"><QuotaLeft account={account} /></span>
     : account.own_limit ? <Pill tone="muted">{t.running.accountOwnLimit}</Pill>
@@ -535,7 +538,7 @@ function AccountLoad({ tasks, limit, full }: { tasks: number; limit: number | nu
   return (
     <span className={`run-account-load ${full ? 'is-full' : ''}`}>
       <span className="small run-account-count">{limit === null ? t.running.poolTasks(tasks) : t.running.poolTasksOf(tasks, limit)}</span>
-      {limit !== null && <Meter value={tasks / limit} tone={full ? 'warn' : tasks > 0 ? 'ink' : 'muted'} />}
+      {limit !== null && <Meter value={tasks / limit} tone={tasks > limit ? 'danger' : full ? 'warn' : tasks > 0 ? 'ink' : 'muted'} />}
     </span>
   );
 }
@@ -548,7 +551,7 @@ function AccountGroup({ group, perAccount, keep, onChanged }: { group: Account[]
   const shown = first.account ?? first.account_key ?? first.pool;
   const plan = planOf(shown, first.plan);
   const tasks = first.account_tasks ?? group.reduce((sum, entry) => sum + entry.tasks, 0);
-  const full = group.every((entry) => entry.room === 0 && entry.resting_until === undefined && entry.out_of_quota_until === undefined && !entry.reserve?.reached);
+  const full = group.every((entry) => entry.room === 0 && entry.resting_until === undefined && entry.out_of_quota_until === undefined && !entry.reserve?.reached && !entry.out_of_balance);
   const names = group.map((entry) => (entry.pool === 'default' ? t.running.poolDefault : entry.pool)).join(' · ');
   const linked = [
     first.plan,
@@ -598,7 +601,7 @@ function AccountRow({ account, perAccount, keep, onChanged, folder = false }: { 
   const shown = folder ? (account.label ?? name) : accountName(account, t);
   const plan = folder || account.account === undefined ? '' : planOf(shown, account.plan);
   const out = account.out_of_quota_until !== undefined;
-  const full = account.room === 0 && account.resting_until === undefined && !out && !account.reserve?.reached;
+  const full = account.room === 0 && account.resting_until === undefined && !out && !account.reserve?.reached && !account.out_of_balance;
   // Where it is started from, as written down; the usual account of an application whose accounts a tool manages says when nobody said whose it is.
   const written = account.workdir ?? account.home ?? account.note;
   const unsaid = written === undefined && !folder && account.pool === 'default' && account.account === undefined && (account.tool?.length ?? 0) > 0;
@@ -1228,11 +1231,12 @@ export function RunningView() {
                       const pool = group.find((entry) => entry.out_of_quota_until !== undefined) ?? group[0];
                       const tasks = pool.account_tasks ?? pool.tasks;
                       return (
-                        <div key={pool.pool} className={pool.out_of_quota_until !== undefined ? 'run-pool-out' : group.every((entry) => entry.room === 0) ? 'run-pool-full' : ''} title={pool.reserve?.reached ? t.running.keepReachedTitle : undefined}>
+                        <div key={pool.pool} className={pool.out_of_quota_until !== undefined ? 'run-pool-out' : group.every((entry) => entry.room === 0) ? 'run-pool-full' : ''} title={pool.out_of_balance ? t.running.balanceEmptyTitle : pool.reserve?.reached ? t.running.keepReachedTitle : undefined}>
                           <dt title={group.map((entry) => t.running.poolTitle(entry.pool)).join('\n')}>{group.length > 1 ? (pool.account ?? accountName(pool, t)) : accountName(pool, t)}</dt>
                           <dd>
                             {pool.out_of_quota_until !== undefined ? t.running.accountOut
                               : pool.resting_until !== undefined ? t.running.accountResting(formatTime(pool.resting_until, t.dateLocale))
+                              : pool.out_of_balance ? t.running.balanceEmpty
                               : pool.reserve?.reached ? t.running.keepReached
                               : <>{pool.limit === null ? t.running.poolTasks(tasks) : t.running.poolTasksOf(tasks, pool.limit)}{pool.quota !== undefined && <span className="muted"> · {t.running.accountLeft(pool.quota.left_percent)}</span>}</>}
                           </dd>

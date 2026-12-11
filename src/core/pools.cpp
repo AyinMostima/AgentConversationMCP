@@ -130,6 +130,15 @@ double AccountPools::amount_of(double value) {
     return std::round(value * 100.0) / 100.0;
 }
 
+bool AccountPools::balance_empty(std::string_view balance) {
+    if (balance.empty()) {
+        return false;
+    }
+    double has = 0.0;
+    const auto [end, error] = std::from_chars(balance.data(), balance.data() + balance.size(), has);
+    return error == std::errc() && end == balance.data() + balance.size() && has <= 0.0;
+}
+
 bool AccountPools::at_reserve(const std::optional<std::int64_t>& left, std::string_view balance, std::int64_t percent, double amount) {
     if (percent > 0 && left && *left <= percent) {
         return true;

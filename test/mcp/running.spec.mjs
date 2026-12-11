@@ -177,9 +177,28 @@ describe('what runs on this computer', { concurrency: false, skip: process.platf
     assert.equal(load.over_limit, true);
     assert.deepEqual([account(load).tasks, account(load).limit, account(load).room], [2, 1, 0]);
     assert.equal(load.tasks.room, 0);
-    assert.match(load.advice, /Start none until enough have finished/);
+    // The limit in all is reached, not passed; the account is passed, and is named.
+    assert.match(load.advice, /The limit is reached\. Start a task only after one has finished\./);
+    assert.match(load.advice, /accounts_over_limit/);
+    assert.deepEqual(load.accounts_over_limit.find((entry) => entry.pool === account(load).pool), { app: 'codex', pool: account(load).pool, tasks: 2, limit: 1 });
     const told = (await call('claude', 'check_in')).load_warning;
     assert.match(told, /command-line task\(s\) run on this computer; the operator allows \d+ in all and 1 per account\. Start no further/);
+    // One more than runs is allowed in all: that is passed too, and nothing more is started at all.
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_total: Math.max(1, before.load.tasks.running - 1) });
+    assert.match((await call('claude', 'running_load')).advice, /More tasks run than the operator allows\. Start none until enough have finished\./);
+    // Room in all, and one account over its own limit: the account is named, and where the next task goes
+    // instead. "Start nothing" is not said: with room in sight it would not be believed.
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_total: 0 });
+    const roomy = await call('claude', 'running_load');
+    assert.equal(roomy.over_limit, true);
+    assert.match(roomy.advice, /^There is room\./);
+    assert.match(roomy.advice, /start nothing more under those\. A task started without an account's folder \(home\) runs under the default account\./);
+    const named = (await call('claude', 'check_in')).load_warning;
+    assert.ok(named.includes(`codex account "${account(roomy).pool}" runs 2 (the operator allows 1)`), named);
+    assert.match(named, /Start nothing more under an account that is over its limit\./);
+    assert.match(named, /Start the next codex task under account "[^"]+"\.|No codex account takes a task now/);
+    assert.ok(!/Start no further/.test(named), named);
+    assert.ok(Buffer.byteLength(named) < 1500, `the warning is ${Buffer.byteLength(named)} bytes`);
     // No limit at all: nothing is over, nothing is said.
     await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 0, parallel_limit_total: 0 });
     const free = await call('claude', 'running_load');

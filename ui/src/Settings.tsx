@@ -494,6 +494,62 @@ function FloodControl() {
   );
 }
 
+/** Old messages to the archive file and quiet conversations put away: by itself every few hours, or now. */
+function Tidying() {
+  const { api, data, run } = useConsole();
+  const { t } = useI18n();
+  const tidy = data.settings.tidy;
+  const [open, setOpen] = useState(false);
+  const [days, setDays] = useState(String(tidy?.days ?? 7));
+  const [busy, track] = useBusy();
+  if (tidy === undefined) {
+    return null;
+  }
+  const valid = /^\d+$/.test(days.trim()) && Number(days) <= 365;
+  const last = tidy.last;
+  return (
+    <section className="setting setting-stack">
+      <div className="setting-row">
+        <Icon name="broom" size={18} />
+        <div>
+          <strong>{t.settings.tidyTitle}</strong>
+          <p>
+            {tidy.days === 0 ? t.settings.tidyOff : t.settings.tidySummary(tidy.days, tidy.every_hours)}
+            {last !== null && ` ${t.settings.tidyLast(formatTime(last.at, t.dateLocale), last.archived_messages, last.put_away)}`}
+          </p>
+        </div>
+        <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.settings.tidyAria} />
+      </div>
+      {open && (
+        <form
+          className="hook-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void track(run(() => api.setTidyDays(Number(days)), t.settings.tidySaved));
+          }}
+        >
+          <p className="muted small">{t.settings.tidyIntro}</p>
+          <div className="field-row">
+            <label className="field">
+              <span>{t.settings.tidyDaysLabel}</span>
+              <input inputMode="numeric" value={days} onChange={(event) => setDays(event.target.value)} />
+            </label>
+          </div>
+          <p className="muted small">
+            {t.settings.tidyWhere} <code>{tidy.archive_dir}</code>
+          </p>
+          <div className="row-actions">
+            <SubmitButton busy={busy} disabled={!valid || Number(days) === tidy.days}>{t.common.save}</SubmitButton>
+            <ActionButton disabled={tidy.days === 0} onAction={() => run(() => api.tidyNow(), t.settings.tidyDone)}>
+              {t.settings.tidyNow}
+            </ActionButton>
+          </div>
+        </form>
+      )}
+    </section>
+  );
+}
+
 const COMPONENT_TONE: Record<string, string> = {
   missing: 'muted',
   installing: 'proposed',
@@ -972,6 +1028,7 @@ export function SettingsView() {
           <Roles />
           <Routes />
           <FloodControl />
+          <Tidying />
           <GrokBot />
           <ColabPlayground />
           <Companions />

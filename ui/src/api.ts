@@ -150,11 +150,22 @@ export interface CompactBody {
 
 export type ReceiptStatus = 'available' | 'read' | 'acknowledged';
 
+/** Old messages to the archive file, quiet conversations put away (see src/core/tidy.hpp). */
+export interface TidyState {
+  /** After how many days; 0 is never. */
+  days: number;
+  every_hours: number;
+  archive_dir: string;
+  last: { at: string; archived_messages: number; put_away: number; pruned_records: number } | null;
+}
+
 export interface Receipt {
   session_id: string;
   status: ReceiptStatus;
   read_at: string | null;
   acknowledged_at: string | null;
+  /** Not read yet, but a hook put it in front of the session's model at this time. */
+  shown_at?: string;
 }
 
 export type MessageKind = 'message' | 'handoff' | 'decision' | 'progress' | 'artifact' | 'system';
@@ -170,6 +181,8 @@ export interface Message {
   directed: boolean;
   /** Marked urgent by its sender: it interrupts its readers instead of waiting for their next turn. */
   urgent: boolean;
+  /** A kind that has to be acted on at once: a reader that is woken from outside is woken for it outside its wake limit. */
+  instant?: 'data_request' | 'colab_auth' | null;
   /** Compacting kept it in front of readers, or took it out of what is read into a context. */
   context: 'kept' | 'dropped' | 'resolved' | null;
   /** The window that wrote it, when known, and the windows it is meant for (empty: all of them). */
@@ -271,6 +284,15 @@ export interface WakeHook {
   attempts: number;
   /** The signal also carries the waiting instructions themselves. */
   include_text: boolean;
+  /** The budget: work signals in any hour and in any day; 0 is no limit. */
+  max_per_hour: number;
+  max_per_day: number;
+  sent_last_hour: number;
+  sent_last_day: number;
+  /** Signals for urgent messages, which are outside the budget. */
+  urgent_last_day: number;
+  /** With the budget used up: when the next signal fits. */
+  held_until: string | null;
 }
 
 /** What a desktop client's own hooks reported: that they run, and what they put into its conversation. */
@@ -413,6 +435,8 @@ export interface RunningLoad {
   tasks: { running: number; limit: number | null; room: number | null };
   per_account_limit: number | null;
   over_limit: boolean;
+  /** Single accounts that run more than they may. */
+  accounts_over_limit?: { app: string; pool: string; tasks: number; limit: number }[];
   /** What is kept of every account's quota (percent of a quota window, amount of a prepaid balance); null when nothing is. */
   quota_reserve?: { percent: number | null; amount: number | null } | null;
   /** Whether sessions may tune and describe single accounts, and whether any has a limit of its own or rests. */
@@ -543,6 +567,8 @@ export interface RunningPool {
    * the account is down to it and takes no further task.
    */
   reserve?: { percent?: number; amount?: number; own_percent?: boolean; own_amount?: boolean; reached?: boolean };
+  /** A prepaid balance that is known to be used up: nothing is started under it. */
+  out_of_balance?: boolean;
   /** Other folders that run under the same account, and the tasks of all of them together. */
   shares_account_with?: string[];
   account_tasks?: number;
@@ -623,7 +649,7 @@ export interface Bootstrap {
   conversations: Conversation[];
   sessions: Session[];
   proposals: Proposal[];
-  settings: { open_mode: boolean; message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number; shared_rules: string; shared_rules_at: string; avatars_enabled: boolean; operator_name: string; alerts_enabled: boolean; grok_bot_id: string; autostart_colab?: boolean; autostart_cockpit?: boolean; quiet_lobby?: boolean; agent_channels?: boolean };
+  settings: { open_mode: boolean; message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number; shared_rules: string; shared_rules_at: string; avatars_enabled: boolean; operator_name: string; alerts_enabled: boolean; grok_bot_id: string; autostart_colab?: boolean; autostart_cockpit?: boolean; quiet_lobby?: boolean; agent_channels?: boolean; tidy?: TidyState };
   /** Sessions that owe results, with the oldest of what they were asked and have not delivered. */
   owed_results?: OwedResults[];
   bot_requests: BotRequest[];
@@ -753,7 +779,7 @@ export interface Api {
   senderMessages(sender: string, before: number | null): Promise<SenderHistory>;
   sendMessage(
     conversationId: string,
-    body: { body: string; kind: string; recipient_session_ids?: string[]; urgent?: boolean; to_windows?: string[]; idempotency_key: string },
+    body: { body: string; kind: string; recipient_session_ids?: string[]; urgent?: boolean; instant?: 'data_request' | 'colab_auth'; to_windows?: string[]; idempotency_key: string },
   ): Promise<Message>;
   setGoal(conversationId: string, goal: string | null): Promise<Conversation>;
   tasks(conversationId: string): Promise<{ tasks: Task[] }>;
@@ -761,13 +787,15 @@ export interface Api {
   updateTask(taskId: string, body: { status?: TaskStatus; note?: string; assignee_session_id?: string | null; expected_version?: number }): Promise<Task>;
   decideProposal(proposalId: string, approve: boolean): Promise<Proposal>;
   decideBotRequest(requestId: string, approve: boolean): Promise<BotRequest>;
-  setWakeHook(sessionId: string, body: { url: string; key?: string; enabled?: boolean; include_text?: boolean }): Promise<WakeHook>;
+  setWakeHook(sessionId: string, body: { url: string; key?: string; enabled?: boolean; include_text?: boolean; max_per_hour?: number; max_per_day?: number }): Promise<WakeHook>;
   setGrokBotId(botId: string): Promise<Bootstrap['settings']>;
   removeWakeHook(sessionId: string): Promise<unknown>;
   testWakeHook(sessionId: string): Promise<WakeHook>;
   setRemoteAccess(body: { enabled?: boolean; authtoken?: string; domain?: string }): Promise<RemoteAccess>;
   installRemoteComponent(): Promise<RemoteAccess>;
   setLimits(body: { message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number }): Promise<Bootstrap['settings']>;
+  setTidyDays(days: number): Promise<Bootstrap['settings']>;
+  tidyNow(): Promise<TidyState>;
   /** Asks the gateway (another port than the one this page is served from) to restart the service. */
   restartService(mcpUrl: string): Promise<void>;
   /** What runs on the machine of the service: command lines at work, and how each application stands. */
@@ -892,6 +920,8 @@ export function createApi(token: string): Api {
     setRemoteAccess: (body) => request('PUT', '/api/v1/remote-access', body),
     installRemoteComponent: () => request('POST', '/api/v1/remote-access/install'),
     setLimits: (body) => request('PUT', '/api/v1/settings', body),
+    setTidyDays: (days) => request('PUT', '/api/v1/settings', { tidy_days: days }),
+    tidyNow: () => request('POST', '/api/v1/tidy', {}),
     colabPlayground: async (mcpUrl, open = false) => {
       const response = await fetch(`${new URL(mcpUrl).origin}/connectors/colab-playground${open ? '/open' : ''}`, { method: open ? 'POST' : 'GET', headers: { 'x-acm-admin-token': token } });
       const envelope = await response.json();

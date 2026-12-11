@@ -699,9 +699,18 @@ TEST_CASE("hooks put little in front of a window that is not addressed", "[windo
         f.open(f.codex, "codex", "thread-extra-" + std::to_string(i));
     }
     const json listed = f.windows.of_session(f.codex.session_id, &hy, acm::Windows::kRosterWindows);
-    REQUIRE(listed.size() == 8);
+    REQUIRE(listed.size() == static_cast<std::size_t>(acm::Windows::kRosterWindows));
     REQUIRE(listed.at(0).at("is_you") == true);
+    REQUIRE(listed.at(1).at("name").get<std::string>().starts_with("codex-"));
     REQUIRE(f.windows.count_of_session(f.codex.session_id) == 11);
+    // For a roster, a window that chose its name (one that others address) comes before the
+    // later used ones that still carry a generated name: nine workers do not push it off the list.
+    f.windows.rename(f.codex, nbs, {{"name", "review"}});
+    const json named = f.windows.of_session(f.codex.session_id, &hy, acm::Windows::kRosterWindows, true);
+    REQUIRE(named.size() == static_cast<std::size_t>(acm::Windows::kRosterWindows));
+    REQUIRE(named.at(0).at("is_you") == true);
+    REQUIRE(named.at(1).at("name") == "review");
+    REQUIRE(f.windows.of_session(f.codex.session_id, &hy, acm::Windows::kRosterWindows).at(1).at("name") != "review");
 }
 
 TEST_CASE("the operator's shared rules reach every conversation once per version", "[window][rules]") {

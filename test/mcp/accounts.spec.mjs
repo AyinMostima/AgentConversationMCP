@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,7 +74,7 @@ if (verb === 'list') {
   const data = id === 'codex_a' ? { hourly: { remainingPercent: existsSync(join(state, 'refilled')) ? 80 : 0, resetAt: ${resetAt}, windowMinutes: 10080 }, resetCreditsAvailable: 0 }
     : id === 'codex_b' ? { hourly: { remainingPercent: 97, resetAt: now + 3600, windowMinutes: 300 }, weekly: { remainingPercent: 95, resetAt: ${resetAt + 5 * 86400}, windowMinutes: 10080 } }
     : id === 'codex_new' ? { hourly: { remainingPercent: 60, resetAt: now + 7200, windowMinutes: 300 } }
-    : { providerUsage: { balance: 12.5, remaining: 12.5, todayCost: 1 } };
+    : { providerUsage: existsSync(join(state, 'spent')) ? { balance: 0, remaining: 0, todayCost: 12.5 } : { balance: 12.5, remaining: 12.5, todayCost: 1 } };
   console.log(JSON.stringify({ accountId: id, platform, quota: { data, status: 'available', updatedAt: now - 60 } }));
 } else {
   process.exit(2);
@@ -501,6 +501,39 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     await set('cli-key', { reserve_amount: null });
     await service.admin('PUT', '/api/v1/settings', { quota_reserve_percent: 0, quota_reserve_amount: 0, parallel_limit_per_pool: 6, parallel_limit_total: 12 });
     assert.ok(codex(await view()).pools.every((entry) => !('reserve' in entry)));
+  });
+
+  it('starts nothing under a prepaid account whose balance is used up, however high the operator ranks it', async () => {
+    const codex = async () => (await call(claude, 'running_load')).result.applications.find((entry) => entry.app === 'codex');
+    const set = (change) => service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'cli-key', ...change });
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 0, parallel_limit_total: 0 });
+    // Ranked first, with money on it: the next task goes there.
+    await set({ priority: 'first' });
+    assert.equal((await codex()).start_under, 'cli-key');
+    assert.equal((await pool('cli-key')).out_of_balance, undefined);
+    // The money is gone: the tool says 0.
+    writeFileSync(join(state, 'spent'), '');
+    await waitFor(async () => (await pool('cli-key')).balance === '0.00', 20000, 'the tool to tell the balance is used up');
+    const empty = await pool('cli-key');
+    assert.deepEqual([empty.room, empty.out_of_balance, empty.priority], [0, true, 'first']);
+    const told = (await call(claude, 'running_load')).result;
+    const application = told.applications.find((entry) => entry.app === 'codex');
+    assert.equal(application.accounts_out_of_balance, 1);
+    assert.notEqual(application.start_under, 'cli-key');
+    assert.ok(application.start_under !== null, 'another account takes the next task');
+    assert.match(told.advice, /out_of_balance has no prepaid balance left: start no task under it/);
+    // The operator knows better (a tool that tells 0 for a key that works): nothing is kept of it, 0.
+    await set({ reserve_amount: 0 });
+    assert.deepEqual([(await pool('cli-key')).room, (await pool('cli-key')).out_of_balance], [null, undefined]);
+    assert.equal((await codex()).start_under, 'cli-key');
+    await set({ reserve_amount: null });
+    assert.equal((await pool('cli-key')).out_of_balance, true);
+    // Topped up again: it takes tasks as before.
+    rmSync(join(state, 'spent'));
+    await waitFor(async () => (await pool('cli-key')).balance === '12.50', 20000, 'the tool to tell the new balance');
+    assert.deepEqual([(await pool('cli-key')).room, (await pool('cli-key')).out_of_balance], [null, undefined]);
+    await set({ priority: 'normal' });
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
   });
 
   it('shortens names, reads quotas of any shape and falls back to the lists beside the register', async () => {

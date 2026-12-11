@@ -57,7 +57,8 @@ TEST_CASE("new work is announced to a session that is not listening", "[wake][du
     f.queue_work();
     REQUIRE(f.signals().empty());
 
-    const json hook = f.wake.set(f.grok.session_id, {{"url", kUrl}, {"key", kKey}});
+    // No budget here: this is about when a signal is due at all.
+    const json hook = f.wake.set(f.grok.session_id, {{"url", kUrl}, {"key", kKey}, {"max_per_hour", 0}, {"max_per_day", 0}});
     REQUIRE(hook.at("enabled") == true);
     REQUIRE(hook.at("has_key") == true);
     REQUIRE(hook.at("include_text") == false);
@@ -109,10 +110,10 @@ TEST_CASE("new work is announced to a session that is not listening", "[wake][du
     REQUIRE(f.signals().empty());
 }
 
-TEST_CASE("there is no cap on signals, and a refused one is recorded and retried later", "[wake][limits]") {
+TEST_CASE("without a budget every piece of work is announced, and a refused signal is retried later", "[wake][limits]") {
     Fixture f;
-    f.wake.set(f.grok.session_id, {{"url", kUrl}, {"key", kKey}});
-    // Forty pieces of work in under eight minutes, nobody listening: forty signals.
+    f.wake.set(f.grok.session_id, {{"url", kUrl}, {"key", kKey}, {"max_per_hour", 0}, {"max_per_day", 0}});
+    // Forty pieces of work in under eight minutes, nobody listening, no budget set: forty signals.
     int sent = 0;
     for (int round = 0; round < 40; ++round) {
         f.queue_work();
@@ -340,4 +341,303 @@ TEST_CASE("a session that owes results is signalled until they are there", "[wak
     for (const auto& signal : f.signals()) {
         REQUIRE_FALSE(signal.at("body").contains("owed_replies"));
     }
+}
+
+TEST_CASE("the operator's budget holds signals back and the next one announces everything", "[wake][budget]") {
+    Fixture f;
+    const std::string grok = f.grok.session_id;
+    // A new hook starts with a budget, and only sensible ones can be set.
+    const json fresh = f.wake.set(grok, {{"url", kUrl}, {"key", kKey}});
+    REQUIRE(fresh.at("max_per_hour") == acm::WakeHooks::kDefaultPerHour);
+    REQUIRE(fresh.at("max_per_day") == acm::WakeHooks::kDefaultPerDay);
+    REQUIRE(fresh.at("held_until").is_null());
+    REQUIRE(error_code([&] { f.wake.set(grok, {{"url", kUrl}, {"max_per_hour", 61}}); }) == "INVALID_ARGUMENT");
+    REQUIRE(error_code([&] { f.wake.set(grok, {{"url", kUrl}, {"max_per_day", -1}}); }) == "INVALID_ARGUMENT");
+    const json set = f.wake.set(grok, {{"url", kUrl}, {"max_per_hour", 2}, {"max_per_day", 3}});
+    REQUIRE(set.at("max_per_day") == 3);
+    // Changing something else keeps the budget.
+    REQUIRE(f.wake.set(grok, {{"url", kUrl}, {"include_text", false}}).at("max_per_day") == 3);
+    REQUIRE(!f.wake.held_until(grok));
+    REQUIRE(!f.wake.held_until(f.claude.session_id));
+
+    // Two pieces of work ten minutes apart: two signals, and the hour is used up.
+    const auto start = f.time.clock()();
+    f.queue_work();
+    json due = f.signals();
+    REQUIRE(due.size() == 1);
+    f.accept(due);
+    f.pass(600);
+    f.queue_work();
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    f.accept(due);
+    json hook = f.wake.find(grok);
+    REQUIRE(hook.at("sent_last_hour") == 2);
+    REQUIRE(hook.at("sent_last_day") == 2);
+    // Another one fits when the first is an hour old.
+    REQUIRE(hook.at("held_until") == acm::to_rfc3339(start + std::chrono::hours(1)));
+    REQUIRE(f.wake.held_until(grok) == std::optional<std::string>(hook.at("held_until").get<std::string>()));
+
+    // Three more pieces of work in the next half hour: nothing goes out for them.
+    for (int round = 0; round < 3; ++round) {
+        f.pass(600);
+        f.queue_work();
+        REQUIRE(f.signals().empty());
+    }
+    REQUIRE(f.wake.find(grok).at("attempts") == 2);
+    // The operator's own test goes out all the same and is not counted.
+    f.wake.request_test(grok);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("test") == true);
+    f.accept(due);
+    REQUIRE(f.wake.find(grok).at("sent_last_hour") == 2);
+
+    // A moment before the first signal is an hour old: still held. Then one signal for all five.
+    f.pass(1199);
+    REQUIRE(f.signals().empty());
+    f.pass(2);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("pending_requests") == 5);
+    REQUIRE(!due.at(0).at("body").contains("test"));
+    f.accept(due);
+
+    // That was the third of the day: whatever the hour allows, the day is used up until the
+    // first signal is a day old.
+    hook = f.wake.find(grok);
+    REQUIRE(hook.at("sent_last_day") == 3);
+    REQUIRE(hook.at("held_until") == acm::to_rfc3339(start + std::chrono::hours(24)));
+    f.queue_work();
+    f.pass(3 * 3600);
+    REQUIRE(f.wake.find(grok).at("sent_last_hour") == 0);
+    REQUIRE(f.signals().empty());
+
+    // The operator lifts the limit of the day: what waits is announced at once.
+    REQUIRE(f.wake.set(grok, {{"url", kUrl}, {"max_per_day", 0}}).at("held_until").is_null());
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("pending_requests") == 6);
+    // A signal that did not get through started nothing, so it uses up nothing.
+    f.wake.report({{"attempt_id", due.at(0).at("attempt_id")}, {"ok", false}, {"detail", "timeout"}});
+    REQUIRE(f.wake.find(grok).at("sent_last_hour") == 0);
+    f.pass(acm::WakeHooks::kRetryBaseSeconds + 1);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    f.accept(due);
+    REQUIRE(f.wake.find(grok).at("sent_last_hour") == 1);
+
+    // A hook that is switched off holds nothing back, because it sends nothing.
+    f.wake.set(grok, {{"url", kUrl}, {"enabled", false}, {"max_per_hour", 1}});
+    REQUIRE(!f.wake.held_until(grok));
+    REQUIRE(f.wake.find(grok).at("held_until").is_null());
+}
+
+TEST_CASE("an urgent message is announced whatever the budget says", "[wake][budget][urgent]") {
+    Fixture f;
+    acm::Conversations conversations{f.database, f.events, f.time.clock()};
+    acm::Messages messages{f.database, f.events, conversations, f.time.clock()};
+    const std::string grok = f.grok.session_id;
+    f.wake.set(grok, {{"url", kUrl}, {"key", kKey}, {"max_per_hour", 1}, {"max_per_day", 1}});
+    const std::string direct = conversations.direct(f.claude, grok).at("conversation_id");
+    const auto write = [&](json extra) {
+        extra["conversation_id"] = direct;
+        extra["idempotency_key"] = "u-" + std::to_string(++f.next_key);
+        return messages.send(f.claude, extra, nullptr);
+    };
+
+    // The one signal the budget allows.
+    write({{"body", "the first question"}});
+    json due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(!due.at(0).at("body").contains("urgent_messages"));
+    f.accept(due);
+    // More of the ordinary kind waits.
+    f.pass(120);
+    write({{"body", "a second question"}});
+    REQUIRE(f.signals().empty());
+
+    // An urgent one does not wait, and the signal says that it is there.
+    f.pass(120);
+    write({{"body", "stop: the build is broken"}, {"urgent", true}});
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("urgent_messages") == 1);
+    REQUIRE(due.at(0).at("body").at("unread_direct_messages") == 3);
+    // It did not get through: it is tried again although the budget is used up.
+    f.wake.report({{"attempt_id", due.at(0).at("attempt_id")}, {"ok", false}, {"detail", "timeout"}});
+    f.pass(2);
+    REQUIRE(f.signals().empty());
+    f.pass(acm::WakeHooks::kRetryBaseSeconds);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    // The second try says what the first one said.
+    REQUIRE(due.at(0).at("body").at("urgent_messages") == 1);
+    f.accept(due);
+
+    // It used up nothing of the budget and is counted by itself.
+    const json hook = f.wake.find(grok);
+    REQUIRE(hook.at("sent_last_hour") == 1);
+    REQUIRE(hook.at("sent_last_day") == 1);
+    REQUIRE(hook.at("urgent_last_day") == 1);
+    REQUIRE(hook.at("held_until").is_string());
+    // The same urgent message is no reason twice: ordinary work after it waits again.
+    f.pass(600);
+    write({{"body", "a fourth question"}});
+    REQUIRE(f.signals().empty());
+    f.pass(kRepeat);
+    REQUIRE(f.signals().empty());
+
+    // The two kinds that have to be acted on at once are announced like urgent ones, by kind,
+    // and the reader sees the kind on the message.
+    REQUIRE(error_code([&] { write({{"body", "coffee?"}, {"instant", "coffee"}}); }) == "INVALID_ARGUMENT");
+    const json auth = write({{"body", "Drive asks for access: approve it for runtime p09"}, {"instant", "colab_auth"}});
+    write({{"body", "the tile list for AM, please"}, {"instant", "data_request"}});
+    f.pass(kInterval + 1);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("urgent_messages") == 2);
+    REQUIRE(due.at(0).at("body").at("instant") == json{{"colab_auth", 1}, {"data_request", 1}});
+    f.accept(due);
+    REQUIRE(f.wake.find(grok).at("urgent_last_day") == 2);
+    REQUIRE(f.wake.find(grok).at("sent_last_day") == 1);
+    acm::Statement stored = f.database.query("SELECT instant FROM messages WHERE message_id = ?", auth.at("message_id").get<std::string>());
+    REQUIRE(stored.step());
+    REQUIRE(stored.text(0) == "colab_auth");
+    // Announced once: nothing more goes out for them.
+    f.pass(kRepeat);
+    REQUIRE(f.signals().empty());
+}
+
+TEST_CASE("the budget is the session's: its own test is paid from it and a new hook keeps it", "[wake][budget][own]") {
+    Fixture f;
+    const std::string grok = f.grok.session_id;
+    f.wake.set(grok, {{"url", kUrl}, {"key", kKey}, {"max_per_hour", 1}, {"max_per_day", 4}});
+    // The session's own test is a signal like any other: it is counted ...
+    f.wake.request_test(grok, true);
+    json due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("test") == true);
+    f.accept(due);
+    REQUIRE(f.wake.find(grok).at("sent_last_hour") == 1);
+    // ... and held once the budget is used up, however often it is asked for.
+    f.pass(60);
+    f.wake.request_test(grok, true);
+    REQUIRE(f.signals().empty());
+    f.pass(60);
+    REQUIRE(f.signals().empty());
+    // The operator's test goes out all the same and uses up nothing.
+    f.wake.request_test(grok);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    f.accept(due);
+    REQUIRE(f.wake.find(grok).at("sent_last_hour") == 1);
+
+    // Removing the hook and setting a new one brings back neither the starting budget nor room in it.
+    f.wake.remove(grok);
+    const json again = f.wake.set(grok, {{"url", kUrl}, {"key", kKey}});
+    REQUIRE(again.at("max_per_hour") == 1);
+    REQUIRE(again.at("max_per_day") == 4);
+    REQUIRE(again.at("held_until").is_string());
+
+    // A signal that was sent and got no answer may have started a run: it uses up budget.
+    f.pass(3600);
+    f.queue_work();
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    f.wake.report({{"attempt_id", due.at(0).at("attempt_id")},
+                   {"ok", false},
+                   {"detail", "ETIMEDOUT: no answer in time"},
+                   {"maybe_delivered", true}});
+    REQUIRE(f.wake.find(grok).at("sent_last_hour") == 1);
+    f.pass(kRepeat);
+    REQUIRE(f.signals().empty());
+    // One that was claimed and never reported on (the gateway went down with it) counts until it is given up.
+    f.wake.set(grok, {{"url", kUrl}, {"max_per_hour", 2}});
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(f.wake.find(grok).at("sent_last_hour") == 2);
+    f.pass(acm::WakeHooks::kLostAfterSeconds + 1);
+    REQUIRE(f.wake.find(grok).at("sent_last_hour") == 1);
+}
+
+TEST_CASE("an urgent signal that did not get through is sent again with what it announced", "[wake][urgent][retry]") {
+    Fixture f;
+    acm::Conversations conversations{f.database, f.events, f.time.clock()};
+    acm::Messages messages{f.database, f.events, conversations, f.time.clock()};
+    const std::string grok = f.grok.session_id;
+    f.wake.set(grok, {{"url", kUrl}, {"key", kKey}, {"max_per_hour", 1}, {"include_text", true}});
+    const std::string direct = conversations.direct(f.claude, grok).at("conversation_id");
+    // An instruction waits as well: a signal for something urgent does not carry its text.
+    f.queue_work();
+    json due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("requests").size() == 1);
+    f.wake.report({{"attempt_id", due.at(0).at("attempt_id")}, {"ok", false}, {"http_status", 500}, {"detail", "HTTP 500"}});
+    f.pass(60);
+
+    messages.send(f.claude,
+                  {{"conversation_id", direct}, {"body", "approve Drive access for runtime p09"}, {"instant", "colab_auth"}, {"idempotency_key", "r-1"}},
+                  nullptr);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("instant") == json{{"colab_auth", 1}});
+    REQUIRE(due.at(0).at("body").at("pending_requests") == 1);
+    REQUIRE(!due.at(0).at("body").contains("requests"));
+    // The gateway went down with it: nobody reports. It is given up after a while and sent again, kind and all.
+    f.pass(acm::WakeHooks::kLostAfterSeconds - 5);
+    REQUIRE(f.signals().empty());
+    f.pass(10);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("urgent_messages") == 1);
+    REQUIRE(due.at(0).at("body").at("instant") == json{{"colab_auth", 1}});
+    // Refused this time: again after the wait for a refusal, still with what it is about.
+    f.wake.report({{"attempt_id", due.at(0).at("attempt_id")}, {"ok", false}, {"http_status", 503}, {"detail", "HTTP 503"}});
+    f.pass(kInterval + 1);
+    REQUIRE(f.signals().empty());
+    f.pass(kRepeat);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("instant") == json{{"colab_auth", 1}});
+    f.wake.report({{"attempt_id", due.at(0).at("attempt_id")}, {"ok", false}, {"detail", "timeout"}});
+    // The reader came by itself in the meantime and has it: nothing more is announced as urgent.
+    messages.unread(f.grok, direct, 20);
+    f.pass(kRepeat + 1);
+    due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(!due.at(0).at("body").contains("urgent_messages"));
+    REQUIRE(due.at(0).at("body").at("unread_direct_messages") == 0);
+
+}
+
+TEST_CASE("the operator's urgent call to everybody wakes a session at once", "[wake][urgent][operator]") {
+    Fixture f;
+    acm::Conversations conversations{f.database, f.events, f.time.clock()};
+    acm::Messages messages{f.database, f.events, conversations, f.time.clock()};
+    const std::string grok = f.grok.session_id;
+    f.wake.set(grok, {{"url", kUrl}, {"key", kKey}, {"max_per_hour", 1}});
+    f.wake.request_test(grok);
+    f.accept(f.signals());
+    f.queue_work();
+    f.pass(kInterval + 1);
+    f.accept(f.signals());
+    REQUIRE(f.wake.find(grok).at("held_until").is_string());
+    conversations.join_lobby(f.claude);
+    conversations.join_lobby(f.grok);
+    std::string lobby;
+    for (const auto& entry : conversations.list_for_session(f.claude)) {
+        if (entry.at("kind") == "lobby") {
+            lobby = entry.at("conversation_id");
+        }
+    }
+    // Somebody else's word to everybody is no work for it; the operator's urgent one is.
+    messages.send(f.claude, {{"conversation_id", lobby}, {"body", "everybody: done"}, {"urgent", true}, {"idempotency_key", "o-1"}}, nullptr);
+    f.pass(kInterval + 1);
+    REQUIRE(f.signals().empty());
+    messages.send_as_operator({{"conversation_id", lobby}, {"body", "away for ten hours"}, {"urgent", true}});
+    f.pass(1);
+    const json due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("urgent_messages") == 1);
 }

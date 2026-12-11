@@ -168,7 +168,11 @@ describe('client hooks and urgent delivery', { concurrency: false }, () => {
     note('hook-formats', { claude: 'hookSpecificOutput.additionalContext', codex: 'hookSpecificOutput.additionalContext', antigravity: 'injectSteps[].systemMessage', nonAsciiIntact: true, shownOnce: true, notMarkedRead: true });
   });
 
-  it('continues a finished turn only for urgent messages', async () => {
+  it('continues a finished turn only for urgent messages', async (t) => {
+    // Only the turn's end is under test: an idle Codex thread could otherwise be started by the
+    // dispatcher first when the steps below take longer than the settling time.
+    await service.admin('PUT', `/api/v1/sessions/${sessions.codex}`, { urgent_dispatch: false });
+    t.after(() => service.admin('PUT', `/api/v1/sessions/${sessions.codex}`, { urgent_dispatch: true }));
     await say('claude', 'fyi only');
     assert.equal((await hook('codex', 'stop', { session_id: 'thread-9', stop_hook_active: false })).stdout, '');
     assert.equal((await hook('antigravity', 'stop', { conversationId: 'agy-conv-3', fullyIdle: true })).stdout, '{}');

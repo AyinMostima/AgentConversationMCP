@@ -535,4 +535,13 @@ TEST_CASE("the operator keeps a part of an account's quota from being used up", 
     REQUIRE_FALSE(at(std::nullopt, "", 50, 50));
     REQUIRE_FALSE(at(std::nullopt, "plenty", 0, 50));
     REQUIRE_FALSE(at(std::nullopt, "12.5 USD", 0, 50));
+
+    // A prepaid balance that is known to be used up; what is not told, or not a number, is not.
+    REQUIRE(acm::AccountPools::balance_empty("0.00"));
+    REQUIRE(acm::AccountPools::balance_empty("0"));
+    REQUIRE(acm::AccountPools::balance_empty("-3.10"));
+    REQUIRE_FALSE(acm::AccountPools::balance_empty("0.01"));
+    REQUIRE_FALSE(acm::AccountPools::balance_empty(""));
+    REQUIRE_FALSE(acm::AccountPools::balance_empty("none"));
+    REQUIRE_FALSE(acm::AccountPools::balance_empty("0.00 USD"));
 }

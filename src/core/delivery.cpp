@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <format>
+#include <set>
 
 namespace acm {
 
@@ -57,7 +58,7 @@ std::vector<Delivery::Pending> Delivery::pending(std::string_view session_id, st
         "c.kind, c.title, aw.name, "
         "EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id AND t.window_id = ?2), "
         "m.directed, EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id), "
-        "COALESCE(m.sender_session_id, '') = ?1 "
+        "COALESCE(m.sender_session_id, '') = ?1, m.conversation_id "
         "FROM messages m "
         "JOIN conversations c ON c.conversation_id = m.conversation_id AND c.status = 'open' "
         "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.session_id = ?1 "
@@ -122,9 +123,11 @@ std::vector<Delivery::Pending> Delivery::pending(std::string_view session_id, st
                                                      : std::format("\"{}\"", rows.text(9));
         found.push_back({rows.integer(0), rows.text(1), rows.text(2), rows.integer(3) != 0, rows.text(4), from, where,
                          rows.integer(11) != 0,
-                         // Without target windows, and either directed at this session or in its direct conversation.
-                         rows.integer(13) == 0 && (rows.integer(12) != 0 || kind == "direct"),
-                         rows.integer(14) != 0});
+                         // Without target windows, and either directed at this session or in its direct
+                         // conversation, or the operator's urgent call to every session.
+                         rows.integer(13) == 0 && (rows.integer(12) != 0 || kind == "direct" ||
+                                                   (rows.text(5) == "operator" && rows.integer(3) != 0)),
+                         rows.integer(14) != 0, rows.text(15)});
     }
     return found;
 }
@@ -150,12 +153,13 @@ std::vector<Delivery::Pending> Delivery::interrupting(std::string_view session_i
         if (!latest || !entry.personal || entry.own) {
             return true;
         }
-        // For the session as such: one of its windows deals with it, not each in turn.
+        // For the session as such: one of its windows deals with it, not each in turn. Told by
+        // the messages another window was handed, not by the span its delivery covered: that
+        // window may have been handed only what named it.
         return database_
-            .query("SELECT 1 FROM deliveries WHERE session_id = ? AND window_id <> ? "
-                   "AND route IN ('stop', 'watch', 'command', 'tool') AND status IN ('running', 'ok') "
-                   "AND from_rowid IS NOT NULL AND ? > from_rowid AND ? <= upto_rowid",
-                   session_id, window_id, entry.rowid, entry.rowid)
+            .query("SELECT 1 FROM deliveries d, json_each(d.message_ids) j WHERE d.session_id = ? AND d.window_id <> ? "
+                   "AND d.status IN ('running', 'ok') AND d.stand_in = 0 AND j.value = ?",
+                   session_id, window_id, entry.message_id)
             .step();
     });
     return found;
@@ -435,10 +439,12 @@ json Delivery::hook(const Session& session, const json& args) {
             if (asked.optional_text(0).value_or("") <= to_rfc3339(moment - std::chrono::seconds(kDigestAskSeconds))) {
                 std::vector<std::tuple<std::string, std::string, std::string, std::int64_t>> behind;
                 Statement late = database_.query(
-                    "SELECT c.conversation_id, c.kind, c.title, c.next_seq - 1 - c.digest_seq FROM conversations c "
+                    "SELECT * FROM (SELECT c.conversation_id, c.kind, c.title, "
+                    "(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.conversation_id AND m.seq > c.digest_seq) AS behind "
+                    "FROM conversations c "
                     "JOIN conversation_members cm ON cm.conversation_id = c.conversation_id AND cm.session_id = ? "
                     "AND cm.removed_at IS NULL AND cm.can_write = 1 "
-                    "WHERE c.status = 'open' AND c.next_seq - 1 - c.digest_seq >= ? ORDER BY 4 DESC LIMIT 4",
+                    "WHERE c.status = 'open' AND c.next_seq - 1 - c.digest_seq >= ?2) WHERE behind >= ?2 ORDER BY 4 DESC LIMIT 4",
                     session.session_id, Conversations::kDigestDueMessages);
                 while (late.step()) {
                     behind.emplace_back(late.text(0), late.text(1), late.text(2), late.integer(3));
@@ -573,12 +579,33 @@ json Delivery::hook(const Session& session, const json& args) {
                 "WHERE window_id = ?",
                 upto, upto, window.window_id);
         }
+        // The receipts say that the messages reached the session's model, which is what the
+        // operator wants to know of a message nobody acknowledged yet. They stay unread.
+        std::set<std::string> touched;
+        for (const auto& entry : listed) {
+            if (database_.execute("UPDATE message_recipients SET shown_at = ? WHERE message_id = ? AND session_id = ? "
+                                  "AND shown_at IS NULL AND status = 'available'",
+                                  now, entry.message_id, session.session_id) > 0) {
+                touched.insert(entry.conversation_id);
+            }
+        }
+        for (const auto& conversation_id : touched) {
+            events_.append("message.shown",
+                           {.project_id = session.project_id,
+                            .conversation_id = conversation_id,
+                            .actor_id = session.session_id},
+                           session.session_id, {{"session_id", session.session_id}});
+        }
         if (!listed.empty()) {
+            json ids = json::array();
+            for (const auto& entry : listed) {
+                ids.push_back(entry.message_id);
+            }
             database_.execute(
                 "INSERT INTO deliveries (session_id, window_id, created_at, route, status, upto_rowid, messages, urgent, "
-                "from_rowid) VALUES (?, ?, ?, ?, 'ok', ?, ?, ?, ?)",
+                "from_rowid, message_ids) VALUES (?, ?, ?, ?, 'ok', ?, ?, ?, ?, ?)",
                 session.session_id, window.window_id, now, event, upto, static_cast<std::int64_t>(listed.size()),
-                static_cast<std::int64_t>(urgent), floor);
+                static_cast<std::int64_t>(urgent), floor, ids.dump());
             // The event says that messages were shown and how many, never their text.
             events_.append("delivery.shown", {.project_id = session.project_id, .actor_id = session.session_id},
                            session.session_id,
@@ -796,7 +823,8 @@ json Delivery::claim(const json& args, const std::set<std::string>& unused) {
                 history.integer(4) >= kMaxUrgentDeliveries) {
                 continue;
             }
-            // A window is started for what names it, never because a message went to everybody.
+            // A window is started for what names it, or for the operator's urgent call to every
+            // session, never because another session wrote to everybody.
             std::vector<Pending> listed = interrupting(candidate.session_id, candidate.window_id, candidate.mark);
             if (listed.empty()) {
                 continue;
@@ -806,11 +834,15 @@ json Delivery::claim(const json& args, const std::set<std::string>& unused) {
                 listed.resize(static_cast<std::size_t>(kMaxListed));
             }
             const std::int64_t upto = cut ? listed.back().rowid : last_rowid();
+            json ids = json::array();
+            for (const auto& entry : listed) {
+                ids.push_back(entry.message_id);
+            }
             database_.execute(
                 "INSERT INTO deliveries (session_id, window_id, created_at, route, status, upto_rowid, messages, urgent, "
-                "from_rowid, attempt) VALUES (?, ?, ?, 'command', 'running', ?, ?, ?, ?, ?)",
+                "from_rowid, attempt, message_ids) VALUES (?, ?, ?, 'command', 'running', ?, ?, ?, ?, ?, ?)",
                 candidate.session_id, candidate.window_id, now, upto, static_cast<std::int64_t>(listed.size()),
-                static_cast<std::int64_t>(listed.size()), candidate.mark, candidate.attempt);
+                static_cast<std::int64_t>(listed.size()), candidate.mark, candidate.attempt, ids.dump());
             jobs.push_back({{"delivery_id", database_.last_insert_rowid()},
                             {"session_id", candidate.session_id},
                             {"window_id", candidate.window_id},
@@ -873,6 +905,30 @@ json Delivery::report(const json& args) {
                 // Such a delivery covers nothing for the window's own conversation: its next
                 // prompt still lists the message. It is not woken for it a second time.
                 database_.execute("UPDATE deliveries SET stand_in = 1 WHERE delivery_id = ?", *delivery_id);
+            }
+            if (ok && !stand_in && !expects_turn) {
+                // Handed to the window's own conversation in a turn of its own: shown to the
+                // session, as a hook would have. (A turn still to be seen shows it at its hooks.)
+                const auto shown = database_.execute(
+                    "UPDATE message_recipients SET shown_at = ? WHERE session_id = ? AND shown_at IS NULL "
+                    "AND status = 'available' AND message_id IN (SELECT j.value FROM deliveries d, json_each(d.message_ids) j "
+                    "WHERE d.delivery_id = ?)",
+                    to_rfc3339(clock_()), session_id, *delivery_id);
+                if (shown > 0) {
+                    std::vector<std::string> conversations;
+                    Statement where = database_.query(
+                        "SELECT DISTINCT m.conversation_id FROM deliveries d, json_each(d.message_ids) j "
+                        "JOIN messages m ON m.message_id = j.value WHERE d.delivery_id = ?",
+                        *delivery_id);
+                    while (where.step()) {
+                        conversations.push_back(where.text(0));
+                    }
+                    for (const auto& conversation_id : conversations) {
+                        events_.append("message.shown",
+                                       {.project_id = project_id, .conversation_id = conversation_id, .actor_id = session_id},
+                                       session_id, {{"session_id", session_id}});
+                    }
+                }
             }
             if (ok) {
                 // Delivered: the hooks need not show these again as urgent.

@@ -10,6 +10,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <utility>
+
 using acm::json;
 using acm_test::error_code;
 
@@ -674,4 +677,98 @@ TEST_CASE("a hook of a session that is not active gets nothing", "[delivery][hoo
     f.identity.revoke_session(f.claude.session_id);
     REQUIRE(error_code([&] { f.identity.authenticate(f.claude_token); }) != "NO_ERROR");
     REQUIRE(error_code([&] { f.hook(f.claude, "bogus"); }) == "INVALID_ARGUMENT");
+}
+
+TEST_CASE("the operator's urgent call to everybody interrupts every session once", "[delivery][urgent][operator]") {
+    Fixture f;
+    // Codex is in the middle of a long turn in one conversation and has an older one besides.
+    f.hook(f.codex, "prompt", {{"client", "codex"}, {"client_session", "thread-old"}});
+    f.pass(5);
+    f.hook(f.codex, "prompt", {{"client", "codex"}, {"client_session", "thread-busy"}});
+    f.hook(f.claude, "stop");
+    f.pass(5);
+
+    // What another session says to everybody, urgent or not, waits for each window's next prompt.
+    f.messages.send(f.antigravity, {{"conversation_id", f.lobby}, {"body", "everybody: urgent news"}, {"urgent", true}, {"idempotency_key", "peer-all"}});
+    REQUIRE(f.hook(f.codex, "tool", {{"client", "codex"}, {"client_session", "thread-busy"}}).at("count") == 0);
+    REQUIRE(f.hook(f.claude, "stop").at("count") == 0);
+
+    // The operator's urgent message to everybody reaches the window each session works in, once.
+    const json call = f.messages.send_as_operator({{"conversation_id", f.lobby}, {"body", "I am away for ten hours: decide by yourselves"}, {"urgent", true}});
+    const json busy = f.hook(f.codex, "tool", {{"client", "codex"}, {"client_session", "thread-busy"}});
+    REQUIRE(busy.at("count") == 1);
+    REQUIRE(busy.at("text").get<std::string>().contains("decide by yourselves"));
+    REQUIRE(f.hook(f.codex, "tool", {{"client", "codex"}, {"client_session", "thread-busy"}}).at("count") == 0);
+    REQUIRE(f.hook(f.codex, "stop", {{"client", "codex"}, {"client_session", "thread-old"}}).at("count") == 0);
+    REQUIRE(f.hook(f.claude, "stop").at("count") == 1);
+
+    // The receipts say so, and the message is still unread for check_in.
+    const std::string id = call.at("message_id");
+    const auto receipt = [&](const acm::Session& session) {
+        acm::Statement row = f.database.query(
+            "SELECT status, shown_at IS NOT NULL FROM message_recipients WHERE message_id = ? AND session_id = ?", id,
+            session.session_id);
+        row.step();
+        return std::pair{row.text(0), row.integer(1) != 0};
+    };
+    REQUIRE(receipt(f.codex) == std::pair{std::string("available"), true});
+    REQUIRE(receipt(f.claude) == std::pair{std::string("available"), true});
+    REQUIRE(receipt(f.antigravity) == std::pair{std::string("available"), false});
+    const json unread = f.messages.unread(f.codex, f.lobby, 30).at("messages");
+    REQUIRE(std::ranges::any_of(unread, [&](const json& entry) { return entry.at("message_id") == id; }));
+    REQUIRE(receipt(f.codex).first == "read");
+}
+
+TEST_CASE("the operator's urgent call stays in front of each reader, and only its readers", "[delivery][urgent][operator][kept]") {
+    Fixture f;
+    const json to_all = f.messages.send_as_operator({{"conversation_id", f.lobby}, {"body", "everybody: report now"}, {"urgent", true}});
+    const json to_codex = f.messages.send_as_operator(
+        {{"conversation_id", f.lobby}, {"body", "codex only: stop the job"}, {"urgent", true}, {"recipient_session_ids", {f.codex.session_id}}});
+    for (int i = 0; i < 20; ++i) {
+        f.messages.send(f.antigravity, {{"conversation_id", f.lobby}, {"body", "progress " + std::to_string(i)}, {"idempotency_key", "p-" + std::to_string(i)}});
+    }
+    const auto kept_ids = [&](const acm::Session& reader) {
+        std::set<std::string> ids;
+        const json page = f.messages.unread(reader, f.lobby, 5);
+        for (const auto& entry : page.value("kept_messages", json::array())) {
+            ids.insert(entry.at("message_id").get<std::string>());
+        }
+        return ids;
+    };
+    const auto status = [&](const json& message, const acm::Session& reader) {
+        acm::Statement row = f.database.query("SELECT status FROM message_recipients WHERE message_id = ? AND session_id = ?",
+                                              message.at("message_id").get<std::string>(), reader.session_id);
+        return row.step() ? row.text(0) : std::string("none");
+    };
+    // Codex: both, and handed over in full they are read.
+    REQUIRE(kept_ids(f.codex) == std::set<std::string>{to_all.at("message_id"), to_codex.at("message_id")});
+    REQUIRE(status(to_all, f.codex) == "read");
+    // Claude: the call to everybody, never what was for Codex alone.
+    REQUIRE(kept_ids(f.claude) == std::set<std::string>{to_all.at("message_id")});
+    REQUIRE(status(to_codex, f.claude) == "none");
+}
+
+TEST_CASE("what one window was handed by name does not count the call to everybody as shown", "[delivery][urgent][operator]") {
+    Fixture f;
+    const std::string old_thread =
+        f.hook(f.codex, "prompt", {{"client", "codex"}, {"client_session", "thread-old"}}).at("window").at("window_id");
+    f.pass(5);
+    // The older window's watcher is waiting; the session works in the other one.
+    f.hook(f.codex, "watch", {{"client", "codex"}, {"client_session", "thread-old"}, {"watch_id", "w-old"}, {"fresh", true}});
+    f.pass(5);
+    f.hook(f.codex, "prompt", {{"client", "codex"}, {"client_session", "thread-busy"}});
+    f.pass(5);
+    // First a message naming the older window, then the operator's call to everybody.
+    f.messages.send(f.claude, {{"conversation_id", f.lobby}, {"body", "old thread: rerun the tables"}, {"urgent", true}, {"idempotency_key", "to-old"}},
+                    nullptr, {acm::Window{old_thread, f.codex.session_id, "old"}});
+    f.messages.send_as_operator({{"conversation_id", f.lobby}, {"body", "everybody: stop and report"}, {"urgent", true}});
+    // The older window looks first and is handed only what names it ...
+    const json old_seen = f.hook(f.codex, "watch", {{"client", "codex"}, {"client_session", "thread-old"}, {"watch_id", "w-old"}});
+    REQUIRE(old_seen.at("count") == 1);
+    REQUIRE_FALSE(old_seen.at("text").get<std::string>().contains("stop and report"));
+    // ... so the window the session works in still gets the call to everybody, once.
+    const json busy = f.hook(f.codex, "tool", {{"client", "codex"}, {"client_session", "thread-busy"}});
+    REQUIRE(busy.at("count") == 1);
+    REQUIRE(busy.at("text").get<std::string>().contains("stop and report"));
+    REQUIRE(f.hook(f.codex, "tool", {{"client", "codex"}, {"client_session", "thread-busy"}}).at("count") == 0);
 }

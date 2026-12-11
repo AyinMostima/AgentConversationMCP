@@ -192,6 +192,55 @@ function NewAgentDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** A small whole number the operator types; saved when the field is left or Enter is pressed. */
+function BudgetField({ label, value, max, onCommit }: { label: string; value: number; max: number; onCommit: (next: number) => Promise<boolean> }) {
+  const [draft, setDraft] = useState(String(value));
+  const [shown, setShown] = useState(value);
+  const [saving, setSaving] = useState(false);
+  if (shown !== value) {
+    setShown(value);
+    setDraft(String(value));
+  }
+  const commit = async () => {
+    const next = Number(draft);
+    if (draft.trim() === '' || !Number.isInteger(next) || next < 0 || next > max) {
+      setDraft(String(value));
+      return;
+    }
+    if (next === value || saving) {
+      return;
+    }
+    setSaving(true);
+    const saved = await onCommit(next);
+    setSaving(false);
+    // Not saved: what the service still has is what the field says.
+    if (!saved) {
+      setDraft(String(value));
+    }
+  };
+  return (
+    <label className="budget-field">
+      <span>{label}</span>
+      <input
+        type="number"
+        min={0}
+        max={max}
+        step={1}
+        value={draft}
+        disabled={saving}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => void commit()}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            event.currentTarget.blur();
+          }
+        }}
+      />
+    </label>
+  );
+}
+
 /** Outbound webhook wake configuration for a remotely hosted client session. */
 function WakeHookForm({ session }: { session: Session }) {
   const { api, data, run } = useConsole();
@@ -228,6 +277,14 @@ function WakeHookForm({ session }: { session: Session }) {
             <span>{t.agents.wakeIncludeTextLabel}</span>
             <Switch checked={hook.include_text} label={t.agents.wakeIncludeTextLabel} onChange={(next) => run(() => api.setWakeHook(session.session_id, { url: hook.url, include_text: next }), next ? t.agents.wakeIncludeTextOn : t.agents.wakeIncludeTextOff)} />
           </div>
+          <div className="switch-row" title={t.agents.wakeBudgetTitle}>
+            <span>{t.agents.wakeBudgetLabel}</span>
+            <BudgetField label={t.agents.wakePerHour} value={hook.max_per_hour} max={60} onCommit={async (next) => (await run(() => api.setWakeHook(session.session_id, { url: hook.url, max_per_hour: next }), t.agents.wakeBudgetSaved)) !== undefined} />
+            <BudgetField label={t.agents.wakePerDay} value={hook.max_per_day} max={1000} onCommit={async (next) => (await run(() => api.setWakeHook(session.session_id, { url: hook.url, max_per_day: next }), t.agents.wakeBudgetSaved)) !== undefined} />
+          </div>
+          <span className={hook.held_until === null ? 'muted small' : 'small budget-held'}>
+            {t.agents.wakeBudgetUse(hook.sent_last_hour, hook.max_per_hour, hook.sent_last_day, hook.max_per_day, hook.urgent_last_day, hook.held_until === null ? null : formatTime(hook.held_until, t.dateLocale))}
+          </span>
           <span className="muted small">
             {hook.last_attempt_at === null
               ? t.agents.wakeNeverSent

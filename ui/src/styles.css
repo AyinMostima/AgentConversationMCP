@@ -741,6 +741,9 @@ a.msg-reply:hover { color: var(--ink); text-decoration: none; }
 .hook-form { display: flex; flex-direction: column; gap: 10px; max-width: 560px; margin-top: 8px; }
 .hook-form .row-actions { margin-top: 2px; }
 .hook-state { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.budget-field { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 13px; }
+.budget-field input { width: 68px; min-height: 28px; padding: 0 8px; font-variant-numeric: tabular-nums; }
+.budget-held { color: var(--proposed); }
 
 /* ---- goal and task board --------------------------------------------------- */
 

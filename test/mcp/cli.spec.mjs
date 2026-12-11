@@ -343,6 +343,12 @@ describe('command-line entry and bot control', { concurrency: false }, () => {
     assert.deepEqual([silent.signal, silent.run_reached_this_machine, silent.working], ['accepted', false, false]);
     assert.match(silent.verdict, /must run "listen"/);
 
+    // Each test starts a run, so it is paid from the session's wake limit: two an hour unless the operator says otherwise.
+    const over = await cli('self-bot', 'wake', 'test', '--wait', '3');
+    assert.deepEqual([over.code, over.document.error.code], [1, 'WAKE_LIMIT_REACHED']);
+    assert.equal(hookCalls.length, before + 2);
+    await service.admin('PUT', `/api/v1/sessions/${set.document.result.session_id}/wake-hook`, { url: hookUrl, max_per_hour: 0 });
+
     // Refused by the other side: the test says so and why.
     hookStatus = 401;
     const refused = (await cli('self-bot', 'wake', 'test', '--wait', '3')).document.result;

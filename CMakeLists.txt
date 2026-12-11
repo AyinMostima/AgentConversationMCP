@@ -26,6 +26,7 @@ add_library(acm_core STATIC
     src/core/pools.cpp
     src/core/settings.cpp
     src/core/wake.cpp
+    src/core/tidy.cpp
     src/core/delivery.cpp
     src/core/window.cpp
     src/core/operator.cpp
@@ -62,6 +63,7 @@ if(BUILD_TESTING)
     acm_core_test(board)
 acm_core_test(bot_control)
 acm_core_test(wake)
+acm_core_test(tidy)
 acm_core_test(delivery)
     acm_core_test(window)
 endif()

@@ -159,7 +159,7 @@ function useMessages(conversation: Conversation | undefined) {
       if (event.conversation_id !== id) {
         continue;
       }
-      const light = event.event_type === 'message.created' || event.event_type === 'message.read' || event.event_type === 'message.acknowledged';
+      const light = event.event_type === 'message.created' || event.event_type === 'message.read' || event.event_type === 'message.acknowledged' || event.event_type === 'message.shown';
       if (!light) {
         found = 'all';
         break;
@@ -216,7 +216,8 @@ function receiptSummary(message: Message, t: Messages): string {
   const total = message.recipients.length;
   const acknowledged = message.recipients.filter((receipt) => receipt.status === 'acknowledged').length;
   const seen = message.recipients.filter((receipt) => receipt.status !== 'available').length;
-  return t.workspace.receiptSummary(total, seen, acknowledged);
+  const shown = message.recipients.filter((receipt) => receipt.status === 'available' && receipt.shown_at !== undefined).length;
+  return t.workspace.receiptSummary(total, seen, acknowledged, shown);
 }
 
 function ProgressLine({ payload }: { payload: Record<string, unknown> }) {
@@ -280,8 +281,14 @@ function MessageDetails({ message, nameOf }: { message: Message; nameOf: (sessio
           {message.recipients.map((receipt) => (
             <li key={receipt.session_id}>
               <span>{nameOf(receipt.session_id)}</span>
-              <Pill tone={RECEIPT_TONE[receipt.status]}>{t.receiptStatus[receipt.status]}</Pill>
-              <span className="detail-time">{receipt.acknowledged_at !== null ? formatFullTime(receipt.acknowledged_at, t.dateLocale) : receipt.read_at !== null ? formatFullTime(receipt.read_at, t.dateLocale) : ''}</span>
+              {receipt.status === 'available' && receipt.shown_at !== undefined ? (
+                <span title={t.receiptShownTitle}>
+                  <Pill tone="info">{t.receiptShown}</Pill>
+                </span>
+              ) : (
+                <Pill tone={RECEIPT_TONE[receipt.status]}>{t.receiptStatus[receipt.status]}</Pill>
+              )}
+              <span className="detail-time">{receipt.acknowledged_at !== null ? formatFullTime(receipt.acknowledged_at, t.dateLocale) : receipt.read_at !== null ? formatFullTime(receipt.read_at, t.dateLocale) : receipt.shown_at !== undefined ? formatFullTime(receipt.shown_at, t.dateLocale) : ''}</span>
             </li>
           ))}
         </ul>
@@ -624,6 +631,7 @@ const MessageItem = memo(function MessageItem({ message, members, parent, onSend
           )}
           {showTag && <span className="tag">{t.messageKind[message.kind]}</span>}
           {message.urgent && <span className="tag tag-urgent" title={t.workspace.urgentTagTitle}>{t.workspace.urgentTag}</span>}
+          {message.instant != null && <span className="tag tag-urgent" title={t.workspace.instantTagTitle}>{t.workspace.instantKind[message.instant]}</span>}
           {message.directed && (
             <span className="tag" title={t.workspace.directedTitle}>
               <Icon name="lock" size={12} /> {t.workspace.directedOnly(message.recipients.map((receipt) => members.get(receipt.session_id)?.label ?? shortId(receipt.session_id)).join(t.common.sep))}
@@ -668,6 +676,8 @@ function Composer({ conversation }: { conversation: Conversation }) {
   // Windows the message is meant for, by id; empty means every window of the readers.
   const [toWindows, setToWindows] = useState<string[]>([]);
   const [urgent, setUrgent] = useState(false);
+  // A kind that wakes its reader at once, outside the reader's wake limit; 'none' for an ordinary message.
+  const [instant, setInstant] = useState('none');
   const [options, setOptions] = useState(false);
   const [sending, setSending] = useState(false);
   const draft = useRef({ signature: '', key: '' });
@@ -687,16 +697,17 @@ function Composer({ conversation }: { conversation: Conversation }) {
     if (text === '' || sending) {
       return;
     }
-    const signature = JSON.stringify([conversation.conversation_id, text, kind, recipients, urgent, toWindows]);
+    const signature = JSON.stringify([conversation.conversation_id, text, kind, recipients, urgent, toWindows, instant]);
     if (draft.current.signature !== signature) {
       draft.current = { signature, key: crypto.randomUUID() };
     }
     setSending(true);
-    const sent = await run(() => api.sendMessage(conversation.conversation_id, { body: text, kind, recipient_session_ids: recipients.length > 0 ? recipients : undefined, urgent: urgent || undefined, to_windows: toWindows.length > 0 ? toWindows : undefined, idempotency_key: draft.current.key }));
+    const sent = await run(() => api.sendMessage(conversation.conversation_id, { body: text, kind, recipient_session_ids: recipients.length > 0 ? recipients : undefined, urgent: urgent || undefined, instant: instant === 'data_request' || instant === 'colab_auth' ? instant : undefined, to_windows: toWindows.length > 0 ? toWindows : undefined, idempotency_key: draft.current.key }));
     setSending(false);
     if (sent !== undefined) {
       setBody('');
       setUrgent(false);
+      setInstant('none');
       setToWindows([]);
     }
   };
@@ -705,6 +716,7 @@ function Composer({ conversation }: { conversation: Conversation }) {
   if (recipients.length > 0) choices.push(t.workspace.composerOnlyN(recipients.length));
   if (toWindows.length > 0) choices.push(t.workspace.composerWindowsN(toWindows.length));
   if (urgent) choices.push(t.workspace.urgentTag);
+  if (instant === 'data_request' || instant === 'colab_auth') choices.push(t.workspace.instantKind[instant]);
 
   return (
     <div className="composer">
@@ -742,6 +754,20 @@ function Composer({ conversation }: { conversation: Conversation }) {
               <span>{t.workspace.composerUrgent}</span>
               <Switch checked={urgent} label={t.workspace.composerUrgentAria} onChange={setUrgent} />
               <span className="muted small">{t.workspace.composerUrgentHint}</span>
+            </div>
+            <div className="inline-field" title={t.workspace.composerInstantTitle}>
+              <span>{t.workspace.composerInstant}</span>
+              <Segmented
+                size="sm"
+                label={t.workspace.composerInstant}
+                value={instant}
+                onChange={setInstant}
+                options={[
+                  { id: 'none', label: t.workspace.instantNone },
+                  { id: 'data_request', label: t.workspace.instantKind.data_request },
+                  { id: 'colab_auth', label: t.workspace.instantKind.colab_auth },
+                ]}
+              />
             </div>
             <fieldset className="recipients">
               <legend>{t.workspace.composerRecipientsLegend}</legend>

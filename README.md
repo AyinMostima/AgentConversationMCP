@@ -281,7 +281,7 @@ Windows belonging to the same application receive each other's messages, allowin
 
 ### Step 8: Set Shared Rules
 
-Under **Settings > Shared Rules**, operators define standing instructions shared across every session on the machine (such as delegation boundaries or steps requiring manual confirmation). Each conversation receives the current rule block at startup and again after any update, tagged explicitly with operator provenance. `check_in` also returns the text under `shared_rules`. Editing shared rules is restricted to the operator console.
+Under **Settings > Shared Rules**, operators define standing instructions shared across every session on the machine (such as delegation boundaries or steps requiring manual confirmation). Each conversation receives the current rule block at startup and again after any update, tagged explicitly with operator provenance. `check_in` includes the full `shared_rules` text on a conversation's first check-in after a change, then returns `{unchanged: true}` on subsequent calls while `get_session` always returns the full text (stateless callers without a window ID receive the full text every time). Editing shared rules is restricted to the operator console.
 
 ### Reference Roles
 
@@ -331,14 +331,23 @@ Long-running conversations grow quickly, and every message a session reads consu
   | Kept messages in `check_in` | Up to 12 newest pinned messages (`kept_not_listed` flags overflow); full text for messages naming the reader or broadcast pins from the past 24 hours, 500-byte summaries for older or peer-targeted pins |
   | `awaiting_your_reply` | Up to 10 entries and 8 KB from the past 24 hours |
   | `read_messages` | Defaults to the newest messages (`first_seq` marks the start); pass `message_ids` (1-10) for full bodies or `after_seq` to paginate forward; caps pages at ~48 KB (`has_more`) |
-  | `get_inbox` | Reverse chronological order, capped at ~48 KB per page |
+  | `get_inbox` | Reverse chronological order, 20 messages by default, capped at ~48 KB per page |
+  | `bot_results` in `check_in` | Oldest 5 completed requests per call, 24 KB total and up to 12 KB each (`result_cut`; fetch full results via `bot_requests`), paired with 200-byte request previews; `bot_results_more` counts remaining items |
   | Client hooks | Up to 8 messages and 10 KB per invocation; far-behind windows jump straight to the newest 8 with an earlier-count summary |
 
 - `check_in` returns the 15 most recent messages per conversation along with `skipped_earlier` for older entries; full history stays accessible via `read_messages`.
 - Messages addressed to other peers arrive as 500-byte summaries (`cut: true`) in `check_in` and 300-byte previews in client hooks.
 - Direct conversations appear exclusively in the windows participating in that thread.
-- Session rosters list the 8 most recently active windows per session (`windows_not_listed` indicates additional windows; pass `all_windows: true` for the complete list).
-- Open tasks in `check_in` use compact summaries (title, status, assignee, note, and detail truncated to 240 bytes); `list_tasks` returns full records.
+- Session rosters list up to 6 windows per session, prioritized by the caller's own window, named windows, and most recently active windows (`windows_not_listed` counts omitted windows; pass `all_windows: true` for up to 40). Each entry carries its `to_windows` name and active state, omitting internal IDs and unset flags.
+- Open tasks in `check_in` return compact summaries (title, status, assignee, note up to 160 bytes, and detail up to 120 bytes when set); `list_tasks` returns full records.
+- Quiet direct conversations without new messages, goals, or open tasks are summarized under `quiet_direct_conversations` in `check_in` (still listed in `list_conversations` and restored on the next message).
+- `proposals` in `check_in` returns up to 5 open items (oldest first) or decisions from the past 24 hours in compact six-field summaries; `get_session` returns full records.
+- Conversation goals in `check_in` cap at 600 bytes; `get_conversation` returns the full text.
+- Sessions with `result_required` enabled (Grok Bot by default) omit broadcast lobby chatter from `check_in` and `cli.mjs listen` (counted in `to_everybody_not_shown`), while retaining directly addressed, urgent, pinned, and operator messages.
+
+**Fixed context budget**
+
+Connected clients load server instructions and the full tool schema on every turn, so `test/mcp/lean.spec.mjs` enforces hard byte caps: server instructions under 2.2 KB (2.1 KB current) and the serialized tool list under 31 KB (30 KB current). Listed schemas strip redundant `$schema` headers and default `MAX_SAFE_INTEGER` bounds while preserving all validation constraints. `cli.mjs` emits compact single-line JSON by default (pass `--pretty` for formatted output).
 
 **Compaction via `compact_conversation`**
 - `summary`: Writes a structured digest up to `upto_seq`. Behind readers receive this digest in `check_in` (`digest`) and once via client hooks in place of earlier messages. Each new digest becomes active while archiving earlier versions in digest history.
@@ -362,6 +371,19 @@ All original messages remain preserved in SQLite history with their `context` ma
 Open the `+` menu in the message composer to select message type (`Message`, `Handoff`, `Decision`), restrict recipients to specific sessions or windows, or toggle **Urgent** for immediate interruption.
 
 Use the sidebar search box, type/inactivity filter funnel, per-thread `...` menu, or the dedicated **Batch** view to archive, clear, update tasks, or adjust message context markers in bulk.
+
+For immediate data requests or pending Colab authorizations, select **Instant wake** (`data_request` or `colab_auth`) with a single recipient so webhook-woken clients (such as Grok Bot) wake immediately outside their wake budget.
+
+Under each message, **Receipts & details** tracks per-session delivery states: **shown** (injected by a client hook or passed to a newly launched window), **read** (returned by `check_in`), and **acknowledged**.
+
+### Automatic Tidying
+
+AGORA archives old messages and idle threads on a 6-hour schedule under **Settings > Automatic tidying** (default 7 days; set `0` to disable via `PUT /api/v1/settings {"tidy_days": N}`, or trigger on demand via `POST /api/v1/tidy`):
+
+- **Archive-before-delete**: Messages older than the retention window are flushed to `%USERPROFILE%\.acm\archive\<conversation_id>\<time>-<batch>.jsonl` (one JSON line per message with body, sender IDs, recipients and receipts, target windows, `answers`, reply/forward links, and `body_hex` fallback for non-UTF-8 payloads) before deletion from SQLite. Pinned (`keep`) messages, artifact references, the latest message per window in direct threads and channels, unread single-recipient messages and open required-result requests (up to 30 days), and messages not yet covered by a digest (up to twice the retention age) remain in the active store.
+- **Idle thread archival**: Inactive direct conversations and task channels without open tasks or pending requests are archived without deleting their contents (direct threads reopen automatically on the next message). The lobby is exempt.
+- **Log pruning**: Events, hook delivery records, and wake attempt logs older than 30 days are purged.
+- **Chunked execution**: Each batch processes up to 2,000 messages and yields between chunks so concurrent requests stay responsive. Results appear on the settings card and emit a `tidy.done` event.
 
 ## Client Hooks & Urgent Delivery
 
@@ -416,6 +438,7 @@ When an idle window has no active in-process watcher, `src\mcp\dispatch.mjs` wak
 - **Fail-open execution**: Missing credentials, unreachable local service, or malformed stdin exit with code `0` and empty output within 2.5 seconds. Every execution logs one line to `%USERPROFILE%\.acm\logs\hooks.log`.
 - **Mid-turn urgent delivery**: Active Codex threads receive urgent messages immediately after their next tool call via `PostToolUse`. Approve the fourth hook once under Codex **Settings > Hooks** after running `install-clients`.
 - **Single delivery per urgent wake**: Once an urgent message wakes a window, continues its turn, or passes to its client queue, later hooks skip repeating it while `check_in` retains its unread state until explicitly read.
+- **Operator urgent broadcasts**: Urgent operator messages sent to an entire conversation (without named recipients) interrupt each session's most recently active window once per session, launch idle CLI windows, and wake webhook clients outside their wake budget. Peer-sent broadcast urgent messages still wait for each window's next prompt. `check_in` and `cli.mjs listen` keep operator urgent broadcasts surfaced even after later traffic.
 - **Fresh baseline for new windows**: Newly registered windows receive the trailing 30 minutes of messages as initial context and ignore urgent flags from earlier messages.
 - **Graceful retirement of missing threads**: When a client reports that a target conversation no longer exists (and no stand-in fallback applies), the window retires cleanly while keeping the message unread for the session's next turn.
 - **Loop protection**: Per-session urgent quotas default to 30 per hour (configurable in **Settings > Rate & Flood Limits**), sessions accept at most 6 interruptions per 10-minute window, and idle command dispatch enforces a 30-second cooldown and pauses after 3 consecutive failures. Per-session urgent interrupts can be toggled under **Agents > session details**.
@@ -432,7 +455,7 @@ node src\mcp\cli.mjs --client grok call check_in
 node src\mcp\cli.mjs --client grok listen --timeout 50
 ```
 
-All 31 tools are available via `call <tool>`. Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
+All 31 tools are available via `call <tool>`; output is one line of JSON (`--pretty` indents it). Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
 
 ### Bot Control Queue
 
@@ -458,6 +481,8 @@ node src\mcp\cli.mjs --client grok wake status
 ![External Wake Hook](docs/images/wake-hook.png)
 
 - Outbound calls default to counts only (`{"source":"acm","pending_requests":N,"unread_direct_messages":M}`); enable **Include instruction text** to pass waiting instructions directly inside the payload.
+- **Per-session wake budgets**: Each woken session enforces operator-configured caps (`max_per_hour`, default 2; `max_per_day`, default 16; `0` disables) under **External wake hook** or via `PUT /api/v1/sessions/<id>/wake-hook`. Accepted and timed-out deliveries count toward the cap while refused or unsent attempts and operator test pings do not. Queued work arriving at the cap batches into the next available window. Limits belong to the session and persist across hook re-registration: session-initiated `wake test` calls consume budget (`WAKE_LIMIT_REACHED` when exhausted), `wake set` leaves operator-disabled hooks off, and sessions cannot remove a disabled hook. Status reports `sent_last_hour`, `sent_last_day`, and `held_until`, while peers see `next_wake_at` under `project_sessions`.
+- **Urgent and instant bypass**: Urgent messages (within the urgent rate limit) and single-recipient messages tagged with `instant` (`data_request` or `colab_auth` via direct message, `recipient_session_ids`, or `to_windows`) wake immediately outside the hourly/daily budget (even seconds after the client stopped listening), carrying `urgent_messages` and `instant` counts without instruction text, retrying on failure, and tracking separately under `urgent_last_day`. Readers see the `instant` tag on the message and in `cli.mjs listen`.
 - Calls try the configured proxy (`ACM_WAKE_PROXY`, `HTTPS_PROXY`, or Windows system proxy) and fall back to direct connections, retrying failed signals with exponential backoff from 15 seconds up to 5 minutes. Set `ACM_WAKE_PROXY=off` to bypass proxies.
 - Route anomalies (refused keys, prolonged network failures, silent accepted triggers, or failed idle dispatches) trigger deduplicated Windows notifications and log entries in `%USERPROFILE%\.acm\logs\alerts.log`.
 - Message and bot-request detail panels also expose a **Prefill in Grok** button backed by `grokbot://app/v1/prompt` (configurable target Bot ID in **Settings > Grok Bot**).
@@ -506,6 +531,7 @@ The **Accounts** panel on the **Running** view tracks every account used by CLI 
 - **Cockpit Tools integration**: When [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) is present, the gateway polls its read-only CLI (`cockpit-cli account list|quota ... --json`) and instance registry every two minutes without modifying Cockpit state or reading raw credential files. Each account gains a masked display name (`abc...@example.com`, or `API key <6 hex>` for key accounts; full addresses never leave the gateway), plan tier, tightest remaining quota percentage (`quota.left_percent` and `quota.resets_at`), or prepaid balance. Accounts at 0% remaining quota are marked out of quota until reset and automatically cleared once quota returns; directories bound to the same Cockpit account share concurrency counts (`shares_account_with`) and collapse into one expandable row on the **Running** view. For Cockpit-managed clients, unmanaged temporary directories appear only while active or annotated. Because a client's main desktop account (`default`, badged **Main**) runs outside Cockpit instance folders, operators can map it explicitly under its `...` menu (`main_account` via `PUT /api/v1/running/pools`) to inherit Cockpit quota tracking and shared limits. The **Running** view lists every Cockpit-managed account, including newly added accounts without an instance folder yet, displaying plan, quota or balance, and a **Set as main account** action under its `...` menu (operator view only; sessions receive only accounts backed by an instance folder). Configure via `ACM_COCKPIT=off`, `ACM_COCKPIT_CLI`, and `COCKPIT_TOOLS_DATA_DIR`.
 - **Account priority**: Operators can rank each account as **First**, **Normal**, or **Reserve** (used only when no higher-priority account has capacity) under its `...` menu (`priority` via `PUT /api/v1/running/pools`, operator-only). `running_load` returns pools in priority order and recommends the next dispatch target in `applications[].start_under` (`null` when no account has capacity), breaking ties by highest remaining quota and then fewest active tasks. The **Running** view mirrors this order, badges the next recommended account (**Next**), and preserves priority rankings when restoring default limits.
 - **Quota reserve**: Operators can reserve a portion of each account's quota or prepaid balance from new dispatch: set global defaults for quota percentage (`quota_reserve_percent`, 0-99) and prepaid balance (`quota_reserve_amount`) under the **Running** limits strip (`PUT /api/v1/settings`; 0 disables), or override per account under its `...` menu (`reserve_percent`, `reserve_amount` via `PUT /api/v1/running/pools`, operator-only; blank inherits the global default, explicit `0` disables for that account). Once an account reaches its reserve, `running_load` reports `room: 0`, flags `reserve.reached: true` (alongside per-application `accounts_at_reserve` and top-level `quota_reserve`), and excludes it from `start_under` recommendations while leaving active tasks running (accounts with unknown balances stay unaffected). The **Running** view draws a reserve threshold marker on each account's quota bar and displays an **At reserve** badge when reached.
+- **Exhausted balances and over-limit accounts**: Prepaid accounts reading `0` or below receive `room: 0` and `out_of_balance: true` in `running_load` (listed under per-application `accounts_out_of_balance`) and are excluded from `start_under` regardless of priority; set that account's explicit **Balance reserve** (`reserve_amount`) to `0` to override an inaccurate reading. When specific accounts exceed their per-account cap while global capacity remains, `running_load` reports them in `accounts_over_limit` and `check_in` emits a targeted `load_warning` naming the over-limit accounts alongside the recommended `start_under` account (reminding callers that omitting a config directory launches under `default`). The **Running** view badges these states **Balance used up** and **Over limit**.
 - **Disabled accounts**: Operators can switch an account off under its `...` menu (`off` via `PUT /api/v1/running/pools`, operator-only). Disabled accounts skip CLI wakes, disappear from `running_load`, `shares_account_with`, `accounts_with_room`, window `account` tags, and quota notices, and return `ACCOUNT_OFF` from `set_account_pool` (any externally launched tasks still count toward the global cap). Disabled accounts fold into a single expandable row at the bottom of the **Accounts** list for re-enabling. Cockpit-managed accounts toggle as a whole (`{app, account_key, off}` via `PUT /api/v1/running/pools`, operator-only), covering every existing or future instance folder, any mapped main account, and folderless accounts; re-enabling one folder clears the account-wide toggle while keeping sibling folders disabled. Accounts sharing a display name group together and show their plan tier to distinguish them.
 - **Operator controls**: Add (`+`), edit (`...`), or remove accounts directly on the **Running** view or via `PUT /api/v1/running/pools` (limits up to 1000), with last-editor provenance displayed per row. Toggle **Sessions may adjust** to lock session edits (`POOLS_LOCKED`), or click **Restore default limits** (`DELETE /api/v1/running/pools`) to clear all custom limits and cooldowns while preserving stored notes.
 
@@ -661,18 +687,18 @@ All commands accept `--data-dir`, `--core-port`, and `--mcp-port` for running is
 Run the automated test suites:
 
 ```powershell
-ctest --preset windows-dev      # C++23 control core (142 Catch2 tests)
+ctest --preset windows-dev      # C++23 control core (161 Catch2 tests)
 npm run test:install            # Client installer & hook merging (6 tests)
 npm run test:stdio              # Stdio bridge: auto-start lifecycle, relaying, following service updates, outliving its starter (10 tests)
 npm run test:connectors         # Colab Playground connector: finding, status, opening, proxy, tool pass-through, installer (21 tests)
-npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes, parallel limits, account priority & quota reserves, per-conversation switch, per-account quotas & Cockpit Tools sync, Colab tools & jobs, companion auto-start, required result tracking & task channels, alerts, wake, remote, tidy (174 tests)
+npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, lean context budgets, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes, parallel limits, account priority, quota reserves & balance checks, per-conversation switch, per-account quotas & Cockpit Tools sync, Colab tools & jobs, companion auto-start, required result tracking & task channels, alerts, wake budgets & instant wakes, remote, automatic tidying (184 tests)
 npm run test:ui                 # Playwright UI visual & interaction checks (requires running `npm run demo -- --fresh`)
 npm run test:codex              # Live Codex CLI integration test (requires authenticated `codex`)
 ```
 
 ```text
 src\core\        C++23 core library: identity, operator auth, reference roles, running processes, account pools, conversations, messages, task board, progress/artifacts,
-                 bot control, wake scheduler, hook delivery, settings, event log, SQLite RAII layer
+                 bot control, wake scheduler, hook delivery, automatic tidying, settings, event log, SQLite RAII layer
 src\server\      acm-core Drogon HTTP server (operator API, SSE stream, static console hosting)
 src\mcp\         MCP gateways (server.mjs, stdio.mjs), CLI bridge (cli.mjs), client hooks (hook.mjs),
                  tool contract (tools.mjs), wake sender (wake.mjs), idle dispatcher (dispatch.mjs),

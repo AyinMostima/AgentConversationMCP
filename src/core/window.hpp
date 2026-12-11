@@ -137,8 +137,10 @@ public:
 
     // Live windows of one session, for rosters: {window_id, name, title, state, last_active_at, cwd, is_you, imported}.
     // At most `limit` of them, the most recently used first; the caller's own is always among them.
-    static constexpr std::int64_t kRosterWindows = 8;
-    json of_session(std::string_view session_id, const Window* self, std::int64_t limit = 40);
+    static constexpr std::int64_t kRosterWindows = 6;
+    /// `named_first`: the windows that chose a name for themselves (the ones that took on a stream
+    /// of work, which others address) before those that still carry a generated one.
+    json of_session(std::string_view session_id, const Window* self, std::int64_t limit = 40, bool named_first = false);
     // How many live windows the session has in all.
     std::int64_t count_of_session(std::string_view session_id);
     // Which client application a window belongs to (codex, claude, antigravity, ...); empty when unknown.

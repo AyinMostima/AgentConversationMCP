@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { SERVER_INSTRUCTIONS, TOOLS } from './tools.mjs';
 
-export const VERSION = '0.9.0';
+export const VERSION = '0.10.0';
 export const HOST = '127.0.0.1';
 
 /**

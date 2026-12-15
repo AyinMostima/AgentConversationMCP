@@ -1966,6 +1966,48 @@ json ControlService::change_pool(const json& args, std::string_view by, bool by_
     return load;
 }
 
+json ControlService::piled_up(const json& load) {
+    // Tasks of one application piled on one account while the account the next one should
+    // start under runs far fewer: said in every check_in until they are spread again.
+    std::string said;
+    for (const json& application : load.at("applications")) {
+        if (!application.at("start_under").is_string()) {
+            continue;
+        }
+        const std::string app = application.at("app").get<std::string>();
+        const std::string next = application.at("start_under").get<std::string>();
+        const auto tasks_of = [](const json& pool) { return pool.value("account_tasks", pool.value("tasks", std::int64_t{0})); };
+        const json* chosen = nullptr;
+        const json* busiest = nullptr;
+        for (const json& pool : application.at("pools")) {
+            if (pool.at("pool") == next) {
+                chosen = &pool;
+            }
+        }
+        if (chosen == nullptr) {
+            continue;
+        }
+        for (const json& pool : application.at("pools")) {
+            const bool same_account = pool.contains("account_key") && chosen->contains("account_key") && pool.at("account_key") == chosen->at("account_key");
+            if (&pool != chosen && !same_account && (busiest == nullptr || tasks_of(pool) > tasks_of(*busiest))) {
+                busiest = &pool;
+            }
+        }
+        if (busiest == nullptr || tasks_of(*busiest) - tasks_of(*chosen) < kPiledUp) {
+            continue;
+        }
+        const std::string left = chosen->contains("quota") ? std::format(", {}% left", chosen->at("quota").at("left_percent").get<std::int64_t>()) : std::string();
+        said += std::format("{}{} tasks pile up under account \"{}\" ({}) while \"{}\" runs {}{}: start the next {} task under \"{}\"{}.",
+                            said.empty() ? "" : " ", app, busiest->at("pool").get<std::string>(), tasks_of(*busiest), next, tasks_of(*chosen), left, app,
+                            next, next == "default" ? " (the usual account: no account folder set)" : " with its home");
+    }
+    if (said.empty()) {
+        return nullptr;
+    }
+    return said + " running_load start_under and start_order say where each next task goes; that is the operator's order and the "
+                  "quota each account has left.";
+}
+
 json ControlService::load_warning() {
     if (!process_scan_supported()) {
         return nullptr;
@@ -1974,7 +2016,7 @@ json ControlService::load_warning() {
     const json& tasks = load.at("tasks");
     const bool full = tasks.at("limit").is_number() && tasks.at("running").get<std::int64_t>() >= tasks.at("limit").get<std::int64_t>();
     if (!full && !load.at("over_limit").get<bool>()) {
-        return nullptr;
+        return piled_up(load);
     }
     // There is room in all, and single accounts run more than they may: those are named, and
     // where the next task goes instead. "Start nothing" would not be believed with room in sight.

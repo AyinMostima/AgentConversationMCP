@@ -144,6 +144,10 @@ private:
     json change_pool(const json& args, std::string_view by, bool by_session);
     // One sentence for check_in when the limits are reached or passed; null otherwise.
     json load_warning();
+    // Returns a load_warning string when one account runs far ahead of start_under, or null.
+    json piled_up(const json& load);
+    // Task-count lead over start_under that triggers a pile-up load_warning.
+    static constexpr std::int64_t kPiledUp = 3;
     // Entry-point command, not part of the tool contract: a session sets up, tests,
     // inspects or removes the signal that triggers it from outside. {op, url?, key?, include_text?}
     json own_wake_hook(const Session& session, const json& args);

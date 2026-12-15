@@ -476,25 +476,47 @@ std::vector<Window> Windows::lookup(std::string_view project_id, const std::vect
             "AND (w.window_id = ? OR lower(w.name) = lower(?)) ORDER BY w.seen_at DESC LIMIT 1",
             project_id, live_since, handle, handle);
         if (!row.step()) {
-            json names = json::array();
-            // With what each is, so that the caller can pick the right one without asking anybody.
-            json choices = json::array();
+            // With what each is, so that the caller can pick the right one without asking anybody;
+            // only a few: the names nearest to the one asked for, then those used last.
+            struct Choice {
+                std::string name;
+                json entry;
+                bool near = false;
+            };
+            std::vector<Choice> all_choices;
+            std::string wanted(handle);
+            std::ranges::transform(wanted, wanted.begin(), [](unsigned char letter) { return static_cast<char>(std::tolower(letter)); });
             Statement all = database_.query(
                 "SELECT w.name, w.title, w.client, w.cwd FROM windows w JOIN agent_sessions s ON s.session_id = "
                 "w.session_id WHERE s.project_id = ? AND s.status = 'active' AND w.seen_at > ? AND w.addressable = 1 "
-                "AND w.off_at IS NULL ORDER BY w.name",
+                "AND w.off_at IS NULL ORDER BY w.seen_at DESC",
                 project_id, live_since);
             while (all.step()) {
-                names.push_back(all.text(0));
-                choices.push_back({{"name", all.text(0)},
-                                   {"title", nullable(all.optional_text(1))},
-                                   {"client", all.text(2)},
-                                   {"cwd", nullable(all.optional_text(3))}});
+                std::string lower = all.text(0);
+                std::ranges::transform(lower, lower.begin(), [](unsigned char letter) { return static_cast<char>(std::tolower(letter)); });
+                const std::size_t common = static_cast<std::size_t>(std::ranges::mismatch(lower, wanted).in1 - lower.begin());
+                const bool near = (!wanted.empty() && lower.find(wanted) != std::string::npos) ||
+                                  (!lower.empty() && wanted.find(lower) != std::string::npos) || common >= 3;
+                all_choices.push_back({all.text(0),
+                                       {{"name", all.text(0)},
+                                        {"title", nullable(all.optional_text(1))},
+                                        {"client", all.text(2)},
+                                        {"cwd", nullable(all.optional_text(3))}},
+                                       near});
             }
+            std::ranges::stable_partition(all_choices, &Choice::near);
+            json names = json::array();
+            json choices = json::array();
+            for (std::size_t index = 0; index < all_choices.size() && index < kMaxChoices; ++index) {
+                names.push_back(all_choices[index].name);
+                choices.push_back(std::move(all_choices[index].entry));
+            }
+            const std::size_t more = all_choices.size() - names.size();
             fail("UNKNOWN_WINDOW",
-                 std::format("no window called {} is in use in this project; the windows that are: {}", handle,
-                             names.empty() ? std::string("(none)") : names.dump()),
-                 {{"window", handle}, {"windows", names}, {"choices", choices}});
+                 std::format("no window called {} is in use in this project; {}{}", handle,
+                             names.empty() ? std::string("none is") : std::format("nearest or last used: {}", names.dump()),
+                             more == 0 ? std::string() : std::format(" and {} more (check_in project_sessions lists them)", more)),
+                 {{"window", handle}, {"windows", names}, {"choices", choices}, {"more", more}});
         }
         const Window window{row.text(0), row.text(1), row.text(2)};
         if (const auto off = row.optional_text(3)) {

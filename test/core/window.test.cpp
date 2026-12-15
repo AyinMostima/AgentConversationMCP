@@ -9,6 +9,7 @@
 #include "core/window.hpp"
 #include "test_support.hpp"
 
+#include <format>
 #include <catch2/catch_test_macros.hpp>
 
 using acm::json;
@@ -1149,4 +1150,31 @@ TEST_CASE("a window that runs a task in the lobby is told to open the channel of
         f.say(f.claude, &lead, "run step " + std::to_string(step), false, {hy});
     }
     REQUIRE_FALSE(asked(f.claude, "claude", "conv-lead"));
+}
+
+TEST_CASE("an unknown window name is answered with a few windows, the nearest first", "[windows]") {
+    Fixture f;
+    for (int index = 0; index < 30; ++index) {
+        f.open(f.codex, "codex", std::format("thread-{}", index));
+    }
+    const acm::Window coordinator = f.open(f.claude, "claude", "thread-coord");
+    f.windows.rename(f.claude, coordinator, {{"name", "alex-coord"}});
+    try {
+        f.windows.lookup(f.codex.project_id, {"coord-alex"});
+        FAIL("an unknown name must be refused");
+    } catch (const acm::ControlError& error) {
+        REQUIRE(error.code() == "UNKNOWN_WINDOW");
+        const json& details = error.details();
+        REQUIRE(details.at("windows").size() == acm::Windows::kMaxChoices);
+        REQUIRE(details.at("choices").size() == acm::Windows::kMaxChoices);
+        REQUIRE(details.at("more") == 31 - acm::Windows::kMaxChoices);
+        // Bounded, whatever number of windows there are.
+        REQUIRE(json(error.what()).dump().size() + details.dump().size() < 3000);
+    }
+    try {
+        f.windows.lookup(f.codex.project_id, {"alex"});
+        FAIL("an unknown name must be refused");
+    } catch (const acm::ControlError& error) {
+        REQUIRE(error.details().at("windows").at(0) == "alex-coord");
+    }
 }

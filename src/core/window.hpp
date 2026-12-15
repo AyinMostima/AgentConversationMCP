@@ -38,6 +38,8 @@ public:
     // A window that neither ran a hook nor called a tool for this long is not
     // offered for addressing any more; it comes back by being used.
     static constexpr std::int64_t kLiveSeconds = 24 * 3600;
+    // Maximum candidate windows returned in UNKNOWN_WINDOW error details.
+    static constexpr std::size_t kMaxChoices = 12;
     // A window whose client last reported the start of a turn counts as in that
     // turn for this long at most; a turn that was interrupted reports no end.
     static constexpr std::int64_t kTurnSeconds = 1800;

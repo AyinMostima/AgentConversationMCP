@@ -398,6 +398,25 @@ describe('what runs on this computer', { concurrency: false, skip: process.platf
     await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
   });
 
+  it('says in check_in when tasks pile up under one account while the next should start under another', async () => {
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 0, parallel_limit_total: 0 });
+    startWorker(join(base, 'task folder'));
+    await new Promise((done) => setTimeout(done, 12000));
+    assert.equal(account(await call('claude', 'running_load')).tasks, 3);
+    // The operator puts another account first: the next task goes there, and every check_in says so.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'spare-next', priority: 'first' });
+    const told = (await call('claude', 'check_in')).load_warning;
+    // The account named is the one that runs the most: ours, or one of this computer's own that runs more.
+    assert.match(told, /codex tasks pile up under account "[^"]+" \((\d+)\) while "spare-next" runs 0: start the next codex task under "spare-next" with its home\./);
+    assert.ok(Number(/pile up under account "[^"]+" \((\d+)\)/.exec(told)[1]) >= 3, told);
+    assert.ok(Buffer.byteLength(told) < 800, `the warning is ${Buffer.byteLength(told)} bytes`);
+    // Once the next one goes to the account that runs them, nothing is said about them.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'spare-next', forget: true });
+    const after = (await call('claude', 'check_in')).load_warning;
+    assert.ok(after === null || !after.includes('spare-next'), String(after));
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
+  });
+
   it('follows a process from look to look, and forgets it once it is gone', async () => {
     const again = (await running()).processes.find((entry) => entry.pid === workers[0].pid);
     assert.ok(again.activity.watched_seconds >= 0);

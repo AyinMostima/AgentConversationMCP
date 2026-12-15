@@ -129,7 +129,7 @@ describe('windows', { concurrency: false }, () => {
 
     const wrong = await call(claude, 'send_message', { conversation_id: lobby, body: 'x', to_windows: ['nobody'], idempotency_key: `k${++key}` });
     assert.equal(wrong.error.code, 'UNKNOWN_WINDOW');
-    assert.deepEqual(wrong.error.details.windows.filter((name) => ['hy', 'nbs'].includes(name)), ['hy', 'nbs']);
+    assert.deepEqual(wrong.error.details.windows.filter((name) => ['hy', 'nbs'].includes(name)).sort(), ['hy', 'nbs']);
     // A direct message names a window of that session, not of another.
     const sessions = (await call(claude, 'check_in')).result.project_sessions;
     const me = sessions.find((entry) => entry.is_you);

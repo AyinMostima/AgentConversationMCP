@@ -20,6 +20,12 @@
 // percentage of the vendor's quota window, or an amount of a prepaid balance. An
 // account that is down to what is kept takes no further task.
 //
+// Within one place in the order, tasks are spread over the accounts by the quota
+// each has left: an account takes tasks in proportion to its share (how big its
+// quota is against the others') times what is left of it above what is kept. What
+// is left is what a multi-account tool says; for an account no tool reads (Claude,
+// Antigravity, ...), what somebody read and wrote down, until its window starts anew.
+//
 // Kept small on purpose, because every session that asks for the load reads it:
 // at most kMaxPools accounts are remembered and every text is one short line.
 #pragma once
@@ -49,6 +55,8 @@ public:
     // What may be kept of an account's quota: up to this percentage, or this amount.
     static constexpr std::int64_t kMaxReservePercent = 99;
     static constexpr double kMaxReserveAmount = 1000000000.0;
+    // How big an account's quota is against the others' (a strong plan more, a weak one less).
+    static constexpr std::int64_t kMaxWeight = 100;
 
     AccountPools(Database& database, EventLog& events, Clock clock)
         : database_(database), events_(events), clock_(std::move(clock)) {}
@@ -77,6 +85,13 @@ public:
         // balance. None follows the operator's number for every account; 0 keeps nothing.
         std::optional<std::int64_t> reserve_percent;
         std::optional<double> reserve_amount;
+        // Its share: how big its quota is against the other accounts'. None is 1.
+        std::optional<std::int64_t> weight;
+        // What is left of its quota in percent, as somebody read it, for an account no
+        // multi-account tool reads; when it was said, and when the window starts anew.
+        std::optional<std::int64_t> quota_left;
+        std::string quota_at;
+        std::string quota_resets_at;
         std::string changed_by;
         std::string changed_at;
 
@@ -84,7 +99,13 @@ public:
         bool tuned() const { return limit.has_value() || !rest_until.empty(); }
         // Written down: what reminds of how it is used.
         bool described() const { return !label.empty() || !note.empty() || !home.empty() || !launcher.empty() || !workdir.empty() || !main.empty(); }
+        // Said about its quota: its share, or what is left of it.
+        bool sized() const { return weight.has_value() || quota_left.has_value(); }
     };
+
+    // What is left of an account's quota as it was written down: the percent said, or 100
+    // once the window it was said for started anew; none when nothing was said.
+    static std::optional<std::int64_t> told_left(const Pool& pool, std::string_view now);
 
     // Every account that is remembered, by application and name. A rest that is over is not told.
     std::vector<Pool> all();
@@ -97,7 +118,7 @@ public:
     void seen(std::string_view app, std::string_view pool, std::string_view home);
 
     // {app, pool?, limit?, rest_until?, label?, note?, home?, launcher?, workdir?, main_account?, off?, priority?,
-    // reserve_percent?, reserve_amount?, forget?}: only
+    // reserve_percent?, reserve_amount?, weight?, quota_left?, quota_resets_at?, forget?}: only
     // what is named changes; null (or "") takes a value away. main_account is for the usual
     // account only: the key of the account it is among those a multi-account tool manages. `ceiling` is the highest limit
     // that may be given. Must be called inside the caller's open transaction.
@@ -180,12 +201,23 @@ public:
         std::optional<std::int64_t> left;
         // Tasks that run under it now (under its account, when folders share one).
         std::int64_t tasks = 0;
+        // Its share, the percent of its quota that is kept, and its limit (0: none).
+        std::int64_t weight = 1;
+        std::int64_t keep = 0;
+        std::int64_t limit = 0;
+        // The account it runs under, where several folders share one: they share its tasks too.
+        std::string account;
     };
     // Which of them the next task starts under: among those with room the best place in
-    // the operator's order; within one place the most quota left (kUnknownLeft where it is
-    // not known), then the fewest tasks, then the one listed first. None when none has room.
+    // the operator's order; within one place the one with the fewest tasks for the quota
+    // it has to give, (tasks + 1) / (weight * (left - keep)), with kUnknownLeft where what is
+    // left is not known; then the fewest tasks, then the one listed first. None when none
+    // has room.
     static constexpr std::int64_t kUnknownLeft = 50;
     static std::optional<std::size_t> next_of(const std::vector<Candidate>& candidates);
+    // The accounts the next `count` tasks start under, one after the other, each counted as
+    // running when the next is chosen; fewer when the accounts run out of room.
+    static std::vector<std::size_t> order_of(std::vector<Candidate> candidates, std::size_t count);
 
     static bool known_app(std::string_view app);
     // The record as it is told: only what is set.

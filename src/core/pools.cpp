@@ -100,6 +100,14 @@ AccountPools::Pool parse(std::string_view key, const std::string& stored) {
     if (value.contains("reserve_amount") && value.at("reserve_amount").is_number()) {
         pool.reserve_amount = value.at("reserve_amount").get<double>();
     }
+    if (value.contains("weight") && value.at("weight").is_number_integer()) {
+        pool.weight = value.at("weight").get<std::int64_t>();
+    }
+    if (value.contains("quota_left") && value.at("quota_left").is_number_integer()) {
+        pool.quota_left = value.at("quota_left").get<std::int64_t>();
+        pool.quota_at = text("quota_at");
+        pool.quota_resets_at = text("quota_resets_at");
+    }
     pool.changed_by = text("by");
     pool.changed_at = text("at");
     return pool;
@@ -155,7 +163,19 @@ int AccountPools::rank_of(std::string_view priority) {
     return priority == "first" ? 0 : priority == "last" ? 2 : 1;
 }
 
+std::optional<std::int64_t> AccountPools::told_left(const Pool& pool, std::string_view now) {
+    if (!pool.quota_left) {
+        return std::nullopt;
+    }
+    return !pool.quota_resets_at.empty() && pool.quota_resets_at <= now ? 100 : *pool.quota_left;
+}
+
 std::optional<std::size_t> AccountPools::next_of(const std::vector<Candidate>& candidates) {
+    // What an account has to give: its share times what is left of it above what is kept.
+    const auto worth = [](const Candidate& one) {
+        const std::int64_t usable = std::max<std::int64_t>(1, one.left.value_or(kUnknownLeft) - one.keep);
+        return std::max<std::int64_t>(1, one.weight) * usable;
+    };
     std::optional<std::size_t> best;
     for (std::size_t index = 0; index < candidates.size(); ++index) {
         const Candidate& one = candidates[index];
@@ -167,13 +187,43 @@ std::optional<std::size_t> AccountPools::next_of(const std::vector<Candidate>& c
             continue;
         }
         const Candidate& other = candidates[*best];
-        const std::int64_t left = one.left.value_or(kUnknownLeft);
-        const std::int64_t other_left = other.left.value_or(kUnknownLeft);
-        if (one.rank != other.rank ? one.rank < other.rank : left != other_left ? left > other_left : one.tasks < other.tasks) {
+        if (one.rank != other.rank) {
+            if (one.rank < other.rank) {
+                best = index;
+            }
+            continue;
+        }
+        // (tasks + 1) / worth against the other's, multiplied out to stay in whole numbers.
+        const std::int64_t mine = (one.tasks + 1) * worth(other);
+        const std::int64_t theirs = (other.tasks + 1) * worth(one);
+        if (mine < theirs || (mine == theirs && one.tasks < other.tasks)) {
             best = index;
         }
     }
     return best;
+}
+
+std::vector<std::size_t> AccountPools::order_of(std::vector<Candidate> candidates, std::size_t count) {
+    std::vector<std::size_t> order;
+    while (order.size() < count) {
+        const std::optional<std::size_t> next = next_of(candidates);
+        if (!next) {
+            break;
+        }
+        order.push_back(*next);
+        const std::string account = candidates[*next].account;
+        for (std::size_t index = 0; index < candidates.size(); ++index) {
+            Candidate& one = candidates[index];
+            if (index != *next && (account.empty() || one.account != account)) {
+                continue;
+            }
+            one.tasks += 1;
+            if (one.limit != 0 && one.tasks >= one.limit) {
+                one.room = false;
+            }
+        }
+    }
+    return order;
 }
 
 bool AccountPools::known_app(std::string_view app) {
@@ -207,6 +257,16 @@ json AccountPools::view_of(const Pool& pool) {
     }
     if (pool.reserve_amount) {
         view["reserve_amount"] = *pool.reserve_amount;
+    }
+    if (pool.weight) {
+        view["weight"] = *pool.weight;
+    }
+    if (pool.quota_left) {
+        view["quota_left"] = *pool.quota_left;
+        view["quota_at"] = pool.quota_at;
+        if (!pool.quota_resets_at.empty()) {
+            view["quota_resets_at"] = pool.quota_resets_at;
+        }
     }
     if (!pool.changed_by.empty()) {
         view["changed_by"] = pool.changed_by;
@@ -292,6 +352,16 @@ void AccountPools::store(const Pool& pool) {
     }
     if (pool.reserve_amount) {
         value["reserve_amount"] = *pool.reserve_amount;
+    }
+    if (pool.weight) {
+        value["weight"] = *pool.weight;
+    }
+    if (pool.quota_left) {
+        value["quota_left"] = *pool.quota_left;
+        value["quota_at"] = pool.quota_at;
+        if (!pool.quota_resets_at.empty()) {
+            value["quota_resets_at"] = pool.quota_resets_at;
+        }
     }
     if (!pool.changed_by.empty()) {
         value["by"] = pool.changed_by;
@@ -451,8 +521,55 @@ AccountPools::Pool AccountPools::change(const json& args, std::string_view by, s
         changed.push_back("reserve_amount");
         pool.reserve_amount = amount.is_null() ? std::nullopt : std::optional<double>(amount_of(amount.get<double>()));
     }
+    if (args.contains("weight")) {
+        const json& weight = args.at("weight");
+        if (!weight.is_null() && (!weight.is_number_integer() || weight.get<std::int64_t>() < 1 || weight.get<std::int64_t>() > kMaxWeight)) {
+            fail("INVALID_ARGUMENT", std::format("weight must be 1 to {} (how big its quota is against the other accounts'), or null for 1", kMaxWeight));
+        }
+        changed.push_back("weight");
+        pool.weight = weight.is_null() ? std::nullopt : std::optional<std::int64_t>(weight.get<std::int64_t>());
+    }
+    if (args.contains("quota_left")) {
+        const json& left = args.at("quota_left");
+        if (!left.is_null() && (!left.is_number_integer() || left.get<std::int64_t>() < 0 || left.get<std::int64_t>() > 100)) {
+            fail("INVALID_ARGUMENT", "quota_left must be 0 to 100 (percent of its quota that is left, as read now), or null to take it away");
+        }
+        changed.push_back("quota_left");
+        if (left.is_null()) {
+            pool.quota_left.reset();
+            pool.quota_at.clear();
+            pool.quota_resets_at.clear();
+        } else {
+            pool.quota_left = left.get<std::int64_t>();
+            pool.quota_at = now;
+            // A window that started anew since it was last said is over.
+            if (!pool.quota_resets_at.empty() && pool.quota_resets_at <= now) {
+                pool.quota_resets_at.clear();
+            }
+        }
+    }
+    if (args.contains("quota_resets_at")) {
+        const json& until = args.at("quota_resets_at");
+        changed.push_back("quota_resets_at");
+        if (until.is_null() || (until.is_string() && until.get<std::string>().empty())) {
+            pool.quota_resets_at.clear();
+        } else {
+            const std::string latest = to_rfc3339(clock_() + std::chrono::hours(kMaxRestHours));
+            const std::string wanted = until.is_string() && looks_like_time(until.get<std::string>()) ? normal_time(until.get<std::string>()) : std::string();
+            if (wanted.empty() || wanted <= now || wanted > latest) {
+                fail("INVALID_ARGUMENT",
+                     std::format("quota_resets_at must be a time in UTC like 2026-12-09T07:30:00Z, after now ({}) and at most {} days ahead, or null",
+                                 now, kMaxRestHours / 24),
+                     {{"now", now}, {"latest", latest}});
+            }
+            if (!pool.quota_left) {
+                fail("INVALID_ARGUMENT", "quota_resets_at goes with quota_left: say what is left of the quota too");
+            }
+            pool.quota_resets_at = wanted;
+        }
+    }
     if (changed.empty()) {
-        fail("INVALID_ARGUMENT", "name what to change: limit, rest_until, label, note, home, launcher, workdir, main_account, off, priority, reserve_percent, reserve_amount, or forget");
+        fail("INVALID_ARGUMENT", "name what to change: limit, rest_until, label, note, home, launcher, workdir, main_account, off, priority, reserve_percent, reserve_amount, weight, quota_left, quota_resets_at, or forget");
     }
     if (!stored && !known_.contains(key) && known_.size() >= kMaxPools) {
         fail("TOO_MANY_POOLS", std::format("{} accounts are on record already; forget one that is gone first", kMaxPools));
@@ -470,6 +587,8 @@ AccountPools::Pool AccountPools::change(const json& args, std::string_view by, s
                     {"priority", pool.priority.empty() ? json("normal") : json(pool.priority)},
                     {"reserve_percent", pool.reserve_percent ? json(*pool.reserve_percent) : json(nullptr)},
                     {"reserve_amount", pool.reserve_amount ? json(*pool.reserve_amount) : json(nullptr)},
+                    {"weight", pool.weight ? json(*pool.weight) : json(nullptr)},
+                    {"quota_left", pool.quota_left ? json(*pool.quota_left) : json(nullptr)},
                     {"by", std::string(by)}});
     return pool;
 }
@@ -749,7 +868,7 @@ std::int64_t AccountPools::restore(std::string_view by) {
         pool.limit.reset();
         pool.rest_until.clear();
         // The usual account is on record only for what was set: when nothing is left, neither is it.
-        if (pool.pool == "default" && !pool.described() && !pool.off && pool.priority.empty() && !pool.reserve_percent && !pool.reserve_amount) {
+        if (pool.pool == "default" && !pool.described() && !pool.off && pool.priority.empty() && !pool.reserve_percent && !pool.reserve_amount && !pool.sized()) {
             erase_setting(database_, key);
             known_.erase(key);
         } else {

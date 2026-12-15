@@ -326,6 +326,78 @@ describe('what runs on this computer', { concurrency: false, skip: process.platf
     await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
   });
 
+  it('spreads the next tasks over the accounts by the quota each has left, written down where no tool reads it', async () => {
+    const agy = (load) => load.applications.find((entry) => entry.app === 'antigravity');
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 0, parallel_limit_total: 0 });
+    const reset = new Date(Date.now() + 5 * 3600_000).toISOString();
+    // Two Antigravity accounts nobody's tool reads: one with 90% left, one with 30%.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'antigravity', pool: 'agy-a', quota_left: 90 });
+    const told = await call('claude', 'set_account_pool', { app: 'antigravity', pool: 'agy-b', quota_left: 30, quota_resets_at: reset });
+    assert.equal(told.account.quota_left, 30);
+    // Put first, so that whatever runs on this computer under the usual account does not come between.
+    for (const pool of ['agy-a', 'agy-b']) {
+      await service.admin('PUT', '/api/v1/running/pools', { app: 'antigravity', pool, priority: 'first' });
+    }
+    let load = agy(await call('claude', 'running_load'));
+    const b = load.pools.find((entry) => entry.pool === 'agy-b');
+    assert.deepEqual([b.quota.left_percent, typeof b.quota.told_at, b.quota.resets_at.slice(0, 16)], [30, 'string', reset.slice(0, 16)]);
+    // Not one account until it is used up: three to the fuller one, one to the other.
+    assert.equal(load.start_under, 'agy-a');
+    assert.deepEqual(load.start_order, ['agy-a', 'agy-a', 'agy-b', 'agy-a']);
+    assert.match((await call('claude', 'running_load')).advice, /start_order/);
+    // The operator says the other one is three times as big: they take turns.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'antigravity', pool: 'agy-b', weight: 3 });
+    load = agy(await call('claude', 'running_load'));
+    assert.deepEqual([load.pools.find((entry) => entry.pool === 'agy-b').weight, load.start_order], [3, ['agy-a', 'agy-b', 'agy-a', 'agy-b']]);
+    // A share is the operator's to say.
+    assert.equal(await refusal('claude', 'set_account_pool', { app: 'antigravity', pool: 'agy-a', weight: 9 }), 'INVALID_ARGUMENT');
+    // Used up until its window starts anew: out of quota till then, and the other takes every task.
+    await call('claude', 'set_account_pool', { app: 'antigravity', pool: 'agy-b', quota_left: 0 });
+    load = agy(await call('claude', 'running_load'));
+    const out = load.pools.find((entry) => entry.pool === 'agy-b');
+    assert.deepEqual([out.room, out.out_of_quota_until.slice(0, 16), load.start_under, 'start_order' in load], [0, reset.slice(0, 16), 'agy-a', false]);
+    // Down to what the operator keeps of it: no task either.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'antigravity', pool: 'agy-a', reserve_percent: 90 });
+    assert.equal(agy(await call('claude', 'running_load')).start_under, null);
+    for (const pool of ['agy-a', 'agy-b']) {
+      await service.admin('PUT', '/api/v1/running/pools', { app: 'antigravity', pool, forget: true });
+    }
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
+  });
+
+  it('hands the next task to the application the operator prefers, the next one when it has no room', async () => {
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 0, parallel_limit_total: 0 });
+    const rest = new Date(Date.now() + 3600_000).toISOString();
+    // Nothing said: nothing told.
+    let load = await call('claude', 'running_load');
+    assert.ok(!('agent_order' in load) && !('start_with' in load));
+    const settings = await service.admin('PUT', '/api/v1/settings', { agent_order: ['cursor', 'antigravity'] });
+    assert.deepEqual(settings.agent_order, ['cursor', 'antigravity']);
+    // An application nothing is known of takes the task under its usual account.
+    load = await call('claude', 'running_load');
+    assert.deepEqual([load.agent_order, load.start_with], [['cursor', 'antigravity'], { app: 'cursor', pool: 'default' }]);
+    assert.match(load.advice, /agent_order/);
+    // It rests: the next application in the order.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'cursor', rest_until: rest });
+    assert.equal((await call('claude', 'running_load')).start_with.app, 'antigravity');
+    // A reserve account of the first comes only after every other application.
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'cursor', pool: 'cur-reserve', priority: 'last' });
+    assert.equal((await call('claude', 'running_load')).start_with.app, 'antigravity');
+    await service.admin('PUT', '/api/v1/settings', { agent_order: ['cursor'] });
+    assert.deepEqual((await call('claude', 'running_load')).start_with, { app: 'cursor', pool: 'cur-reserve' });
+    // Only applications there are, each once.
+    for (const wrong of [['notepad'], ['codex', 'codex'], 'codex']) {
+      await assert.rejects(service.admin('PUT', '/api/v1/settings', { agent_order: wrong }), { code: 'INVALID_ARGUMENT' });
+    }
+    // An empty list says nothing again.
+    assert.deepEqual((await service.admin('PUT', '/api/v1/settings', { agent_order: [] })).agent_order, []);
+    assert.ok(!('start_with' in (await call('claude', 'running_load'))));
+    for (const pool of ['default', 'cur-reserve']) {
+      await service.admin('PUT', '/api/v1/running/pools', { app: 'cursor', pool, forget: true });
+    }
+    await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
+  });
+
   it('follows a process from look to look, and forgets it once it is gone', async () => {
     const again = (await running()).processes.find((entry) => entry.pid === workers[0].pid);
     assert.ok(again.activity.watched_seconds >= 0);

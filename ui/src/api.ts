@@ -433,6 +433,9 @@ export interface RunningSession {
 /** Command-line tasks against what the operator allows; what a dispatching session is given as well. */
 export interface RunningLoad {
   tasks: { running: number; limit: number | null; room: number | null };
+  /** The operator's order of applications to hand work to, and where the next task goes by it; absent when no order is set. */
+  agent_order?: string[];
+  start_with?: { app: string; pool: string } | null;
   per_account_limit: number | null;
   over_limit: boolean;
   /** Single accounts that run more than they may. */
@@ -442,7 +445,7 @@ export interface RunningLoad {
   /** Whether sessions may tune and describe single accounts, and whether any has a limit of its own or rests. */
   accounts_adjustable: boolean;
   accounts_adjusted: boolean;
-  applications: { app: string; tasks: number; conversations: number; terminals: number; possibly_stalled: number; out_of_quota_until: string | null; accounts_out_of_quota?: number; pools: RunningPool[]; start_under?: string | null; tool_accounts?: ToolAccount[]; main_account?: string | null }[];
+  applications: { app: string; tasks: number; conversations: number; terminals: number; possibly_stalled: number; out_of_quota_until: string | null; accounts_out_of_quota?: number; pools: RunningPool[]; start_under?: string | null; start_order?: string[]; tool_accounts?: ToolAccount[]; main_account?: string | null }[];
   started_by: { window: string; tasks: number }[];
   advice: string;
   /** Where the names and quotas of single accounts come from (a multi-account tool on this computer); null when none is linked. */
@@ -553,8 +556,11 @@ export interface RunningPool {
   /** From the multi-account tool: a shortened name of the account, its plan, the tightest quota window, a prepaid balance. */
   account?: string;
   plan?: string;
-  quota?: { left_percent: number; resets_at: string | null };
+  /** told_at: written down by somebody (no tool reads this account), at that time. */
+  quota?: { left_percent: number; resets_at: string | null; told_at?: string };
   balance?: string;
+  /** Its share: how big its quota is against the other accounts'. Left out when 1. */
+  weight?: number;
   /** The multi-account tool's key of the account: the same for every folder that runs under it. */
   account_key?: string;
   /** Switched off by the operator: it gets no task, and no session is told about it. */
@@ -603,6 +609,10 @@ export interface AccountPoolChange {
   /** What is kept of its quota; null follows the number for every account, 0 keeps nothing. */
   reserve_percent?: number | null;
   reserve_amount?: number | null;
+  /** Its share (1 to 100), and what is left of its quota as read now, for an account no tool reads. */
+  weight?: number | null;
+  quota_left?: number | null;
+  quota_resets_at?: string | null;
   /** Instead of pool, with off: an account of the multi-account tool as a whole, by the tool's key of it. */
   account_key?: string;
   forget?: boolean;
@@ -805,6 +815,7 @@ export interface Api {
   /** Whether the sessions that dispatch work may tune and describe single accounts. */
   setAgentsAdjust(allowed: boolean): Promise<Bootstrap['settings']>;
   setQuotaReserve(percent: number, amount: number): Promise<Bootstrap['settings']>;
+  setAgentOrder(order: string[]): Promise<Bootstrap['settings']>;
   /** Whether sessions may operate Colab on this computer through the service. */
   setColabSessions(allowed: boolean): Promise<Bootstrap['settings']>;
   /** Whether a program beside the service is started with it, where it is installed. */
@@ -860,6 +871,7 @@ export function createApi(token: string): Api {
     setParallelLimits: (total, perAccount) => request('PUT', '/api/v1/settings', { parallel_limit_total: total, parallel_limit_per_pool: perAccount }),
     setAgentsAdjust: (allowed) => request('PUT', '/api/v1/settings', { parallel_agents_adjust: allowed }),
     setQuotaReserve: (percent, amount) => request('PUT', '/api/v1/settings', { quota_reserve_percent: percent, quota_reserve_amount: amount }),
+    setAgentOrder: (order) => request('PUT', '/api/v1/settings', { agent_order: order }),
     setColabSessions: (allowed) => request('PUT', '/api/v1/settings', { colab_sessions: allowed }),
     setAutostart: (program, on) => request('PUT', '/api/v1/settings', { [`autostart_${program}`]: on }),
     setTraffic: (key, on) => request('PUT', '/api/v1/settings', { [key]: on }),

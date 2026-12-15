@@ -46,6 +46,26 @@ const std::vector<std::string>& ControlService::agent_tools() {
     return names;
 }
 
+namespace {
+
+// The operator's order of applications to hand work to ("agent_order"): known ones, each
+// once. Empty when the operator said nothing.
+json agent_order_of(Database& database) {
+    json order = json::array();
+    const json stored = json::parse(text_setting(database, "agent_order").value_or("[]"), nullptr, false);
+    if (!stored.is_array()) {
+        return order;
+    }
+    for (const json& app : stored) {
+        if (app.is_string() && AccountPools::known_app(app.get<std::string>()) && std::ranges::find(order, app) == order.end()) {
+            order.push_back(app);
+        }
+    }
+    return order;
+}
+
+}  // namespace
+
 json ControlService::call_tool(std::string_view token, std::string_view tool, const json& args,
                                const json& context) {
     const std::lock_guard lock(mutex_);
@@ -526,6 +546,18 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         if (args.contains("open_mode") && !args.at("open_mode").is_boolean()) {
             fail("INVALID_ARGUMENT", "open_mode must be true or false");
         }
+        // Which applications work goes to first: a list of them, the preferred first; [] says nothing.
+        std::optional<json> agent_order;
+        if (args.contains("agent_order")) {
+            const json& wanted = args.at("agent_order");
+            const bool fine = wanted.is_array() && std::ranges::all_of(wanted, [&](const json& app) {
+                return app.is_string() && AccountPools::known_app(app.get<std::string>()) && std::ranges::count(wanted, app) == 1;
+            });
+            if (!fine) {
+                fail("INVALID_ARGUMENT", "agent_order must be a list of applications, each once: claude, codex, antigravity, grok-build, cursor");
+            }
+            agent_order = wanted;
+        }
         if (args.contains("alerts_enabled") && !args.at("alerts_enabled").is_boolean()) {
             fail("INVALID_ARGUMENT", "alerts_enabled must be true or false");
         }
@@ -613,6 +645,11 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
             if (args.contains("open_mode") && open_mode(database_) != args.at("open_mode").get<bool>()) {
                 set_open_mode(database_, args.at("open_mode").get<bool>());
                 events_.append("settings.changed", {}, "open_mode", {{"open_mode", args.at("open_mode")}});
+            }
+            if (agent_order) {
+                agent_order->empty() ? erase_setting(database_, "agent_order") : store_text_setting(database_, "agent_order", agent_order->dump());
+                load_at_ = {};
+                events_.append("settings.changed", {}, "agent_order", {{"agent_order", *agent_order}});
             }
             if (grok_bot_id) {
                 grok_bot_id->empty() ? erase_setting(database_, "grok_bot_id")
@@ -1896,6 +1933,9 @@ json ControlService::change_pool(const json& args, std::string_view by, bool by_
         if (args.contains("reserve_percent") || args.contains("reserve_amount")) {
             fail("INVALID_ARGUMENT", "how much of an account's quota is kept is the operator's to say; running_load tells which accounts are down to it");
         }
+        if (args.contains("weight")) {
+            fail("INVALID_ARGUMENT", "how big an account's share is, is the operator's to say; quota_left tells what is left of it");
+        }
         // An account that is out of use is not a session's to write about, or to tune.
         if (args.contains("app") && args.at("app").is_string() &&
             pools_.is_off(args.at("app").get<std::string>(), args.contains("pool") && args.at("pool").is_string() ? args.at("pool").get<std::string>() : std::string())) {
@@ -2038,6 +2078,12 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     json over_accounts = json::array();
     std::set<std::string> over_seen;
     bool some_next = false;
+    bool some_order = false;
+    std::set<std::string> seen_apps;
+    std::map<std::string, std::string> any_next;
+    std::map<std::string, std::string> usual_next;
+    // How many starts ahead start_order tells.
+    constexpr std::int64_t kStartOrder = 4;
     json listed = json::array();
     for (const auto& [app, tally] : applications) {
         struct Line {
@@ -2052,6 +2098,9 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             bool off = false;
             // Its place in the operator's order: "first" 0, as usual 1, "last" 2.
             int rank = 1;
+            // Percent left of its quota: what the multi-account tool says, else what somebody wrote down (told).
+            std::optional<std::int64_t> left;
+            bool told = false;
         };
         std::vector<Line> lines;
         for (const auto& [pool, count] : tally.pools) {
@@ -2069,6 +2118,11 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 line.out_until = limits.at(key).value("until", std::string());
             }
             line.link = pools_.linked(app, pool);
+            line.left = line.link ? line.link->left : std::nullopt;
+            if (!line.left && line.record != nullptr) {
+                line.left = AccountPools::told_left(*line.record, now);
+                line.told = line.left.has_value();
+            }
             // Where a multi-account tool says which accounts there are, a folder it does not
             // manage is listed only while tasks run under it or when somebody wrote about it.
             if (!line.link && pool != "default" && count == 0 && pools_.spoken_for(app) &&
@@ -2077,6 +2131,10 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             }
             if (line.link && line.link->left && *line.link->left <= 0 && line.link->resets_at > now && line.link->resets_at > line.out_until) {
                 line.out_until = line.link->resets_at;
+            }
+            // Written down as used up: out of quota until its window starts anew.
+            if (line.told && *line.left <= 0 && line.record->quota_resets_at > now && line.record->quota_resets_at > line.out_until) {
+                line.out_until = line.record->quota_resets_at;
             }
             lines.push_back(std::move(line));
         }
@@ -2174,8 +2232,10 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             const bool empty = !is_out && line.link && !(own_amount && *own_amount == 0.0) &&
                                AccountPools::balance_empty(line.link->balance);
             // Down to what the operator keeps of it: nothing more is started under it.
-            const bool kept = !is_out && !empty && line.link &&
-                              AccountPools::at_reserve(line.link->left, line.link->balance, percent, amount);
+            const bool kept = !is_out && !empty && (line.link || line.told) &&
+                              AccountPools::at_reserve(line.left, line.link ? std::string_view(line.link->balance) : std::string_view(), percent, amount);
+            // Written down as used up, with no time it comes back: no task until somebody says more is left.
+            const bool drained = !is_out && line.told && *line.left <= 0;
             if (line.limit != 0 && counted > line.limit) {
                 over = true;
                 const std::string key = app + "/" + (line.link && !line.link->key.empty() ? "key:" + line.link->key : line.pool);
@@ -2187,7 +2247,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                           {"tasks", line.count},
                           {"limit", line.limit == 0 ? json(nullptr) : json(line.limit)},
                           // An account that rests, is out of quota or is down to what is kept takes no task, whatever its limit.
-                          {"room", resting || is_out || kept || empty ? json(0) : room(line.limit, counted)}};
+                          {"room", resting || is_out || kept || empty || drained ? json(0) : room(line.limit, counted)}};
             if (empty) {
                 entry["out_of_balance"] = true;
                 spent += 1;
@@ -2219,8 +2279,9 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 }
                 entry["reserve"] = std::move(reserve);
             }
-            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && !empty && (line.limit == 0 || counted < line.limit),
-                                  line.link ? line.link->left : std::nullopt, counted});
+            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && !empty && !drained && (line.limit == 0 || counted < line.limit),
+                                  line.left, counted, line.record != nullptr ? line.record->weight.value_or(1) : 1, percent, line.limit,
+                                  line.link ? line.link->key : std::string()});
             candidate_pools.push_back(line.pool);
             if (is_out) {
                 entry["out_of_quota_until"] = line.out_until;
@@ -2252,10 +2313,20 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                     entry["balance"] = line.link->balance;
                 }
             }
+            if (line.told) {
+                // Written down by somebody, not read by a tool: when, so that whoever reads it can tell how old it is.
+                const AccountPools::Pool* record = line.record;
+                entry["quota"] = {{"left_percent", *line.left},
+                                  {"resets_at", record->quota_resets_at.empty() || record->quota_resets_at <= now ? json(nullptr) : json(record->quota_resets_at)},
+                                  {"told_at", record->quota_at}};
+            }
             if (known) {
                 const AccountPools::Pool* record = line.record;
                 if (record->limit) {
                     entry["own_limit"] = true;
+                }
+                if (record->weight) {
+                    entry["weight"] = *record->weight;
                 }
                 if (resting) {
                     entry["resting_until"] = record->rest_until;
@@ -2292,6 +2363,28 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
         }
         const std::optional<std::size_t> next = AccountPools::next_of(candidates);
         some_next = some_next || (next.has_value() && candidates.size() > 1);
+        // For the operator's order of applications: the next account of this one, and the
+        // next that is not a reserve ("last"), which comes before another application's.
+        seen_apps.insert(app);
+        if (next) {
+            any_next[app] = candidate_pools[*next];
+            std::vector<AccountPools::Candidate> usual = candidates;
+            for (AccountPools::Candidate& one : usual) {
+                one.room = one.room && one.rank < 2;
+            }
+            if (const auto first = AccountPools::next_of(usual)) {
+                usual_next[app] = candidate_pools[*first];
+            }
+        }
+        // The accounts of the next few tasks, for whoever starts several at once: told only when
+        // they are not all the same account.
+        json order = json::array();
+        const std::int64_t free = total_limit == 0 ? kStartOrder : std::clamp<std::int64_t>(total_limit - tasks, 0, kStartOrder);
+        for (const std::size_t index : AccountPools::order_of(candidates, static_cast<std::size_t>(free))) {
+            order.push_back(candidate_pools[index]);
+        }
+        const bool mixed = std::ranges::any_of(order, [&](const json& pool) { return pool != order.front(); });
+        some_order = some_order || mixed;
         listed.push_back({{"app", app},
                           // The account the next task of this application starts under; null when none takes one now.
                           {"start_under", next ? json(candidate_pools[*next]) : json(nullptr)},
@@ -2307,6 +2400,9 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                           // Prepaid accounts whose balance is used up: they take no task either.
                           {"accounts_out_of_balance", spent},
                           {"pools", std::move(pools)}});
+        if (mixed) {
+            listed.back()["start_order"] = std::move(order);
+        }
         // For the operator: the accounts the multi-account tool manages, to say which the usual one is.
         if (everything) {
             if (json known = pools_.known_accounts(app); !known.empty()) {
@@ -2342,7 +2438,40 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     }
     if (some_next) {
         advice += " Start the next task of an application under the account its start_under names: that is the operator's "
-                  "order (priority \"first\" before the others, \"last\" only when no other has room), then the most quota left.";
+                  "order (priority \"first\" before the others, \"last\" only when no other has room), then tasks spread by the "
+                  "quota each account has left.";
+    }
+    if (some_order) {
+        advice += " Starting several at once: take the accounts in start_order, one per task.";
+    }
+    // The operator's order of applications: the first that has an account with room, a
+    // reserve account only when no application has another. One nothing is known of runs
+    // nothing, so its usual account has room while there is room in all.
+    const json order = agent_order_of(database_);
+    json start_with = nullptr;
+    for (const auto* pass : {&usual_next, &any_next}) {
+        for (const json& entry : order) {
+            const std::string app = entry.get<std::string>();
+            if (pass->contains(app)) {
+                start_with = {{"app", app}, {"pool", pass->at(app)}};
+            } else if (!seen_apps.contains(app) && !full && pass == &usual_next) {
+                start_with = {{"app", app}, {"pool", "default"}};
+            }
+            if (!start_with.is_null()) {
+                break;
+            }
+        }
+        if (!start_with.is_null()) {
+            break;
+        }
+    }
+    if (!order.empty()) {
+        advice += start_with.is_null()
+                      ? " The operator's agent_order names the applications to hand work to, but none of them takes a task now."
+                      : std::format(" The operator wants work handed to the applications in agent_order, the first first: start the "
+                                    "next task with {} under account \"{}\" (start_with){}.",
+                                    start_with.at("app").get<std::string>(), start_with.at("pool").get<std::string>(),
+                                    start_with.at("app") == "claude" ? "; your own sub-agents count as Claude" : "");
     }
     const bool adjustable = settings.at("parallel_agents_adjust").get<bool>();
     json load = {{"tasks", {{"running", tasks}, {"limit", total_limit == 0 ? json(nullptr) : json(total_limit)}, {"room", room(total_limit, tasks)}}},
@@ -2362,6 +2491,10 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             {"applications", std::move(listed)},
             {"started_by", std::move(started_by)},
             {"advice", std::move(advice)}};
+    if (!order.empty()) {
+        load["agent_order"] = order;
+        load["start_with"] = std::move(start_with);
+    }
     // Where the names and quotas of single accounts come from, for the operator.
     if (everything) {
         load["link"] = pools_.link_state();
@@ -2531,6 +2664,8 @@ json ControlService::settings_view() {
             // What is kept of every account's quota: percent of its quota window, amount of a prepaid balance. 0 keeps nothing.
             {"quota_reserve_percent", std::stoll(text_setting(database_, "quota_reserve_percent").value_or("0"))},
             {"quota_reserve_amount", AccountPools::amount_of(std::stod(text_setting(database_, "quota_reserve_amount").value_or("0")))},
+            // Which applications work goes to first, the preferred first; empty when the operator said nothing.
+            {"agent_order", agent_order_of(database_)},
             // What is moved to the archive after how long, and what the last tidying did.
             {"tidy", tidy_.view()}};
 }

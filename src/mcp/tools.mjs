@@ -319,7 +319,7 @@ export const TOOLS = [
   {
     name: 'running_load',
     title: 'Running load',
-    description: 'Command-line tasks running on this computer against the operator\'s limits: in all, per application, per account. Call before starting codex, grok, agy or cursor-agent workers and again between starts. Start under applications[].start_under (null: start none) with that account\'s home, launcher, workdir and note; a task started without an account\'s home runs under the default account. An account with room 0 takes no task (out_of_quota_until, resting_until, out_of_balance, reserve.reached, or listed in accounts_over_limit). advice says the state in words. For an entry with more true, pass app and pool.',
+    description: 'Running CLI tasks against operator limits (total, per application, per account). Call before launching codex, grok, agy, cursor-agent workers, or sub-agents, and between starts. When agent_order is set, start_with gives the next app and account; otherwise use applications[].start_under (null: start none) with its home, launcher, workdir, and note (omitting home uses default). Accounts with room 0 accept no tasks (out_of_quota_until, resting_until, out_of_balance, reserve.reached, or accounts_over_limit). advice summarizes state; pass app and pool for entries with more true.',
     readOnly: true,
     input: {
       app: z.enum(['claude', 'codex', 'antigravity', 'grok-build', 'cursor']).optional().describe('With pool: the full record of one account'),
@@ -341,6 +341,8 @@ export const TOOLS = [
       launcher: z.string().max(200).nullable().optional().describe('Command or script that starts a task under it'),
       workdir: z.string().max(200).nullable().optional().describe('Default folder for its tasks'),
       note: z.string().max(120).nullable().optional().describe('One line for whoever dispatches'),
+      quota_left: z.number().int().min(0).max(100).nullable().optional().describe('Current remaining quota percent (0-100) for manually tracked accounts (e.g. Claude, Antigravity); null clears'),
+      quota_resets_at: z.string().max(40).nullable().optional().describe('UTC timestamp when the quota window resets; pairs with quota_left'),
       forget: z.boolean().optional().describe('true removes the record of an account that is gone'),
     },
   },

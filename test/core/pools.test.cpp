@@ -476,13 +476,68 @@ TEST_CASE("the operator says which accounts are used before the others, and the 
     REQUIRE(next({{1, true, 95, 0}, {0, true, 5, 4}, {2, true, 100, 0}}) == 1);
     REQUIRE(next({{1, true, 10, 3}, {0, false, 90, 0}, {2, true, 100, 0}}) == 0);
     REQUIRE(next({{1, false, 10, 3}, {0, false, 90, 0}, {2, true, 100, 0}}) == 2);
-    // Within one place: the most quota left, an account nobody reads counted as half full ...
-    REQUIRE(next({{1, true, 20, 0}, {1, true, 70, 5}}) == 1);
-    REQUIRE(next({{1, true, 20, 0}, {1, true, std::nullopt, 5}}) == 1);
-    REQUIRE(next({{1, true, 80, 5}, {1, true, std::nullopt, 0}}) == 0);
+    // Within one place: the fewest tasks for the quota it has left, an account nobody reads
+    // counted as half full ...
+    REQUIRE(next({{1, true, 20, 0}, {1, true, 70, 5}}) == 0);
+    REQUIRE(next({{1, true, 20, 0}, {1, true, 70, 2}}) == 1);
+    REQUIRE(next({{1, true, 20, 1}, {1, true, std::nullopt, 1}}) == 1);
+    REQUIRE(next({{1, true, 80, 1}, {1, true, std::nullopt, 0}}) == 1);
+    REQUIRE(next({{1, true, 80, 0}, {1, true, std::nullopt, 1}}) == 0);
     // ... then the fewest tasks, then the one that is listed first.
     REQUIRE(next({{1, true, 60, 2}, {1, true, 60, 1}}) == 1);
+    REQUIRE(next({{1, true, 30, 0}, {1, true, 60, 1}}) == 0);
     REQUIRE(next({{1, true, std::nullopt, 1}, {1, true, std::nullopt, 1}}) == 0);
+    // A bigger share takes more; what is kept of an account does not count as left.
+    REQUIRE(next({{1, true, 50, 1, 3}, {1, true, 50, 0, 1}}) == 0);
+    REQUIRE(next({{1, true, 50, 0, 1, 40}, {1, true, 30, 0}}) == 1);
+}
+
+TEST_CASE("tasks started one after the other are spread over the accounts by the quota each has left", "[pools]") {
+    using Candidate = acm::AccountPools::Candidate;
+    const auto order = [](std::vector<Candidate> candidates, std::size_t count) { return acm::AccountPools::order_of(std::move(candidates), count); };
+    // Two accounts that are alike take turns, not one until it is used up.
+    REQUIRE(order({{1, true, 100, 0}, {1, true, 100, 0}}, 4) == std::vector<std::size_t>{0, 1, 0, 1});
+    // One with three times the quota left takes three times the tasks.
+    REQUIRE(order({{1, true, 90, 0}, {1, true, 30, 0}}, 4) == std::vector<std::size_t>{0, 0, 1, 0});
+    // Tasks already running count: the account that runs eight gets none until the other catches up.
+    REQUIRE(order({{1, true, 100, 0}, {1, true, 76, 8}}, 3) == std::vector<std::size_t>{0, 0, 0});
+    // A limit stops an account; the next in the operator's order follows, and nothing when none is left.
+    REQUIRE(order({{0, true, 50, 0, 1, 0, 2}, {1, true, 100, 0}}, 4) == std::vector<std::size_t>{0, 0, 1, 1});
+    REQUIRE(order({{1, true, 50, 0, 1, 0, 1}}, 3) == std::vector<std::size_t>{0});
+    REQUIRE(order({{1, false, 50, 0}}, 3).empty());
+    // Folders that run under one account share its tasks.
+    REQUIRE(order({{1, true, 100, 0, 1, 0, 0, "k"}, {1, true, 100, 0, 1, 0, 0, "k"}, {1, true, 100, 0}}, 4) == std::vector<std::size_t>{0, 2, 0, 2});
+}
+
+TEST_CASE("an account's share and what is left of its quota are written down", "[pools]") {
+    Fixture f;
+    auto pool = f.change({{"app", "antigravity"}, {"weight", 4}}, "operator");
+    REQUIRE(pool.weight == 4);
+    REQUIRE(acm::AccountPools::view_of(pool).at("weight") == 4);
+    pool = f.change({{"app", "antigravity"}, {"quota_left", 35}, {"quota_resets_at", "2026-11-20T15:00:00Z"}});
+    REQUIRE(pool.quota_left == 35);
+    REQUIRE(pool.quota_resets_at == "2026-11-20T15:00:00.000Z");
+    REQUIRE_FALSE(pool.quota_at.empty());
+    REQUIRE(f.find("antigravity", "default")->quota_left == 35);
+    REQUIRE(acm::AccountPools::told_left(pool, "2026-11-20T14:00:00.000Z") == 35);
+    // Once its window started anew, all of it is left.
+    REQUIRE(acm::AccountPools::told_left(pool, "2026-11-20T15:00:00.000Z") == 100);
+    for (const json& wrong : {json{{"weight", 0}}, json{{"weight", 101}}, json{{"weight", "2"}}, json{{"quota_left", 101}}, json{{"quota_left", -1}},
+                              json{{"quota_resets_at", "tomorrow"}}, json{{"quota_resets_at", "2020-01-01T00:00:00Z"}}}) {
+        json args = {{"app", "antigravity"}};
+        args.update(wrong);
+        REQUIRE(error_code([&] { f.change(args); }) == "INVALID_ARGUMENT");
+    }
+    // A time without what is left says nothing.
+    REQUIRE(error_code([&] { f.change({{"app", "claude"}, {"quota_resets_at", "2026-11-20T15:00:00Z"}}); }) == "INVALID_ARGUMENT");
+    // Putting limits back leaves them; null takes them away.
+    REQUIRE(f.database.transaction([&] { return f.pools.restore("operator"); }) == 0);
+    REQUIRE(f.find("antigravity", "default")->weight == 4);
+    pool = f.change({{"app", "antigravity"}, {"weight", nullptr}, {"quota_left", nullptr}}, "operator");
+    REQUIRE_FALSE(pool.weight.has_value());
+    REQUIRE_FALSE(pool.quota_left.has_value());
+    REQUIRE(pool.quota_resets_at.empty());
+    REQUIRE_FALSE(acm::AccountPools::view_of(pool).contains("quota_left"));
 }
 
 TEST_CASE("the operator keeps a part of an account's quota from being used up", "[pools]") {

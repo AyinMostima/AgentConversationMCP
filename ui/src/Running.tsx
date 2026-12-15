@@ -105,10 +105,16 @@ function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void 
   const keepPercent = load.quota_reserve?.percent ?? 0;
   const keepAmount = load.quota_reserve?.amount ?? 0;
   const [draft, setDraft] = useState({ total: String(total), perAccount: String(perAccount), keepPercent: String(keepPercent), keepAmount: String(keepAmount) });
+  const savedOrder = load.agent_order ?? [];
+  const [order, setOrder] = useState<string[]>(savedOrder);
+  const orderChanged = order.join() !== savedOrder.join();
   const [busy, track] = useBusy();
   useEffect(() => {
     setDraft({ total: String(total), perAccount: String(perAccount), keepPercent: String(keepPercent), keepAmount: String(keepAmount) });
   }, [total, perAccount, keepPercent, keepAmount]);
+  useEffect(() => {
+    setOrder(load.agent_order ?? []);
+  }, [load.agent_order?.join()]);
   const wanted = { total: Number(draft.total), perAccount: Number(draft.perAccount), keepPercent: Number(draft.keepPercent), keepAmount: Number(draft.keepAmount) };
   const valid = Object.values(draft).every((value) => value.trim() !== '')
     && [wanted.total, wanted.perAccount].every((value) => Number.isInteger(value) && value >= 0 && value <= 1000)
@@ -125,6 +131,9 @@ function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void 
       if (keepChanged) {
         await api.setQuotaReserve(wanted.keepPercent, wanted.keepAmount);
       }
+      if (orderChanged) {
+        await api.setAgentOrder(order);
+      }
       return true;
     }, t.running.limitsSaved)).then((saved) => {
       if (saved !== undefined) {
@@ -139,6 +148,7 @@ function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void 
         <Icon name="sliders" size={16} />
         <span>{t.running.limitsLine(total, perAccount)}</span>
         {(keepPercent > 0 || keepAmount > 0) && <span className="run-limits-keep">{t.running.keepLine(keepPercent, keepAmount)}</span>}
+        {savedOrder.length > 0 && <span className="run-limits-keep">{t.running.agentOrderLine(savedOrder.map((app) => APP_NAME[app] ?? app).join(' > '))}</span>}
         <span className="muted small run-limits-hint">{t.running.limitsHint}</span>
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.limitsEditAria} />
       </div>
@@ -160,7 +170,30 @@ function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void 
             <span>{t.running.limitKeepAmount}</span>
             <input type="number" min={0} step="0.01" value={draft.keepAmount} onChange={(event) => setDraft({ ...draft, keepAmount: event.target.value })} />
           </label>
-          <SubmitButton busy={busy} disabled={!valid || (!limitsChanged && !keepChanged)}>{t.common.save}</SubmitButton>
+          <div className="run-agent-order" role="group" aria-label={t.running.agentOrder} title={t.running.agentOrderHint}>
+            <span>{t.running.agentOrder}</span>
+            <div className="run-agent-order-chips">
+              {ACCOUNT_APPS.map((app) => {
+                const place = order.indexOf(app);
+                return (
+                  <button
+                    key={app}
+                    type="button"
+                    className={`run-agent-chip ${place >= 0 ? 'is-on' : ''}`}
+                    aria-pressed={place >= 0}
+                    onClick={() => setOrder(place >= 0 ? order.filter((entry) => entry !== app) : [...order, app])}
+                  >
+                    {place >= 0 && <span className="run-agent-place">{place + 1}</span>}
+                    <ProviderMark provider={PROVIDER_OF_APP[app] ?? app} size="sm" />
+                    {APP_NAME[app] ?? app}
+                  </button>
+                );
+              })}
+              {order.length > 0 && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setOrder([])}>{t.running.agentOrderClear}</button>}
+            </div>
+          </div>
+          <SubmitButton busy={busy} disabled={!valid || (!limitsChanged && !keepChanged && !orderChanged)}>{t.common.save}</SubmitButton>
+          <p className="muted small">{t.running.agentOrderHint}</p>
           <p className="muted small">{t.running.limitsNote}</p>
           <p className="muted small">{t.running.keepNote}</p>
         </form>
@@ -169,7 +202,7 @@ function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void 
   );
 }
 
-type Account = RunningPool & { app: string; tool?: ToolAccount[]; main?: string | null; next?: boolean };
+type Account = RunningPool & { app: string; tool?: ToolAccount[]; main?: string | null; next?: boolean; order?: string[] };
 const RANK = { first: 0, normal: 1, last: 2 } as const;
 const rankOf = (account: RunningPool) => RANK[account.priority ?? 'normal'];
 const ACCOUNT_APPS = ['claude', 'codex', 'antigravity', 'grok-build', 'cursor'];
@@ -205,7 +238,13 @@ function AccountForm({ account, perAccount, keep, onDone }: { account: Account |
     // What is kept of its quota, where that was said for this account and not for every account.
     keepPercent: account?.reserve?.own_percent ? String(account.reserve.percent ?? 0) : '',
     keepAmount: account?.reserve?.own_amount ? String(account.reserve.amount ?? 0) : '',
+    weight: account?.weight !== undefined ? String(account.weight) : '',
+    // What is left of its quota, where somebody wrote it down (no tool reads it).
+    quotaLeft: account?.quota?.told_at !== undefined ? String(account.quota.left_percent) : '',
+    quotaResets: account?.quota?.told_at !== undefined ? localInput(account.quota.resets_at ?? undefined) : '',
   };
+  // An account a tool reads, or a prepaid key, has its quota told; the others can have it written down.
+  const tellable = account === null || ((account.quota === undefined || account.quota.told_at !== undefined) && account.balance === undefined);
   // The usual account, where a multi-account tool manages accounts: which of them it is.
   const choosable = account?.pool === 'default' && (account.tool?.length ?? 0) > 0 ? (account.tool ?? []).filter((entry) => !entry.off || entry.key === account.main) : [];
   const [draft, setDraft] = useState(known);
@@ -215,6 +254,8 @@ function AccountForm({ account, perAccount, keep, onDone }: { account: Account |
   const limit = draft.limit.trim() === '' ? null : Number(draft.limit);
   const keepPercent = draft.keepPercent.trim() === '' ? null : Number(draft.keepPercent);
   const keepAmount = draft.keepAmount.trim() === '' ? null : Number(draft.keepAmount);
+  const weight = draft.weight.trim() === '' ? null : Number(draft.weight);
+  const quotaLeft = draft.quotaLeft.trim() === '' ? null : Number(draft.quotaLeft);
   const change: AccountPoolChange = { app: account?.app ?? draft.app, pool: account?.pool ?? (draft.pool.trim() === '' ? 'default' : draft.pool.trim()) };
   let changed = 0;
   for (const name of ACCOUNT_TEXTS) {
@@ -245,10 +286,24 @@ function AccountForm({ account, perAccount, keep, onDone }: { account: Account |
     changed += 1;
   }
   Object.assign(change, kept);
+  if (draft.weight.trim() !== known.weight) {
+    change.weight = weight;
+    changed += 1;
+  }
+  if (draft.quotaLeft.trim() !== known.quotaLeft) {
+    change.quota_left = quotaLeft;
+    changed += 1;
+  }
+  if (draft.quotaResets !== known.quotaResets && quotaLeft !== null) {
+    change.quota_resets_at = draft.quotaResets === '' ? null : new Date(draft.quotaResets).toISOString();
+    changed += 1;
+  }
   const valid = changed > 0 && (limit === null || (Number.isInteger(limit) && limit >= 1 && limit <= 1000)) && (draft.rest === '' || !Number.isNaN(Date.parse(draft.rest)))
-    && (keepPercent === null || (Number.isInteger(keepPercent) && keepPercent >= 0 && keepPercent <= 99)) && (keepAmount === null || (Number.isFinite(keepAmount) && keepAmount >= 0));
+    && (keepPercent === null || (Number.isInteger(keepPercent) && keepPercent >= 0 && keepPercent <= 99)) && (keepAmount === null || (Number.isFinite(keepAmount) && keepAmount >= 0))
+    && (weight === null || (Number.isInteger(weight) && weight >= 1 && weight <= 100)) && (quotaLeft === null || (Number.isInteger(quotaLeft) && quotaLeft >= 0 && quotaLeft <= 100))
+    && (draft.quotaResets === '' || Date.parse(draft.quotaResets) > Date.now());
   // What can be kept of an account is what is known of it: a quota window told in percent, a prepaid balance.
-  const percentField = account !== null && (account.quota !== undefined || known.keepPercent !== '');
+  const percentField = account !== null && (account.quota !== undefined || known.keepPercent !== '' || quotaLeft !== null);
   const amountField = account !== null && (account.balance !== undefined || known.keepAmount !== '');
   const written = [draft.home, draft.workdir, draft.launcher, draft.note].filter((value) => value.trim() !== '').length;
   const name = account === null ? '' : account.label ?? (account.pool === 'default' ? t.running.poolDefault : account.pool);
@@ -319,6 +374,22 @@ function AccountForm({ account, perAccount, keep, onDone }: { account: Account |
           <span>{t.running.aKeepAmount}</span>
           <input type="number" min={0} step="0.01" placeholder={t.running.aKeepAmountDefault(keep?.amount ?? null)} {...field('keepAmount')} />
         </label>
+      )}
+      <label title={t.running.aWeightHint}>
+        <span>{t.running.aWeight}</span>
+        <input type="number" min={1} max={100} step={1} placeholder="1" {...field('weight')} />
+      </label>
+      {tellable && (
+        <>
+          <label title={t.running.aQuotaLeftHint}>
+            <span>{t.running.aQuotaLeft}</span>
+            <input type="number" min={0} max={100} step={1} {...field('quotaLeft')} />
+          </label>
+          <label>
+            <span>{t.running.aQuotaResets}</span>
+            <input type="datetime-local" disabled={quotaLeft === null} {...field('quotaResets')} />
+          </label>
+        </>
       )}
       <details className="run-fold" open={more} onToggle={(event) => setMore(event.currentTarget.open)}>
         <summary>
@@ -437,7 +508,9 @@ function PriorityMarks({ accounts }: { accounts: Account[] }) {
   return (
     <>
       {same !== undefined && <span className={`tag run-priority is-${same}`} title={same === 'first' ? t.running.priorityFirstTitle : t.running.priorityLastTitle}>{same === 'first' ? t.running.priorityFirst : t.running.priorityLast}</span>}
-      {accounts.some((entry) => entry.next) && <span className="tag run-next" title={t.running.nextTitle}>{t.running.nextTag}</span>}
+      {accounts.some((entry) => entry.next) && (
+        <span className="tag run-next" title={accounts[0].order !== undefined ? `${t.running.nextTitle}\n${t.running.nextOrder(accounts[0].order.join(' > '))}` : t.running.nextTitle}>{t.running.nextTag}</span>
+      )}
     </>
   );
 }
@@ -498,8 +571,8 @@ function QuotaLeft({ account }: { account: RunningPool }) {
     const low = left <= Math.max(10, keep?.percent ?? 0);
     return (
       <>
-        <span className={`small run-account-left ${low ? 'is-low' : ''}`}>
-          {t.running.accountLeft(left)}
+        <span className={`small run-account-left ${low ? 'is-low' : ''}`} title={account.quota.told_at !== undefined ? t.running.quotaTold(formatFullTime(account.quota.told_at, t.dateLocale)) : undefined}>
+          {t.running.accountLeft(left)}{account.quota.told_at !== undefined && '*'}
           {keep?.percent !== undefined && keep.percent > 0 && <span className="muted"> · {t.running.keepShort(`${keep.percent}%`)}</span>}
         </span>
         <Meter value={left / 100} mark={keep?.percent !== undefined ? keep.percent / 100 : undefined} tone={low ? 'warn' : 'ok'} />
@@ -557,6 +630,7 @@ function AccountGroup({ group, perAccount, keep, onChanged }: { group: Account[]
     first.plan,
     first.quota !== undefined ? `${t.running.accountLeft(first.quota.left_percent)}${first.quota.resets_at ? ` · ${t.running.accountResets(formatFullTime(first.quota.resets_at, t.dateLocale))}` : ''}` : undefined,
     first.balance !== undefined ? t.running.accountBalance(first.balance) : undefined,
+    first.weight !== undefined ? t.running.weightShort(first.weight) : undefined,
   ].filter((part): part is string => part !== undefined && part !== '');
   return (
     <li className={`run-account ${open ? 'is-open' : ''}`}>
@@ -609,7 +683,8 @@ function AccountRow({ account, perAccount, keep, onChanged, folder = false }: { 
   const linked = [
     account.account,
     account.plan,
-    account.quota !== undefined ? `${t.running.accountLeft(account.quota.left_percent)}${account.quota.resets_at ? ` · ${t.running.accountResets(formatFullTime(account.quota.resets_at, t.dateLocale))}` : ''}` : undefined,
+    account.quota !== undefined ? `${t.running.accountLeft(account.quota.left_percent)}${account.quota.resets_at ? ` · ${t.running.accountResets(formatFullTime(account.quota.resets_at, t.dateLocale))}` : ''}${account.quota.told_at !== undefined ? ` · ${t.running.quotaTold(formatFullTime(account.quota.told_at, t.dateLocale))}` : ''}` : undefined,
+    account.weight !== undefined ? t.running.weightShort(account.weight) : undefined,
     account.balance !== undefined ? t.running.accountBalance(account.balance) : undefined,
     account.shares_account_with !== undefined ? t.running.accountShared(account.shares_account_with.join(', ')) : undefined,
   ].filter((part): part is string => part !== undefined && part !== '');
@@ -889,7 +964,7 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
   const [adding, setAdding] = useState(false);
   const [restoring, setRestoring] = useState(false);
   // One row per account: folders that run under the same account are one, the usual account of each application first.
-  const everything: Account[][] = load.applications.map((entry) => entry.pools.map((pool) => ({ ...pool, app: entry.app, tool: entry.tool_accounts, main: entry.main_account ?? null, next: entry.start_under === pool.pool })));
+  const everything: Account[][] = load.applications.map((entry) => entry.pools.map((pool) => ({ ...pool, app: entry.app, tool: entry.tool_accounts, main: entry.main_account ?? null, next: load.start_with !== undefined ? load.start_with !== null && load.start_with.app === entry.app && load.start_with.pool === pool.pool : entry.start_under === pool.pool, order: entry.start_order?.map((name) => { const found = entry.pools.find((other) => other.pool === name); return found === undefined ? name : accountName(found, t); }) })));
   const accounts: Account[][] = everything.flatMap((pools) => byAccount(pools.filter((pool) => !pool.off)));
   // Switched off: out of the list, in one folded line below it. An account of the tool that
   // is off as a whole is one line, whatever folders it has; a single folder is one of its own.

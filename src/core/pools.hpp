@@ -157,6 +157,10 @@ public:
     std::optional<Linked> linked(std::string_view app, std::string_view pool);
     // Whether a fresh link names accounts or folders of this application.
     bool spoken_for(std::string_view app);
+    // A folder the tool made (it lies under the tool's own folder of instances, link `root`)
+    // that the tool no longer has: deleted there. It is not offered for new tasks; its record
+    // goes by itself once the folder is gone from the disk as well.
+    bool dropped(const Pool& pool);
     // Operator: the accounts the tool manages for an application, [{key, account, plan,
     // quota?, balance?, current?, off?}], to choose the usual account from.
     json known_accounts(std::string_view app);
@@ -242,6 +246,7 @@ private:
     bool fresh() const;
     std::string link_source_;
     std::string link_problem_;
+    std::string link_root_;  // the tool's folder of instances, lower case with forward slashes
     std::optional<TimePoint> link_at_;
 };
 

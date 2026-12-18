@@ -126,6 +126,8 @@ export async function instancesOf(dataDir) {
       for (const row of database.prepare('SELECT registry, instance_id, user_data_dir, account_id FROM instance_profiles ORDER BY registry, position LIMIT 200').all()) {
         found.push({ platform: String(row.registry).replace(/_instances\.json$/, ''), instance: String(row.instance_id), folder: String(row.user_data_dir ?? ''), account_id: row.account_id === null ? '' : String(row.account_id) });
       }
+      // Read from the register itself: complete, so a folder missing from it was deleted there.
+      found.complete = true;
       return found;
     } catch {
       found.length = 0;
@@ -208,7 +210,8 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
   if (dataDir === undefined) {
     return { accounts: [], known: [], problem: 'Cockpit Tools has no data on this computer' };
   }
-  const instances = (await instancesOf(dataDir)).filter((entry) => {
+  const listed = await instancesOf(dataDir);
+  const instances = listed.filter((entry) => {
     const app = APP_OF_PLATFORM[entry.platform];
     // The usual account is not a folder of Cockpit's: which of its accounts that is, the operator says.
     return app !== undefined && entry.folder !== '' && entry.instance !== '__default__' && poolOf(entry.folder) !== USUAL_FOLDER[app];
@@ -270,7 +273,7 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
     }
     accounts.push(folder);
   }
-  return { accounts, known: [...told.values()], problem };
+  return { accounts, known: [...told.values()], problem, complete: listed.complete === true && instances.length <= MAX_ACCOUNTS };
 }
 
 /**
@@ -292,11 +295,13 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
       if (dataDir === undefined && !told) {
         return;
       }
-      const { accounts, known, problem } = await readAccounts({ env, dataDir });
+      const { accounts, known, problem, complete } = await readAccounts({ env, dataDir });
       const response = await fetch(`${coreUrl}/api/v1/running/accounts`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
-        body: JSON.stringify({ source: 'cockpit', accounts, known, problem }),
+        // root: where Cockpit makes its instance folders; one of them it no longer has was deleted
+        // there. Told only when the list is complete (read from its register), never from the older lists.
+        body: JSON.stringify({ source: 'cockpit', accounts, known, problem, ...(dataDir === undefined || !complete ? {} : { root: join(dataDir, 'instances') }) }),
         signal: AbortSignal.timeout(10_000),
       });
       const envelope = await response.json();

@@ -36,7 +36,7 @@ const instant = z
 // removed or the parameters of one change, together with kToolContract in
 // src/core/control_service.hpp. A client keeps the bridge it started with, so
 // this is how the console recognises one that has to be restarted.
-export const TOOL_CONTRACT = 14;
+export const TOOL_CONTRACT = 15;
 
 const toWindows = z
   .array(z.string().min(1))
@@ -380,6 +380,20 @@ export const TOOLS = [
       for_minutes: z.number().min(0.05).max(1440).optional().describe('Give up after this long (default 60)'),
       keep_alive_hours: z.number().min(0).max(24).optional().describe('Keep the runtime alive this long once started (default 0)'),
       job_id: z.string().min(1).max(40).optional().describe('Grab job (cj_...) to stop'),
+    },
+  },
+  {
+    name: 'colab_auth',
+    title: 'Google sign-in for a Colab runtime',
+    description: 'Run a host-side Google sign-in for your Colab runtime (queued one at a time; urgent message delivers the outcome). kind "drive": authorizes a waiting colab drivemount from its colab-cli history, then press Enter until "Mounted at". kind "vm": authorizes Drive API on the VM (google.auth.default(); once per VM; mode "check" tests). On needs_user, stop and ask the user.',
+    readOnly: false,
+    gateway: true,
+    input: {
+      action: z.enum(['start', 'stop', 'list']).optional(),
+      kind: z.enum(['drive', 'vm']).optional(),
+      runtime: z.string().min(1).max(63).optional().describe('colab-cli session name'),
+      mode: z.enum(['auth', 'check', 'show']).optional(),
+      job_id: z.string().min(1).max(40).optional(),
     },
   },
   {

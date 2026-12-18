@@ -429,9 +429,9 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 {"client_limits", delivery_.limits()},
                 {"remote_access", remote_view()},
                 // What a current bridge offers; a session reporting another number runs an older bridge.
-                // The tools a bridge lists: the ones answered here, and the four that the gateway
-                // carries out on this computer (colab_status, colab_call, colab_grab, colab_keep_alive).
-                {"tool_count", agent_tools().size() + 4},
+                // The tools a bridge lists: the ones answered here, and the five that the gateway
+                // carries out on this computer (colab_status, colab_call, colab_grab, colab_keep_alive, colab_auth).
+                {"tool_count", agent_tools().size() + 5},
                 {"tool_contract", kToolContract},
                 {"event_watermark", events_.watermark()},
                 {"schema_version", database_.schema_version()}};
@@ -2278,6 +2278,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                               AccountPools::at_reserve(line.left, line.link ? std::string_view(line.link->balance) : std::string_view(), percent, amount);
             // Written down as used up, with no time it comes back: no task until somebody says more is left.
             const bool drained = !is_out && line.told && *line.left <= 0;
+            // Deleted in the multi-account tool: tasks still running there count, none is started there.
+            const bool dropped = line.record != nullptr && pools_.dropped(*line.record);
             if (line.limit != 0 && counted > line.limit) {
                 over = true;
                 const std::string key = app + "/" + (line.link && !line.link->key.empty() ? "key:" + line.link->key : line.pool);
@@ -2289,7 +2291,10 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                           {"tasks", line.count},
                           {"limit", line.limit == 0 ? json(nullptr) : json(line.limit)},
                           // An account that rests, is out of quota or is down to what is kept takes no task, whatever its limit.
-                          {"room", resting || is_out || kept || empty || drained ? json(0) : room(line.limit, counted)}};
+                          {"room", resting || is_out || kept || empty || drained || dropped ? json(0) : room(line.limit, counted)}};
+            if (dropped) {
+                entry["dropped"] = true;
+            }
             if (empty) {
                 entry["out_of_balance"] = true;
                 spent += 1;
@@ -2321,7 +2326,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 }
                 entry["reserve"] = std::move(reserve);
             }
-            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && !empty && !drained && (line.limit == 0 || counted < line.limit),
+            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && !empty && !drained && !dropped && (line.limit == 0 || counted < line.limit),
                                   line.left, counted, line.record != nullptr ? line.record->weight.value_or(1) : 1, percent, line.limit,
                                   line.link ? line.link->key : std::string()});
             candidate_pools.push_back(line.pool);
@@ -2664,7 +2669,7 @@ json ControlService::colab_view(bool everything) {
                 }
             }
         }
-        view["note"] = "colab_status reads this anew and lists every runtime; colab_call, colab_grab and colab_keep_alive operate it.";
+        view["note"] = "colab_status reads this anew and lists every runtime; colab_call, colab_grab and colab_keep_alive operate it; colab_auth signs a runtime in to Google Drive.";
     }
     return view;
 }

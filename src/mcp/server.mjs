@@ -20,6 +20,7 @@ import { ngrokComponent, startRemoteAccess } from './remote.mjs';
 import { startAlerts } from './alerts.mjs';
 import { startCockpitLink } from './cockpit.mjs';
 import { startColab } from './colab.mjs';
+import { stopProcess } from './stop-process.mjs';
 import { companionsState, startCompanions } from './companions.mjs';
 import { startDiscovery } from './discover.mjs';
 import { startDispatcher } from './dispatch.mjs';
@@ -274,6 +275,24 @@ const http = createServer((request, response) => {
           const result = colab.stopJob(path.split('/')[4]);
           // The control service is told before the answer, so that the page that asks next sees it ended.
           await Promise.race([colab.told(), new Promise((done) => setTimeout(done, 4000))]);
+          sendJson(response, 200, { ok: true, result }, consoleCors);
+        } catch (error) {
+          sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 200) } }, consoleCors);
+        }
+      })
+      .catch(fail);
+  } else if (/^\/connectors\/processes\/\d{1,10}\/stop$/.test(path) && request.method === 'POST') {
+    // The operator ends a command-line task or terminal of an AI application, with what it started.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        try {
+          const body = (await readJsonBody(request)) ?? {};
+          const result = await stopProcess({ coreUrl, adminToken, pid: Number(path.split('/')[3]), startedAt: typeof body.started_at === 'string' ? body.started_at : null });
+          console.log(`[OK] process ${result.pid} (${result.app} ${result.role}${result.pool ? ` under ${result.pool}` : ''}) ended by the operator`);
           sendJson(response, 200, { ok: true, result }, consoleCors);
         } catch (error) {
           sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 200) } }, consoleCors);

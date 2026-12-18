@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cmath>
 #include <chrono>
+#include <filesystem>
 #include <format>
 
 namespace acm {
@@ -21,6 +22,19 @@ constexpr std::array<std::string_view, 5> kApps = {"claude", "codex", "antigravi
 
 std::string key_of(std::string_view app, std::string_view pool) {
     return std::format("{}{}.{}", kPrefix, app, pool);
+}
+
+// A path as it is compared on Windows: lower case, forward slashes, no slash at the end.
+std::string folded_path(std::string_view path) {
+    std::string folded;
+    folded.reserve(path.size());
+    for (const unsigned char letter : path) {
+        folded.push_back(letter == '\\' ? '/' : static_cast<char>(std::tolower(letter)));
+    }
+    while (!folded.empty() && folded.back() == '/') {
+        folded.pop_back();
+    }
+    return folded;
 }
 
 bool one_line(std::string_view text) {
@@ -683,12 +697,21 @@ json AccountPools::link(const json& args) {
     spoken_ = std::move(spoken);
     link_source_ = source;
     link_problem_ = optional_string(args, "problem", 200).value_or("");
+    link_root_ = folded_path(optional_string(args, "root", kMaxPathBytes).value_or(""));
     link_at_ = clock_();
     // Folders the tool does not manage, of an application it speaks for, and that nobody wrote
     // anything down about: seen once at work (a test, a one-off), not accounts to keep.
     for (const Pool& pool : all()) {
         const std::string key = key_of(pool.app, pool.pool);
         if (pool.pool != "default" && spoken_.contains(pool.app) && !linked_.contains(key) && pool.changed_by.empty()) {
+            erase_setting(database_, key);
+            known_.erase(key);
+            continue;
+        }
+        // Deleted in the tool and gone from the disk: nothing can run there any more, and
+        // what was written down about it is about nothing.
+        std::error_code missing;
+        if (dropped(pool) && !std::filesystem::exists(std::filesystem::path(pool.home), missing) && !missing) {
             erase_setting(database_, key);
             known_.erase(key);
         }
@@ -776,6 +799,13 @@ std::int64_t AccountPools::switch_account(std::string_view app, std::string_view
 
 bool AccountPools::spoken_for(std::string_view app) {
     return fresh() && spoken_.contains(std::string(app));
+}
+
+bool AccountPools::dropped(const Pool& pool) {
+    if (link_root_.empty() || pool.home.empty() || pool.pool == "default" || !spoken_for(pool.app) || linked_.contains(key_of(pool.app, pool.pool))) {
+        return false;
+    }
+    return folded_path(pool.home).starts_with(link_root_ + "/");
 }
 
 std::optional<AccountPools::Linked> AccountPools::linked(std::string_view app, std::string_view pool) {

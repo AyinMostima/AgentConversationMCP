@@ -6,6 +6,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <filesystem>
+#include <format>
+
 using acm::json;
 using acm_test::error_code;
 
@@ -599,4 +605,50 @@ TEST_CASE("the operator keeps a part of an account's quota from being used up", 
     REQUIRE_FALSE(acm::AccountPools::balance_empty(""));
     REQUIRE_FALSE(acm::AccountPools::balance_empty("none"));
     REQUIRE_FALSE(acm::AccountPools::balance_empty("0.00 USD"));
+}
+
+TEST_CASE("a folder deleted in the tool takes no new task, and its record goes once the folder is gone too", "[pools]") {
+    Fixture f;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / std::format("acm-pools-root-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    fs::create_directories(root / "codex" / "kept-on-disk");
+    fs::create_directories(root / "codex" / "still-there");
+    const auto home = [&](const char* name) { return (root / "codex" / name).string(); };
+    for (const char* name : {"kept-on-disk", "gone-from-disk", "still-there"}) {
+        f.pools.seen("codex", name, home(name));
+        // Written about by the operator: kept so far even when the tool no longer had it.
+        f.change({{"app", "codex"}, {"pool", name}, {"limit", 8}}, "operator");
+    }
+    f.pools.seen("codex", "own-folder", "D:\\own");
+    f.change({{"app", "codex"}, {"pool", "own-folder"}, {"note", "started by hand"}}, "operator");
+    const auto told = [&](bool with_root) {
+        json args = {{"source", "cockpit"},
+                     {"known", json::array({{{"app", "codex"}, {"key", "aaa111"}, {"account", "one"}}})},
+                     {"accounts", json::array({{{"app", "codex"}, {"pool", "still-there"}, {"home", home("still-there")}, {"key", "aaa111"}}})}};
+        if (with_root) {
+            // As the gateway says it: another case and backslashes, a slash at the end.
+            std::string said = root.string();
+            std::ranges::transform(said, said.begin(), [](unsigned char letter) { return static_cast<char>(std::toupper(letter)); });
+            args["root"] = said + "\\";
+        }
+        return f.database.transaction([&] { return f.pools.link(args); });
+    };
+    // Without the tool's folder of instances nothing is taken for deleted.
+    told(false);
+    REQUIRE(f.find("codex", "gone-from-disk"));
+    REQUIRE_FALSE(f.pools.dropped(*f.find("codex", "kept-on-disk")));
+    told(true);
+    // Gone from the tool and from the disk: forgotten, whatever was written about it.
+    REQUIRE_FALSE(f.find("codex", "gone-from-disk"));
+    // Gone from the tool, still on the disk: kept, and known as deleted there.
+    REQUIRE(f.pools.dropped(*f.find("codex", "kept-on-disk")));
+    // Still the tool's, and a folder outside its folder of instances: as before.
+    REQUIRE_FALSE(f.pools.dropped(*f.find("codex", "still-there")));
+    REQUIRE_FALSE(f.pools.dropped(*f.find("codex", "own-folder")));
+    // Once its folder is removed as well, the next word of the tool forgets it.
+    fs::remove_all(root / "codex" / "kept-on-disk");
+    told(true);
+    REQUIRE_FALSE(f.find("codex", "kept-on-disk"));
+    REQUIRE(f.find("codex", "still-there"));
+    fs::remove_all(root);
 }

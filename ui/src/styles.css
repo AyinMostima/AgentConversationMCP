@@ -1334,3 +1334,6 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
   .run-fold-body { grid-template-columns: minmax(0, 1fr); }
   .run-card .run-account + .run-account::before { left: 12px; }
 }
+
+/* The one action on a process: under its facts, at the start of the line. */
+.run-facts-action { display: flex; align-items: center; padding-top: 4px; }

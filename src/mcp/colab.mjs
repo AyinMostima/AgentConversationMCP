@@ -7,6 +7,8 @@
 //                until it gives one, or until the time given is up
 //   keep alive   keep a runtime from stopping by itself for a given time: its auto-stop is
 //                moved later when it comes close, and a no-op is run on it so that it is in use
+//   auth         a Google sign-in for a runtime (Drive mount, or Drive API on the VM), one at
+//                a time, with the user's own tools on this computer (see colab-auth.mjs)
 //
 // What programs may do stays the user's to say, in the app (Settings > Command line), and
 // the app's own limits (spending cap, runtime limit, session limit) apply to every start.
@@ -16,11 +18,14 @@
 // How things stand is told to the control service at intervals, shortened: account names
 // leave this process as "abc...@domain", never whole, and no history is passed on.
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { systemNotification } from './alerts.mjs';
+import { AUTH_KINDS, AUTH_MODES, LINK_LOOKBACK_MS, authCommands, driveAdvice, driveResult, filled, pendingDriveLink, runCommand, validRuntime, vmResult } from './colab-auth.mjs';
 import { shortName } from './cockpit.mjs';
 
-export const COLAB_TOOLS = new Set(['colab_status', 'colab_call', 'colab_grab', 'colab_keep_alive']);
+export const COLAB_TOOLS = new Set(['colab_status', 'colab_call', 'colab_grab', 'colab_keep_alive', 'colab_auth']);
 export const HARDWARE = ['CPU', 'T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1'];
 
 const MAX_ACCOUNTS = 16;
@@ -31,6 +36,11 @@ const MAX_RUNTIMES = 48;
 const MAX_RECENT = 12;
 const MAX_GRABS = 4;
 const MAX_KEEPS = 8;
+// Sign-ins waiting their turn: they run one after another, a few minutes each.
+const MAX_AUTHS = 6;
+const AUTH_TIMEOUT_MS = { drive: 7 * 60_000, vm: 6 * 60_000 };
+// After Google asked for the user's phone or password, no Drive sign-in is tried for this long.
+const REAUTH_PAUSE_MS = 30 * 60_000;
 const MAX_DONE = 12;
 const DONE_KEPT_MS = 3600_000;
 // The longest text one answer of the app is passed on with; a longer one keeps its end.
@@ -188,7 +198,7 @@ export function shapeColab({ status, overview, runtimes, usage }, now = Date.now
  * `callCore(token, tool, args, origin)` is the service's own client; `connector` stands in
  * for connectors/colab-playground/app.mjs in a test.
  */
-export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs = 60_000, tickMs = 5000, minSeconds = 30, operationWait = 20, say = () => undefined, env = process.env, connector }) {
+export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs = 60_000, tickMs = 5000, minSeconds = 30, operationWait = 20, say = () => undefined, env = process.env, connector, notifyUser = env.ACM_ALERTS === 'off' ? () => undefined : systemNotification }) {
   let app; // undefined until the connector could be loaded; null when it is not there
   const jobsFile = join(dataDir, 'colab-jobs.json');
   const jobs = new Map();
@@ -243,7 +253,11 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
     id: job.id,
     kind: job.kind,
     state: job.state,
-    ...(job.kind === 'grab' ? { hardware: job.hardware, name: job.name, ...(job.accounts.length > 0 ? { accounts: job.accounts.length } : {}) } : { runtime: job.runtime, ping: job.ping, extend: job.extend }),
+    ...(job.kind === 'grab'
+      ? { hardware: job.hardware, name: job.name, ...(job.accounts.length > 0 ? { accounts: job.accounts.length } : {}) }
+      : job.kind === 'auth'
+        ? { what: job.what, runtime: job.runtime, ...(job.mode === 'auth' ? {} : { mode: job.mode }) }
+        : { runtime: job.runtime, ping: job.ping, extend: job.extend }),
     by: job.owner?.window ?? job.owner?.label ?? null,
     started_at: new Date(job.created_at).toISOString(),
     until: new Date(job.until).toISOString(),
@@ -555,11 +569,184 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
     note(job, 'kept', done.join('; ') || 'listed');
   }
 
+  // ---- sign-ins, one at a time ----------------------------------------------------------------
+
+  const commands = authCommands(env);
+  let authRunning; // { job, kill }
+  let reauthUntil = 0;
+
+  function urlFileFor(job) {
+    // The sign-in tool takes no path with a space in it.
+    for (const folder of [join(dataDir, 'colab-auth'), join(tmpdir(), 'acm-colab-auth')]) {
+      if (!/\s/.test(folder)) {
+        mkdirSync(folder, { recursive: true });
+        return join(folder, `${job.id}.url`);
+      }
+    }
+    throw new Refusal('AUTH_UNAVAILABLE', 'no folder without a space in its path for the sign-in link');
+  }
+
+  async function signInDrive(job) {
+    const read = runCommand(filled(commands.history, { runtime: job.runtime }), { timeoutMs: 30_000 });
+    authRunning.kill = read.kill;
+    const history = await read.done;
+    if (job.state !== 'trying') {
+      return;
+    }
+    const link = pendingDriveLink(history.out, job.since);
+    if (link.uri === undefined) {
+      const since = new Date(job.since).toISOString();
+      const why = {
+        none: `No drivemount of "${job.runtime}" asked for a sign-in at or after ${since} (its colab-cli history says so). Start colab drivemount on it, then call colab_auth again while it waits.`,
+        done: `The last drivemount of "${job.runtime}" is signed in already: press Enter in it if it still waits, else check for "Mounted at".`,
+        foreign: `The link the drivemount of "${job.runtime}" waits on is not a Google sign-in page, so it is not opened. Ask the user.`,
+        stale: `The drivemount of "${job.runtime}" asked at ${link.at ? new Date(link.at).toISOString() : since}, too long ago: it has given up or is about to. Run it again, then call colab_auth again at once.`,
+      }[link.reason];
+      note(job, `link_${link.reason}`);
+      end(job, 'failed', why);
+      return;
+    }
+    const file = urlFileFor(job);
+    writeFileSync(file, `${link.uri}\n`);
+    try {
+      const flow = runCommand(filled(commands.drive, { url_file: file }), { timeoutMs: AUTH_TIMEOUT_MS.drive });
+      authRunning.kill = flow.kill;
+      const ran = await flow.done;
+      if (job.state !== 'trying') {
+        return;
+      }
+      const code = driveResult(ran.out) ?? (ran.timedOut ? 'TIMEOUT' : 'NO_RESULT');
+      note(job, code);
+      if (code === 'SUCCESS') {
+        end(job, 'got', `Drive sign-in for "${job.runtime}" went through. Press Enter in the drivemount that waits now (it gives up about 10 minutes after it asked); it is done once it prints "Mounted at". If it gave up or says mount failed, run drivemount again, press Enter at once, and call colab_auth again only if it asks for a sign-in.`);
+      } else if (code.startsWith('NEED_REAUTH')) {
+        needsUser(job, code === 'NEED_REAUTH_PHONE' ? 'phone' : 'password');
+      } else {
+        end(job, 'failed', `Drive sign-in for "${job.runtime}" did not go through (${code}). ${driveAdvice(code)}`);
+      }
+    } finally {
+      try {
+        unlinkSync(file);
+      } catch {
+        // Gone already.
+      }
+    }
+  }
+
+  async function signInVm(job) {
+    const run = runCommand(filled(commands.vm, { runtime: job.runtime, mode: job.mode }), { timeoutMs: AUTH_TIMEOUT_MS.vm });
+    authRunning.kill = run.kill;
+    const ran = await run.done;
+    if (job.state !== 'trying') {
+      return;
+    }
+    const result = vmResult(ran.out);
+    note(job, result.code ?? (ran.timedOut ? 'TIMEOUT' : 'NO_RESULT'), result.why);
+    if (result.reauth) {
+      needsUser(job, result.reauth);
+    } else if (job.mode === 'show') {
+      end(job, 'got', `What an authorization of "${job.runtime}" would approve (nothing was approved): ${result.shown.join(' | ') || 'nothing was reported'}`, false);
+    } else if (result.code === 'SUCCESS' && result.api) {
+      end(job, 'got', job.mode === 'check'
+        ? `The Drive API answers on "${job.runtime}".`
+        : `"${job.runtime}" may call the Drive API now (DRIVE_API_OK). In code use google.auth.default() and do not set GOOGLE_APPLICATION_CREDENTIALS. The token lasts about an hour and has been renewed by itself so far (seen up to about 70 minutes): retry on 401 in long jobs, and colab_auth with mode "check" tells whether it still works.`);
+    } else {
+      const why = result.code === null ? (ran.timedOut ? 'it took too long' : 'it reported no result') : `${result.code}${result.why ? ` ${result.why}` : ''}`;
+      end(job, 'failed', `${job.mode === 'check' ? 'The Drive API does not answer' : 'Authorizing the Drive API did not go through'} on "${job.runtime}" (${why}). ${job.mode === 'check' ? 'Authorize it again with colab_auth kind "vm".' : 'Check that the runtime runs (colab_status), then try once more; if it fails again, ask the user.'}`);
+    }
+  }
+
+  function needsUser(job, how) {
+    reauthUntil = Date.now() + REAUTH_PAUSE_MS;
+    end(job, 'needs_user', `Google asks the user to confirm the account again (${how === 'phone' ? 'on the phone' : 'with the password'}) before it signs anything in. Stop here and ask the user; do not try again. No Drive sign-in is tried for 30 minutes.`);
+    notifyUser({ title: 'AGORA · Colab', text: how === 'phone' ? '谷歌要求在手机上确认账号，Colab 授权已暂停。请在本机 Chrome 中完成确认。' : '谷歌要求重新输入密码，Colab 授权已暂停。请在本机 Chrome 中重新登录。' });
+  }
+
+  /** Starts the next sign-in in line, when none runs. */
+  function nextAuth() {
+    if (authRunning !== undefined || stopped) {
+      return;
+    }
+    const job = [...jobs.values()].filter((entry) => entry.kind === 'auth' && entry.state === 'waiting').sort((one, other) => one.created_at - other.created_at)[0];
+    if (job === undefined) {
+      return;
+    }
+    job.state = 'trying';
+    job.attempts = 1;
+    note(job, 'started');
+    authRunning = { job, kill: () => undefined };
+    save();
+    soon();
+    void (job.what === 'drive' ? signInDrive(job) : signInVm(job))
+      .catch((error) => {
+        if (job.state === 'trying') {
+          end(job, 'failed', `The sign-in for "${job.runtime}" broke off: ${short(error.message, 200)}`);
+        }
+      })
+      .finally(() => {
+        authRunning = undefined;
+        nextAuth();
+      });
+  }
+
+  function startAuth(args, owner) {
+    const what = String(args.kind ?? '');
+    if (!AUTH_KINDS.includes(what)) {
+      throw new Refusal('INVALID_ARGUMENT', 'kind is "drive" (the sign-in a colab drivemount waits on) or "vm" (Drive API for programs on the runtime)', {}, 400);
+    }
+    const runtime = String(args.runtime ?? '').trim();
+    if (!validRuntime(runtime)) {
+      throw new Refusal('INVALID_ARGUMENT', 'runtime is the colab-cli session name of your own runtime: 1 to 63 letters, digits, ".", "_" or "-"', {}, 400);
+    }
+    const mode = what === 'vm' ? String(args.mode ?? 'auth') : 'auth';
+    if (!AUTH_MODES.includes(mode)) {
+      throw new Refusal('INVALID_ARGUMENT', 'mode is "auth", "check" or "show"', {}, 400);
+    }
+    if (commands[what] === null || (what === 'drive' && commands.history === null)) {
+      throw new Refusal('AUTH_UNAVAILABLE', `${what === 'drive' ? 'Drive mount' : 'VM'} sign-ins are not set up on this computer; ask the user`, {}, 501);
+    }
+    if (what === 'drive' && Date.now() < reauthUntil) {
+      throw new Refusal('NEEDS_USER', `Google asked the user to confirm the account again; no Drive sign-in is tried until ${new Date(reauthUntil).toISOString()}. Ask the user.`, {}, 409);
+    }
+    const same = [...jobs.values()].find((job) => job.kind === 'auth' && active(job) && job.what === what && job.runtime === runtime);
+    if (same !== undefined) {
+      throw new Refusal('ALREADY_ASKED', `a ${what} sign-in for ${runtime} is ${same.state === 'trying' ? 'under way' : 'waiting its turn'} already (${same.id}); you are written to when it is done`);
+    }
+    if (count('auth') >= MAX_AUTHS) {
+      throw new Refusal('TOO_MANY_JOBS', `${MAX_AUTHS} sign-ins wait already; try again in a few minutes`);
+    }
+    const sinceGiven = typeof args.since === 'string' ? Date.parse(args.since) : NaN;
+    const job = {
+      id: newId(),
+      kind: 'auth',
+      what,
+      runtime,
+      mode,
+      state: 'waiting',
+      // A drivemount is taken from this moment on: what the session says, at most ten minutes back.
+      since: Math.max(Number.isFinite(sinceGiven) ? sinceGiven : 0, Date.now() - LINK_LOOKBACK_MS),
+      every_seconds: 0,
+      created_at: Date.now(),
+      until: Date.now() + AUTH_TIMEOUT_MS[what] * (count('auth') + 1),
+      attempts: 0,
+      owner,
+    };
+    jobs.set(job.id, job);
+    save();
+    say(`Colab auth ${job.id} for ${owner.window ?? owner.label}: ${what}${mode === 'auth' ? '' : ` ${mode}`} ${runtime}`);
+    const ahead = count('auth') - 1;
+    nextAuth();
+    return {
+      job: viewOf(job),
+      note: `${ahead > 0 ? `${ahead} sign-in(s) go first. ` : ''}It takes ${what === 'drive' ? 'up to a few minutes' : 'about 80 seconds'}; you are written to (urgently) when it is done. Do not wait in this turn${what === 'drive' ? ', and keep the drivemount waiting' : ''}.`,
+    };
+  }
+
   let chain = Promise.resolve();
   function tick() {
     const now = Date.now();
     for (const job of jobs.values()) {
-      if (job.state !== 'waiting' || (job.next_at ?? 0) > now) {
+      if (job.kind === 'auth' || job.state !== 'waiting' || (job.next_at ?? 0) > now) {
         continue;
       }
       job.state = 'trying';
@@ -647,6 +834,9 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
     }
     job.state = 'stopped';
     job.ended_at = Date.now();
+    if (authRunning?.job === job) {
+      authRunning.kill();
+    }
     note(job, 'stopped', `ended by ${by}`);
     save();
     say(`Colab ${job.kind} ${job.id} stopped by ${by}`);
@@ -657,8 +847,19 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
   // ---- the tools ------------------------------------------------------------------------------
 
   async function run(tool, args, who) {
-    const target = await theApp();
     const owner = { session_id: who.session_id, label: who.label, window: who.window ?? undefined, conversation_id: who.conversation_id ?? undefined };
+    if (tool === 'colab_auth') {
+      const action = args.action ?? (args.job_id !== undefined ? 'stop' : args.kind !== undefined ? 'start' : 'list');
+      const mine = () => listJobs().filter((job) => job.kind === 'auth');
+      if (action === 'list') {
+        return { jobs: mine() };
+      }
+      if (action === 'stop') {
+        return { stopped: stopJob(args.job_id, who.window ?? who.label, who.session_id), jobs: mine() };
+      }
+      return startAuth(args, owner);
+    }
+    const target = await theApp();
     if (tool === 'colab_status') {
       const state = await read();
       void sync(true);
@@ -782,11 +983,16 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       const about = [given.runtime, given.name, given.hardware, given.account === undefined ? undefined : shortName(given.account), given.port === undefined ? undefined : `port ${given.port}`, given.id].filter((part) => part !== undefined && part !== null).map((part) => short(part, 60)).join(' ');
       return { tool: `colab_call:${name}`, changes: name === 'open' || given.yes === true, detail: about };
     }
-    const action = args?.action ?? (args?.job_id !== undefined ? 'stop' : tool === 'colab_grab' ? (args?.hardware !== undefined ? 'start' : 'list') : args?.runtime !== undefined ? 'start' : 'list');
+    const action = args?.action ?? (args?.job_id !== undefined ? 'stop' : tool === 'colab_grab' ? (args?.hardware !== undefined ? 'start' : 'list') : tool === 'colab_auth' ? (args?.kind !== undefined ? 'start' : 'list') : args?.runtime !== undefined ? 'start' : 'list');
     if (tool === 'colab_status' || action === 'list') {
       return { tool, changes: false, detail: '' };
     }
-    return { tool: `${tool}:${action}`, changes: true, detail: short(tool === 'colab_grab' ? `${[].concat(args?.hardware ?? []).join('/')} ${args?.name ?? ''} ${args?.job_id ?? ''}` : `${args?.runtime ?? ''} ${args?.job_id ?? ''}`, 120) };
+    const about = tool === 'colab_grab'
+      ? `${[].concat(args?.hardware ?? []).join('/')} ${args?.name ?? ''} ${args?.job_id ?? ''}`
+      : tool === 'colab_auth'
+        ? `${action === 'start' ? `${args?.kind ?? ''}${args?.mode && args.mode !== 'auth' ? ` ${args.mode}` : ''} ` : ''}${args?.runtime ?? ''} ${args?.job_id ?? ''}`
+        : `${args?.runtime ?? ''} ${args?.job_id ?? ''}`;
+    return { tool: `${tool}:${action}`, changes: true, detail: short(about, 120) };
   }
 
   async function handle(token, tool, args, origin) {
@@ -841,6 +1047,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
     told: () => sync(true).catch(() => undefined),
     async stop() {
       stopped = true;
+      authRunning?.kill();
       clearTimeout(first);
       clearTimeout(syncSoon);
       clearInterval(timer);

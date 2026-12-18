@@ -594,7 +594,8 @@ function QuotaLeft({ account }: { account: RunningPool }) {
 function AccountState({ account, full }: { account: RunningPool; full: boolean }) {
   const { t } = useI18n();
   const over = account.limit !== null && (account.account_tasks ?? account.tasks) > account.limit;
-  return account.out_of_quota_until !== undefined ? <Pill tone="danger">{t.running.accountOutUntil(formatTime(account.out_of_quota_until, t.dateLocale))}</Pill>
+  return account.dropped ? <span className="run-account-quota" title={t.running.droppedTitle}><Pill tone="warn">{t.running.droppedTag}</Pill></span>
+    : account.out_of_quota_until !== undefined ? <Pill tone="danger">{t.running.accountOutUntil(formatTime(account.out_of_quota_until, t.dateLocale))}</Pill>
     : account.resting_until !== undefined ? <Pill tone="warn">{t.running.accountResting(formatTime(account.resting_until, t.dateLocale))}</Pill>
     : account.out_of_balance ? <span className="run-account-quota" title={t.running.balanceEmptyTitle}><Pill tone="danger">{t.running.balanceEmpty}</Pill><QuotaLeft account={account} /></span>
     : account.reserve?.reached ? <span className="run-account-quota" title={t.running.keepReachedTitle}><Pill tone="warn">{t.running.keepReached}</Pill><QuotaLeft account={account} /></span>
@@ -675,7 +676,7 @@ function AccountRow({ account, perAccount, keep, onChanged, folder = false }: { 
   const shown = folder ? (account.label ?? name) : accountName(account, t);
   const plan = folder || account.account === undefined ? '' : planOf(shown, account.plan);
   const out = account.out_of_quota_until !== undefined;
-  const full = account.room === 0 && account.resting_until === undefined && !out && !account.reserve?.reached && !account.out_of_balance;
+  const full = account.room === 0 && account.resting_until === undefined && !out && !account.reserve?.reached && !account.out_of_balance && !account.dropped;
   // Where it is started from, as written down; the usual account of an application whose accounts a tool manages says when nobody said whose it is.
   const written = account.workdir ?? account.home ?? account.note;
   const unsaid = written === undefined && !folder && account.pool === 'default' && account.account === undefined && (account.tool?.length ?? 0) > 0;
@@ -915,9 +916,14 @@ function Colab({ colab, onChanged }: { colab: ColabState; onChanged: () => void 
         <ul className="run-colab-jobs" aria-label={t.running.colabJobs}>
           {jobs.map((job) => (
             <li key={job.id} className={going(job) ? '' : 'is-over'} title={job.last?.note ?? job.last?.code}>
-              <strong>{job.kind === 'grab' ? t.running.colabGrab((job.hardware ?? []).join(' / '), job.name ?? '') : t.running.colabKeep(job.runtime ?? '')}</strong>
-              <span className="muted small run-colab-facts">{t.running.colabJobBy(job.by ?? '-', job.attempts, formatTime(job.until, t.dateLocale))}{going(job) && job.last !== undefined ? ` · ${job.last.code}` : ''}</span>
-              <Pill tone={job.state === 'got' ? 'ok' : going(job) ? 'muted' : job.state === 'failed' || job.state === 'ended' ? 'danger' : 'warn'}>{t.running.colabJobState[job.state] ?? job.state}</Pill>
+              <strong>{job.kind === 'grab' ? t.running.colabGrab((job.hardware ?? []).join(' / '), job.name ?? '') : job.kind === 'auth' ? t.running.colabAuth(job.what ?? '', job.runtime ?? '', job.mode) : t.running.colabKeep(job.runtime ?? '')}</strong>
+              <span className="muted small run-colab-facts">
+                {job.kind === 'auth' ? t.running.colabAuthBy(job.by ?? '-', formatTime(job.started_at, t.dateLocale)) : t.running.colabJobBy(job.by ?? '-', job.attempts, formatTime(job.until, t.dateLocale))}
+                {(going(job) || job.kind === 'auth') && job.last !== undefined ? ` · ${job.last.code}` : ''}
+              </span>
+              <Pill tone={job.state === 'got' ? 'ok' : going(job) ? 'muted' : job.state === 'failed' || job.state === 'ended' || job.state === 'needs_user' ? 'danger' : 'warn'}>
+                {(job.kind === 'auth' ? t.running.colabAuthState[job.state] : undefined) ?? t.running.colabJobState[job.state] ?? job.state}
+              </Pill>
               {going(job) && local ? <ActionButton className="btn btn-quiet btn-sm" onAction={() => setStopping(job)}>{t.running.colabJobStop}</ActionButton> : <span />}
             </li>
           ))}
@@ -947,7 +953,7 @@ function Colab({ colab, onChanged }: { colab: ColabState; onChanged: () => void 
       {stopping !== null && mcpUrl !== undefined && (
         <ConfirmDialog
           title={t.running.colabJobStopTitle}
-          message={stopping.kind === 'grab' ? t.running.colabJobStopGrab((stopping.hardware ?? []).join(' / ')) : t.running.colabJobStopKeep(stopping.runtime ?? '')}
+          message={stopping.kind === 'grab' ? t.running.colabJobStopGrab((stopping.hardware ?? []).join(' / ')) : stopping.kind === 'auth' ? t.running.colabJobStopAuth(stopping.runtime ?? '') : t.running.colabJobStopKeep(stopping.runtime ?? '')}
           confirmLabel={t.running.colabJobStop}
           onClose={() => setStopping(null)}
           onConfirm={() => run(() => api.stopColabJob(mcpUrl, stopping.id), t.running.colabJobStopped).then(onChanged)}
@@ -1093,9 +1099,16 @@ function OpenerChip({ process }: { process: RunningProcess }) {
   return <span className="run-opener run-opener-plain">{label}</span>;
 }
 
-function ProcessRow({ process, now }: { process: RunningProcess; now: number }) {
+function ProcessRow({ process, now, onChanged }: { process: RunningProcess; now: number; onChanged: () => void }) {
   const { t } = useI18n();
+  const { api, data, run } = useConsole();
   const [open, setOpen] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const mcpUrl = data.service.mcp_url;
+  // The gateway is on another port: reachable from the machine the service runs on only.
+  const local = mcpUrl !== undefined && ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
+  // A conversation of a desktop app is closed in that app.
+  const stoppable = process.role !== 'session';
   const activity = process.activity;
   const age = process.started_at === null ? null : Math.max(0, Math.round((now - Date.parse(process.started_at)) / 1000));
   const state =
@@ -1129,7 +1142,23 @@ function ProcessRow({ process, now }: { process: RunningProcess; now: number }) 
           <div><dt>{t.running.fCpu}</dt><dd>{t.running.duration(activity.cpu_seconds)}</dd></div>
           <div><dt>{t.running.fQuiet}</dt><dd>{t.running.duration(activity.quiet_seconds)}</dd></div>
           <div className="run-facts-wide"><dt>{t.running.fFolder}</dt><dd className="mono wrap">{process.cwd ?? '—'}</dd></div>
+          {stoppable && (
+            <div className="run-facts-wide run-facts-action">
+              {local
+                ? <ActionButton className="btn btn-destructive btn-sm" onAction={() => setStopping(true)}>{t.running.processStop}</ActionButton>
+                : <span className="muted small">{t.running.processStopLocal}</span>}
+            </div>
+          )}
         </dl>
+      )}
+      {stopping && mcpUrl !== undefined && (
+        <ConfirmDialog
+          title={t.running.processStopTitle}
+          message={t.running.processStopMessage(process.pid, [APP_NAME[process.app] ?? process.app, t.running.role[process.role] ?? process.role, process.pool].filter(Boolean).join(' · '))}
+          confirmLabel={t.running.processStop}
+          onClose={() => setStopping(false)}
+          onConfirm={() => run(() => api.stopProcess(mcpUrl, process.pid, process.started_at), t.running.processStopped).then(onChanged)}
+        />
       )}
     </li>
   );
@@ -1312,6 +1341,7 @@ export function RunningView() {
                             {pool.out_of_quota_until !== undefined ? t.running.accountOut
                               : pool.resting_until !== undefined ? t.running.accountResting(formatTime(pool.resting_until, t.dateLocale))
                               : pool.out_of_balance ? t.running.balanceEmpty
+                              : pool.dropped ? t.running.droppedTag
                               : pool.reserve?.reached ? t.running.keepReached
                               : <>{pool.limit === null ? t.running.poolTasks(tasks) : t.running.poolTasksOf(tasks, pool.limit)}{pool.quota !== undefined && <span className="muted"> · {t.running.accountLeft(pool.quota.left_percent)}</span>}</>}
                           </dd>
@@ -1383,7 +1413,7 @@ export function RunningView() {
                 </div>
                 <ul className="run-list">
                   {group.rows.map((entry) => (
-                    <ProcessRow key={`${entry.pid}-${entry.started_at}`} process={entry} now={now} />
+                    <ProcessRow key={`${entry.pid}-${entry.started_at}`} process={entry} now={now} onChanged={() => setAsked((value) => value + 1)} />
                   ))}
                 </ul>
               </div>

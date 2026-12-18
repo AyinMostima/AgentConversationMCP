@@ -478,8 +478,11 @@ export interface ColabRuntime {
 /** Standing work of the service on Colab: asking for hardware until it is got, or keeping a runtime alive. */
 export interface ColabJob {
   id: string;
-  kind: 'grab' | 'keep_alive';
-  state: 'waiting' | 'trying' | 'got' | 'gave_up' | 'failed' | 'stopped' | 'done' | 'ended';
+  kind: 'grab' | 'keep_alive' | 'auth';
+  state: 'waiting' | 'trying' | 'got' | 'gave_up' | 'failed' | 'stopped' | 'done' | 'ended' | 'needs_user';
+  // Sign-ins (kind auth): which one, and for "vm" whether it only checks or previews.
+  what?: 'drive' | 'vm';
+  mode?: 'check' | 'show';
   hardware?: string[];
   name?: string;
   runtime?: string;
@@ -575,6 +578,8 @@ export interface RunningPool {
   reserve?: { percent?: number; amount?: number; own_percent?: boolean; own_amount?: boolean; reached?: boolean };
   /** A prepaid balance that is known to be used up: nothing is started under it. */
   out_of_balance?: boolean;
+  // Deleted in the multi-account tool while its folder is still there: no new task is started in it.
+  dropped?: boolean;
   /** Other folders that run under the same account, and the tasks of all of them together. */
   shares_account_with?: string[];
   account_tasks?: number;
@@ -826,6 +831,8 @@ export interface Api {
   companions(mcpUrl: string): Promise<Companions>;
   /** Ends a grab or a keep-alive. Asked of the gateway, so only from the machine the service runs on. */
   stopColabJob(mcpUrl: string, id: string): Promise<ColabJob>;
+  /** Ends a command-line task or terminal, with what it started; only the process listed with this start time. */
+  stopProcess(mcpUrl: string, pid: number, startedAt: string | null): Promise<{ pid: number; ended: boolean }>;
   /** One account: its own limit, a rest, and what is written down about how it is started. */
   setAccountPool(change: AccountPoolChange): Promise<RunningLoad>;
   /** Every limit and rest of single accounts is taken away; what is written down stays. */
@@ -891,6 +898,14 @@ export function createApi(token: string): Api {
         throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
       }
       return envelope.result as ColabJob;
+    },
+    stopProcess: async (mcpUrl, pid, startedAt) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/connectors/processes/${pid}/stop`, { method: 'POST', headers: { 'x-acm-admin-token': token, 'content-type': 'application/json' }, body: JSON.stringify({ started_at: startedAt }) });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result as { pid: number; ended: boolean };
     },
     setAccountPool: (change) => request('PUT', '/api/v1/running/pools', change),
     restoreAccountPools: () => request('DELETE', '/api/v1/running/pools'),

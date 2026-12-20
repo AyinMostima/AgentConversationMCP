@@ -9,6 +9,7 @@ import { ManageView } from './Manage';
 import { OverviewView } from './Overview';
 import { RunningView } from './Running';
 import { SettingsView } from './Settings';
+import { CloudView } from './Cloud';
 import { ActionButton, AvatarContext, Icon, Pill } from './format';
 import { useI18n, type Messages } from './i18n';
 import { WorkspaceView } from './Workspace';
@@ -23,7 +24,8 @@ const TOAST_LIFE = { ok: 3200, danger: 7000 };
 
 type Connection = 'connecting' | 'live' | 'reconnecting';
 type Theme = 'system' | 'light' | 'dark';
-type View = 'workspace' | 'overview' | 'running' | 'manage' | 'agents' | 'events' | 'settings';
+// 'thunder' is the earlier name of the cloud view: still shown as it.
+type View = 'workspace' | 'overview' | 'running' | 'cloud' | 'thunder' | 'manage' | 'agents' | 'events' | 'settings';
 
 interface Toast {
   id: number;
@@ -501,6 +503,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
     { id: 'workspace', label: t.nav.workspace, icon: 'chat' },
     { id: 'overview', label: t.nav.overview, icon: 'chart' },
     { id: 'running', label: t.nav.running, icon: 'terminal' },
+    { id: 'cloud', label: t.nav.cloud, icon: 'cloud' },
     { id: 'manage', label: t.nav.manage, icon: 'checks' },
     { id: 'agents', label: t.nav.agents, icon: 'agents', badge: pending },
     { id: 'events', label: t.nav.events, icon: 'pulse' },
@@ -566,6 +569,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
             {view === 'workspace' && <WorkspaceView onOpenAgents={() => setView('agents')} />}
             {view === 'overview' && <OverviewView />}
             {view === 'running' && <RunningView />}
+            {(view === 'cloud' || view === 'thunder') && <CloudView />}
             {view === 'manage' && <ManageView />}
             {view === 'agents' && <AgentsView />}
             {view === 'events' && <EventsView />}
@@ -671,15 +675,20 @@ export function Dialog({ title, onClose, children, wide = false }: { title: stri
 }
 
 /** In-app confirmation dialog for destructive or service-level actions. */
-export function ConfirmDialog({ title, message, confirmLabel, onConfirm, onClose, destructive = true }: { title: string; message: string; confirmLabel: string; onConfirm: () => unknown; onClose: () => void; destructive?: boolean }) {
+export function ConfirmDialog({ title, message, confirmLabel, onConfirm, onClose, destructive = true, children }: { title: string; message: string; confirmLabel: string; onConfirm: () => unknown; onClose: () => void; destructive?: boolean; children?: ReactNode }) {
   const { t } = useI18n();
+  const confirm = async () => {
+    const result = await onConfirm();
+    if (result !== false) onClose();
+  };
   return (
     <Dialog title={title} onClose={onClose}>
       <div className="form">
         <p className="muted">{message}</p>
+        {children}
         <div className="form-actions">
           <button type="button" className="btn btn-quiet" autoFocus onClick={onClose}>{t.common.cancel}</button>
-          <ActionButton className={`btn ${destructive ? 'btn-destructive' : 'btn-primary'}`} onAction={() => Promise.resolve(onConfirm()).then(onClose)}>{confirmLabel}</ActionButton>
+          <ActionButton className={`btn ${destructive ? 'btn-destructive' : 'btn-primary'}`} onAction={confirm}>{confirmLabel}</ActionButton>
         </div>
       </div>
     </Dialog>

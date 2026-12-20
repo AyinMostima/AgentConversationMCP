@@ -652,3 +652,16 @@ TEST_CASE("a folder deleted in the tool takes no new task, and its record goes o
     REQUIRE(f.find("codex", "still-there"));
     fs::remove_all(root);
 }
+
+TEST_CASE("why the tool has no reading of an account's quota is kept with what it says", "[pools]") {
+    Fixture f;
+    const json told = {{"source", "cockpit"},
+                       {"known", json::array({{{"app", "codex"}, {"key", "aaa111"}, {"account", "API key aaa111"}, {"problem", "failed"}, {"read_at", "2026-12-15T05:00:00Z"}},
+                                              {{"app", "codex"}, {"key", "bbb222"}, {"account", "two"}, {"problem", "whatever"}, {"left", 40}}})},
+                       {"accounts", json::array({{{"app", "codex"}, {"pool", "cli-a"}, {"key", "aaa111"}}, {{"app", "codex"}, {"pool", "cli-b"}, {"key", "bbb222"}}})}};
+    f.database.transaction([&] { return f.pools.link(told); });
+    REQUIRE(f.pools.linked("codex", "cli-a")->problem == "failed");
+    REQUIRE(f.pools.linked("codex", "cli-a")->read_at == "2026-12-15T05:00:00.000Z");
+    // Only the reasons that are known are taken.
+    REQUIRE(f.pools.linked("codex", "cli-b")->problem.empty());
+}

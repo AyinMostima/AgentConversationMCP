@@ -285,3 +285,175 @@ TEST_CASE("a check-in hands out a bounded part of the finished requests and says
     REQUIRE(handed == std::set<std::string>(ids.begin(), ids.end()));
     REQUIRE(f.bots.news(f.claude).at("results").empty());
 }
+
+TEST_CASE("a shortened request id is taken when only one request of the host starts with it", "[bot][respond]") {
+    Fixture f;
+    const std::string id = f.ask(f.claude, "fetch the stations", "k-short").at("request_id");
+    f.bots.pull(f.grok, json::object());
+    // As summaries write them: "brq_" and 8 more, or the 8 alone.
+    REQUIRE(f.bots.respond(f.grok, {{"request_id", id.substr(0, 12)}, {"result", "done"}}).at("request_id") == id);
+    const std::string other = f.ask(f.claude, "fetch the soils", "k-short-2").at("request_id");
+    f.bots.pull(f.grok, json::object());
+    REQUIRE(f.bots.respond(f.grok, {{"request_id", other.substr(4, 8)}, {"result", "done"}}).at("status") == "done");
+    // Too short to say which, or matching nothing: the error lists the open ones, whole.
+    const std::string open = f.ask(f.claude, "fetch the forcing", "k-short-3").at("request_id");
+    f.bots.pull(f.grok, json::object());
+    try {
+        f.bots.respond(f.grok, {{"request_id", "brq_zz"}, {"result", "x"}});
+        FAIL("a request id that matches nothing was taken");
+    } catch (const acm::ControlError& error) {
+        REQUIRE(error.code() == "NOT_FOUND");
+        REQUIRE(error.details().at("open_requests") == json::array({open}));
+    }
+    // Someone else's request is still not answerable, shortened or not.
+    REQUIRE(error_code([&] { f.bots.respond(f.codex, {{"request_id", open.substr(0, 12)}, {"result", "x"}}); }) ==
+            "NOT_FOUND");
+}
+
+TEST_CASE("progress on a long request reaches the requester and keeps it from being overdue", "[bot][progress]") {
+    Fixture f;
+    const std::string id = f.ask(f.claude, "download five years of forcing", "k-long").at("request_id");
+    f.bots.pull(f.grok, json::object());
+    const json reported =
+        f.bots.respond(f.grok, {{"request_id", id}, {"final", false}, {"result", "2 of 5 years on Drive"}});
+    REQUIRE(reported.at("status") == "taken");
+    REQUIRE(reported.at("progress") == "2 of 5 years on Drive");
+    // The requester sees the latest report once; it is no result.
+    json news = f.bots.news(f.claude);
+    REQUIRE(news.at("progress").size() == 1);
+    REQUIRE(news.at("progress").at(0).at("progress") == "2 of 5 years on Drive");
+    REQUIRE(news.at("results").empty());
+    REQUIRE(f.bots.news(f.claude).at("progress").empty());
+
+    // Nothing for two hours after the last report: overdue, said once.
+    f.time.advance(std::chrono::minutes(119));
+    REQUIRE(f.bots.news(f.claude).at("overdue").empty());
+    f.time.advance(std::chrono::minutes(2));
+    news = f.bots.news(f.claude);
+    REQUIRE(news.at("overdue").size() == 1);
+    REQUIRE(news.at("overdue").at(0).at("request_id") == id);
+    REQUIRE(f.bots.news(f.claude).at("overdue").empty());
+
+    // The result closes it as before.
+    REQUIRE(f.bots.respond(f.grok, {{"request_id", id}, {"result", "all 5 years on Drive"}}).at("status") == "done");
+    REQUIRE(f.bots.news(f.claude).at("results").at(0).at("result") == "all 5 years on Drive");
+}
+
+TEST_CASE("a requester can withdraw an open request and the host is told once", "[bot][withdraw]") {
+    Fixture f;
+    // Withdrawn while still queued: the host never had it, so it is not told.
+    const std::string queued = f.ask(f.claude, "never taken", "k-withdraw-queued").at("request_id");
+    REQUIRE(f.bots.request(f.claude, {{"withdraw", queued}}).at("status") == "withdrawn");
+    const std::string id = f.ask(f.claude, "obsolete work", "k-withdraw").at("request_id");
+    REQUIRE(f.bots.pull(f.grok, json::object()).at("requests").size() == 1);
+    const json withdrawn = f.bots.request(f.claude, {{"withdraw", id.substr(4, 8)}, {"reason", "superseded"}});
+    REQUIRE(withdrawn.at("status") == "withdrawn");
+    REQUIRE(withdrawn.at("withdraw_reason") == "superseded");
+    REQUIRE(f.bots.news(f.claude).at("results").empty());
+    REQUIRE(f.bots.news(f.claude).at("overdue").empty());
+    REQUIRE(error_code([&] { f.bots.request(f.codex, {{"withdraw", id}}); }) == "NOT_FOUND");
+    // Taken, then withdrawn: the host is told once, so it stops working on it.
+    const json pulled = f.bots.pull(f.grok, json::object());
+    REQUIRE(pulled.at("requests").empty());
+    REQUIRE(pulled.at("unfinished").empty());
+    REQUIRE(pulled.at("withdrawn").size() == 1);
+    REQUIRE(pulled.at("withdrawn").at(0).at("request_id") == id);
+    REQUIRE(f.bots.pull(f.grok, json::object()).contains("withdrawn") == false);
+    REQUIRE(error_code([&] { f.bots.respond(f.grok, {{"request_id", id}, {"result", "too late"}}); }) ==
+            "REQUEST_CLOSED");
+    const std::string event_log = f.events.read_after(0, 100).dump();
+    REQUIRE(event_log.contains("bot_request.withdrawn"));
+    REQUIRE_FALSE(event_log.contains("obsolete work"));
+
+    const std::string finished = f.ask(f.claude, "already answered", "k-finished").at("request_id");
+    f.bots.pull(f.grok, json::object());
+    f.bots.respond(f.grok, {{"request_id", finished}, {"result", "done"}});
+    const json unchanged = f.bots.request(f.claude, {{"withdraw", finished}});
+    REQUIRE(unchanged.at("status") == "done");
+    REQUIRE(unchanged.at("already_finished") == true);
+
+    const std::string operator_id = f.ask(f.claude, "operator cancellation", "k-operator").at("request_id");
+    f.bots.pull(f.grok, json::object());
+    REQUIRE(f.bots.operator_withdraw(operator_id, "operator cleanup").at("status") == "withdrawn");
+    REQUIRE(f.bots.pull(f.grok, json::object()).at("withdrawn").size() == 1);
+    // The requester did not withdraw it itself, so it hears that the operator did, once.
+    const auto heard = [&] {
+        const json news = f.bots.news(f.claude);
+        for (const auto& entry : news.at("results")) {
+            if (entry.at("request_id") == operator_id) {
+                return entry;
+            }
+        }
+        return json();
+    };
+    const json told = heard();
+    REQUIRE(told.at("status") == "withdrawn");
+    REQUIRE(told.at("withdraw_reason") == "operator cleanup");
+    REQUIRE(heard().is_null());
+}
+
+TEST_CASE("the withdrawal migration keeps existing bot request rows", "[bot][migration]") {
+    acm_test::TempStore store;
+    acm_test::FakeClock time;
+    std::string request_id;
+    int before_withdrawal_migration = 0;
+    {
+        acm::Database database{store.path()};
+        acm::EventLog events{database, time.clock()};
+        acm::Identity identity{database, events, time.clock()};
+        const auto enroll = [&](const char* client) {
+            const std::string token = "acm_" + acm::random_hex(24);
+            identity.enroll(token, {{"client", client}, {"project_id", "prj_default"}});
+            return identity.authenticate(token);
+        };
+        const acm::Session requester = enroll("claude");
+        const acm::Session host = enroll("grok");
+        request_id = "brq_legacy_row";
+        database.execute("DROP INDEX bot_requests_by_host");
+        database.execute("DROP INDEX bot_requests_by_requester");
+        database.execute("DROP TABLE bot_requests");
+        database.script(R"sql(
+            CREATE TABLE bot_requests (
+                request_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL REFERENCES projects(project_id),
+                requester_session_id TEXT NOT NULL REFERENCES agent_sessions(session_id),
+                host_session_id TEXT NOT NULL REFERENCES agent_sessions(session_id),
+                action TEXT NOT NULL,
+                bot TEXT,
+                text TEXT,
+                status TEXT NOT NULL CHECK (status IN ('held', 'queued', 'taken', 'done', 'failed', 'rejected')),
+                hold_reason TEXT,
+                result TEXT,
+                idempotency_key TEXT NOT NULL,
+                seen_by_requester INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                taken_at TEXT,
+                finished_at TEXT,
+                delivery_attempt_id INTEGER,
+                overdue_told INTEGER NOT NULL DEFAULT 0,
+                progress TEXT,
+                progress_at TEXT,
+                progress_seen INTEGER NOT NULL DEFAULT 1,
+                UNIQUE (requester_session_id, idempotency_key)
+            );
+            CREATE INDEX bot_requests_by_host ON bot_requests (host_session_id, status, created_at);
+            CREATE INDEX bot_requests_by_requester ON bot_requests (requester_session_id, created_at);
+        )sql");
+        database.execute(
+            "INSERT INTO bot_requests (request_id, project_id, requester_session_id, host_session_id, action, text, "
+            "status, idempotency_key, created_at) VALUES (?, 'prj_default', ?, ?, 'ask', 'legacy text', 'queued', "
+            "'legacy-key', '2026-12-19T00:00:00.000Z')",
+            request_id, requester.session_id, host.session_id);
+        before_withdrawal_migration = database.schema_version() - 1;
+        database.execute("PRAGMA user_version = " + std::to_string(before_withdrawal_migration));
+    }
+    acm::Database reopened{store.path()};
+    REQUIRE(reopened.schema_version() > before_withdrawal_migration);
+    acm::Statement row = reopened.query(
+        "SELECT request_id, text, status, requester_session_id, host_session_id FROM bot_requests WHERE request_id = ?",
+        request_id);
+    REQUIRE(row.step());
+    REQUIRE(row.text(0) == request_id);
+    REQUIRE(row.text(1) == "legacy text");
+    REQUIRE(row.text(2) == "queued");
+}

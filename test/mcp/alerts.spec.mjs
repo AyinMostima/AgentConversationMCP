@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
-import { findProblems } from '../../src/mcp/alerts.mjs';
+import { findCodeProblems, findProblems } from '../../src/mcp/alerts.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
 const runId = randomBytes(4).toString('hex');
@@ -130,6 +130,22 @@ describe('alerts', { concurrency: false }, () => {
     assert.equal(quotaAlert[0].key, `client-quota:codex:${future}`);
     assert.match(quotaAlert[0].text, /usage limit exceeded/);
     assert.deepEqual(keys(view({ client_limits: { codex: { until: past, detail: 'expired' } } })), []);
+  });
+
+  it('finds code source problems: token rejected or expiring, a source down, a required source bypassed', () => {
+    const now = Date.parse('2026-12-19T12:00:00Z');
+    assert.deepEqual(findCodeProblems(undefined, now), []);
+    assert.deepEqual(findCodeProblems({ token: { state: 'ok' }, health: { failing: [], refused: [] } }, now), []);
+    const found = findCodeProblems({
+      token: { state: 'ok', expiring: true, expires_at: '2026-12-22T00:00:00.000Z' },
+      health: {
+        failing: [{ source: 'core', since: '2026-12-19T11:00:00Z', detail: 'Repository not found' }, { source: 'fresh', since: '2026-12-19T11:58:00Z', detail: 'x' }],
+        refused: [{ at: '2026-12-19T11:59:00Z', scope: 'proj_a', used: 'tools', required: 'core' }],
+      },
+    }, now);
+    assert.deepEqual(found.map((problem) => problem.key), ['github-token-expiring:2026-12-22T00:00:00.000Z', 'code-source-down:core', 'code-source-refused:2026-12-19T11:59:00Z:proj_a']);
+    assert.ok(found.every((problem) => problem.lobby === true));
+    assert.equal(findCodeProblems({ token: { state: 'invalid' } }, now)[0].key, 'github-token-invalid');
   });
 
   it('announces a refused trigger once, and only logs it when notifications are off', async () => {

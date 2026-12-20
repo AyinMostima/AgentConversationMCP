@@ -10,6 +10,11 @@
 //     nothing is set up to trigger it;
 //   - handing an urgent message to a client's own command failed.
 //
+// Code sources (see findCodeProblems) are announced in the lobby as well, since the sessions
+// act on them: the shared GitHub token rejected or about to expire, a source that could not be
+// fetched for SOURCE_DOWN_MS, an attempt to take a project's code from another source than
+// its required one.
+//
 // A signal that the network swallowed is not a problem yet: it is retried by
 // itself (see src/core/wake.hpp), so it is announced only when nothing has got
 // through for LOST_FOR_MS. A refusal by the other side is announced at once.
@@ -28,6 +33,30 @@ const LOST_FOR_MS = 5 * 60 * 1000;
 const SILENT_AFTER_MS = 3 * 60 * 1000;
 const UNATTENDED_AFTER_MS = 5 * 60 * 1000;
 const LISTENING_MS = 2 * 60 * 1000;
+const SOURCE_DOWN_MS = 10 * 60 * 1000;
+
+/**
+ * Problems with code sources, from the GitHub token's state and the sources' health
+ * (code-versions health()). Each carries lobby: true.
+ */
+export function findCodeProblems({ token, health } = {}, now = Date.now()) {
+  const problems = [];
+  if (token?.state === 'invalid') {
+    problems.push({ key: 'github-token-invalid', lobby: true, title: 'AGORA: GitHub token rejected', text: 'GitHub no longer accepts the shared token; fetching falls back to this machine\'s login and VMs get none. Replace it in Settings > Code sources.' });
+  }
+  if (token?.state === 'ok' && token.expiring && token.expires_at) {
+    problems.push({ key: `github-token-expiring:${token.expires_at}`, lobby: true, title: 'AGORA: GitHub token expires soon', text: `The shared token expires ${token.expires_at.slice(0, 10)}. Replace it in Settings > Code sources before then.` });
+  }
+  for (const down of health?.failing ?? []) {
+    if (now - Date.parse(down.since) > SOURCE_DOWN_MS) {
+      problems.push({ key: `code-source-down:${down.source}`, lobby: true, title: `AGORA: code source ${down.source} cannot be fetched`, text: `Since ${down.since}: ${String(down.detail).slice(0, 160)}. Runs that need it cannot resolve a commit.` });
+    }
+  }
+  for (const refusal of health?.refused ?? []) {
+    problems.push({ key: `code-source-refused:${refusal.at}:${refusal.scope}`, lobby: true, title: `AGORA: ${refusal.scope} must use ${refusal.required}`, text: `A session tried to take compute code for ${refusal.scope} from ${refusal.used} at ${refusal.at}; it was refused. Use code_version resolve with the project's scope.` });
+  }
+  return problems;
+}
 
 /** The status code of a refusal, or undefined when the signal never got an answer. */
 const statusOf = (detail) => /^HTTP (\d+)/.exec(detail ?? '')?.[1];
@@ -133,7 +162,7 @@ export function systemNotification({ title, text }) {
  * (JSON array, e.g. ["node","stand-in.mjs"]) replaces the system notification;
  * title and text are appended as two arguments. Returns a function that stops it.
  */
-export function startAlerts({ coreUrl, adminToken, dataDir, intervalMs = 30000, say, env = process.env }) {
+export function startAlerts({ coreUrl, adminToken, dataDir, intervalMs = 30000, say, env = process.env, codeState = () => undefined }) {
   const announced = new Map();
   let busy = false;
   const standIn = env.ACM_ALERT_COMMAND ? JSON.parse(env.ACM_ALERT_COMMAND) : undefined;
@@ -157,7 +186,14 @@ export function startAlerts({ coreUrl, adminToken, dataDir, intervalMs = 30000, 
       if (!envelope.ok) {
         return;
       }
-      const problems = findProblems(envelope.result);
+      let code;
+      try {
+        code = codeState();
+      } catch {
+        code = undefined;
+      }
+      const problems = [...findProblems(envelope.result), ...findCodeProblems(code)];
+      const lobby = (envelope.result.conversations ?? []).find((entry) => entry.kind === 'lobby')?.conversation_id;
       const present = new Set(problems.map((problem) => problem.key));
       for (const key of [...announced.keys()]) {
         if (!present.has(key)) {
@@ -177,6 +213,15 @@ export function startAlerts({ coreUrl, adminToken, dataDir, intervalMs = 30000, 
           // The log is a convenience.
         }
         say(`alert: ${problem.key}`);
+        if (problem.lobby && lobby !== undefined) {
+          // The sessions act on these: said once in the lobby, the same as the notification.
+          await fetch(`${coreUrl}/api/v1/conversations/${encodeURIComponent(lobby)}/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
+            body: JSON.stringify({ body: `[AGORA] ${problem.title.replace(/^AGORA: /, '')}. ${problem.text}`.slice(0, 1000), idempotency_key: `alert-${problem.key}-${announced.get(problem.key)}`.slice(0, 128) }),
+            signal: AbortSignal.timeout(10_000),
+          }).catch(() => undefined);
+        }
         if (envelope.result.settings.alerts_enabled !== false) {
           notify(problem);
         }

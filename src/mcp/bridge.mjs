@@ -63,6 +63,70 @@ function grandparentName() {
   }
 }
 
+/** Reads the process names above this command in one bounded system query. */
+function processAncestry(env = process.env) {
+  // Tests inject names without depending on the machine running them. This is deliberately
+  // a test-prefixed variable, so it is not a normal host-selection mechanism.
+  if (env.ACM_TEST_PROCESS_ANCESTRY !== undefined) {
+    try {
+      const parsed = JSON.parse(env.ACM_TEST_PROCESS_ANCESTRY);
+      if (Array.isArray(parsed)) {
+        return parsed.map((name) => String(name));
+      }
+    } catch {
+      return env.ACM_TEST_PROCESS_ANCESTRY.split(/[;,\n]/).map((name) => name.trim()).filter(Boolean);
+    }
+  }
+  try {
+    if (process.platform === 'win32') {
+      // One process query, walked in memory: a query per ancestor took longer than the timeout.
+      const script = `$all = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name; $by = @{}; foreach ($p in $all) { $by[[int]$p.ProcessId] = $p }; $current = ${process.pid}; $names = @(); while ($current -and $by.ContainsKey([int]$current) -and $names.Count -lt 64) { $p = $by[[int]$current]; $names += $p.Name; $current = $p.ParentProcessId }; $names -join "\n"`;
+      const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 8000, windowsHide: true });
+      return output.split(/\r?\n/).map((name) => name.trim()).filter(Boolean);
+    }
+    const output = execFileSync('ps', ['-eo', 'pid=,ppid=,comm='], { encoding: 'utf8', timeout: 4000 });
+    const rows = new Map();
+    for (const line of output.split(/\r?\n/)) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+      if (match) rows.set(Number(match[1]), { parent: Number(match[2]), name: match[3] });
+    }
+    const names = [];
+    for (let pid = process.pid; pid && rows.has(pid); pid = rows.get(pid).parent) names.push(rows.get(pid).name);
+    return names;
+  } catch {
+    // An unreadable ancestry must not stop Grok Bot from working.
+    return undefined;
+  }
+}
+
+const OTHER_AI_ANCESTRY = /^(?:claude(?:[ ._-].*)?|codex(?:[ ._-].*)?|chatgpt(?:[ ._-].*)?|antigravity(?:[ ._-].*)?|cursor(?:[ ._-].*)?|grok)(?:\.exe)?$/i;
+
+/** Returns a refusal for a Grok host command started inside another AI client. */
+export function hostCommandRefusal(client, operation, env = process.env, ancestryReader = () => processAncestry(env)) {
+  if (client !== 'grok' || !['listen', 'respond', 'bot_pull', 'bot_respond'].includes(operation)) {
+    return undefined;
+  }
+  let ancestry;
+  try {
+    ancestry = ancestryReader();
+  } catch {
+    // An unreadable ancestry must not stop Grok Bot from working.
+    return undefined;
+  }
+  if (!Array.isArray(ancestry)) {
+    return undefined;
+  }
+  const foreign = ancestry.find((name) => OTHER_AI_ANCESTRY.test(String(name).trim()));
+  if (foreign === undefined) {
+    return undefined;
+  }
+  return {
+    code: 'NOT_THE_HOST',
+    message: 'you are not the bot host; to give up your own request use bot_requests withdraw; to reach the host send it a message',
+    details: { operation, ancestor: foreign },
+  };
+}
+
 /**
  * The client this bridge really serves, when the application that started it is not the one
  * its entry names, or undefined when the entry is right. Grok Build and Cursor start the
@@ -135,6 +199,7 @@ export function takeBridgeOptions(argv) {
   return {
     autostart,
     dataDir,
+    configuredClient: configured,
     client,
     mcpPort: option('--mcp-port', '8765'),
     corePort: option('--core-port', '8766'),
@@ -188,7 +253,7 @@ function launchService(args, logFile) {
  * carries a protocol or a result.
  */
 export function createBridge(options, say) {
-  const { autostart, dataDir, client, mcpPort, corePort, label, project, identityFile, relays = false } = options;
+  const { autostart, dataDir, client, configuredClient = client, mcpPort, corePort, label, project, identityFile, relays = false } = options;
   const coreUrl = `http://${HOST}:${corePort}`;
   const mcpUrl = `http://${HOST}:${mcpPort}/mcp`;
   const callCore = createCoreClient(coreUrl, { gateway: `http://${HOST}:${mcpPort}` });
@@ -198,6 +263,20 @@ export function createBridge(options, say) {
   const ownConversation = process.env.ACM_CLIENT_SESSION ?? (client === 'claude' ? process.env.CLAUDE_CODE_SESSION_ID : client === 'grok-build' ? process.env.GROK_SESSION_ID : undefined);
   // What the client was last given: how many tools, of which contract version.
   let reported = { tools: TOOLS.length, contract: TOOL_CONTRACT };
+  let hostGuardChecked = false;
+  let hostGuardRefusal;
+
+  /** Checks a host-only operation once for this command process. */
+  function hostRefusal(operation) {
+    if (!['listen', 'respond', 'bot_pull', 'bot_respond'].includes(operation)) {
+      return undefined;
+    }
+    if (!hostGuardChecked) {
+      hostGuardChecked = true;
+      hostGuardRefusal = hostCommandRefusal(configuredClient, operation);
+    }
+    return hostGuardRefusal;
+  }
 
   /**
    * The credential this application generated for itself, kept across restarts
@@ -316,6 +395,10 @@ export function createBridge(options, say) {
 
   /** One agent command; resolves to a control-service envelope. */
   async function invoke(tool, args, meta) {
+    const refusal = hostRefusal(tool);
+    if (refusal !== undefined) {
+      return { ok: false, error: refusal };
+    }
     const origin = { client, clientSession: conversationOf(meta, ownConversation) };
     if (!enrolled) {
       // Registration did not succeed at startup (service down, or revoked): try
@@ -421,5 +504,5 @@ export function createBridge(options, say) {
     await enroll();
   }
 
-  return { client, coreUrl, start, invoke, relay, served };
+  return { client, coreUrl, start, invoke, relay, served, hostRefusal };
 }

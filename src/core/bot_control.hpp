@@ -13,8 +13,8 @@
 // A request whose wording asks for a bot to be deleted or removed anyway is
 // not delivered: it is held until the operator releases or rejects it.
 //
-// Lifecycle: held -> queued | rejected      (operator decision)
-//            queued -> taken -> done | failed
+// Lifecycle: held -> queued | rejected | withdrawn (operator or requester)
+//            queued -> taken -> done | failed | withdrawn
 #pragma once
 
 #include "common.hpp"
@@ -35,10 +35,20 @@ public:
     static constexpr std::size_t kNewsTotalBytes = 24000;
     static constexpr std::size_t kNewsLeastBytes = 1000;
     static constexpr std::size_t kNewsAskedBytes = 200;
+    // A request taken this long ago without a result is overdue: its requester is told once,
+    // and the host is reminded of it (see Wake).
+    static constexpr std::int64_t kOverdueSeconds = 2 * 3600;
+    // A shortened request id is taken when it is at least this long ("brq_" and 8 more) and
+    // only one request of the host starts with it.
+    static constexpr std::size_t kShortIdLeast = 12;
+    // What one progress report keeps, and of it what a check-in hands the requester.
+    static constexpr std::size_t kMaxProgressBytes = 4000;
+    static constexpr std::size_t kNewsProgressBytes = 1000;
     BotControl(Database& database, EventLog& events, Clock clock)
         : database_(database), events_(events), clock_(std::move(clock)) {}
 
-    // Requester: {action, bot?, text?, host_session_id?, idempotency_key}.
+    // Requester: {action, bot?, text?, host_session_id?, idempotency_key}, or
+    // {withdraw, reason?} to withdraw one of its own open requests.
     // Without host_session_id the request goes to the one session of the project
     // that serves bot requests. Unknown actions fail ACTION_NOT_ALLOWED; the
     // session-wide rate limit applies; a repeated idempotency_key returns the
@@ -53,11 +63,16 @@ public:
     // Calling it is what marks a session as serving bot requests.
     json pull(const Session& session, const json& args);
 
-    // Host: report the outcome of a request it took. {request_id, ok?, result}
+    // Host: report the outcome of a request it took. {request_id, ok?, result, final?}
+    // final false reports progress instead: the request stays open, its requester gets the
+    // text with its next check-in, and the request is not overdue for a while.
+    // request_id may be shortened (as people write them) when only one of its requests starts with it;
+    // one that matches none says which are open.
     json respond(const Session& session, const json& args);
 
     // For check-in: results that finished since the requester last looked (each
-    // is handed out once), and how many requests wait for the caller as host.
+    // is handed out once), requests the host took long ago and has not answered
+    // (each told once), and how many requests wait for the caller as host.
     json news(const Session& session);
 
     // Operator: held requests first, then the most recent others.
@@ -65,6 +80,9 @@ public:
 
     // Operator: release a held request to the host, or reject it. Idempotent.
     json decide(std::string_view request_id, bool approve);
+
+    // Operator: withdraw an open request. Idempotent for already withdrawn rows.
+    json operator_withdraw(std::string_view request_id, std::string_view reason = {});
 
 private:
     json row(std::string_view request_id);

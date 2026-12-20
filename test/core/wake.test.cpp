@@ -641,3 +641,30 @@ TEST_CASE("the operator's urgent call to everybody wakes a session at once", "[w
     REQUIRE(due.size() == 1);
     REQUIRE(due.at(0).at("body").at("urgent_messages") == 1);
 }
+
+TEST_CASE("a request taken long ago without a result or progress is reminded of", "[wake][overdue]") {
+    Fixture f;
+    f.wake.set(f.grok.session_id, {{"url", kUrl}, {"key", kKey}});
+    f.queue_work();
+    f.accept(f.signals());
+    const std::string id = f.bots.pull(f.grok, json::object()).at("requests").at(0).at("request_id");
+    // Taken: nothing to say for a while.
+    f.pass(acm::BotControl::kOverdueSeconds - 60);
+    REQUIRE(f.signals().empty());
+    f.pass(acm::WakeHooks::kOwedSlowRepeatSeconds + 120);
+    json due = f.signals();
+    REQUIRE(due.size() == 1);
+    REQUIRE(due.at(0).at("body").at("overdue_requests") == 1);
+    REQUIRE_FALSE(due.at(0).at("body").contains("owed_replies"));
+    f.accept(due);
+    // Progress puts it back on time: no reminder until it is overdue again.
+    f.bots.respond(f.grok, {{"request_id", id}, {"final", false}, {"result", "half of it"}});
+    f.pass(acm::BotControl::kOverdueSeconds - 120);
+    REQUIRE(f.signals().empty());
+    // The result settles it.
+    f.bots.respond(f.grok, {{"request_id", id}, {"result", "all of it"}});
+    f.pass(acm::WakeHooks::kOwedRareRepeatSeconds + 60);
+    for (const auto& signal : f.signals()) {
+        REQUIRE_FALSE(signal.at("body").contains("overdue_requests"));
+    }
+}

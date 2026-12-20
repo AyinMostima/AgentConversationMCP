@@ -73,7 +73,7 @@ public:
     // Version of the tool contract: raised whenever a tool is added or removed or
     // the parameters of one change. Must equal TOOL_CONTRACT in src/mcp/tools.mjs;
     // a bridge that reports another number was started before the change.
-    static constexpr int kToolContract = 15;
+    static constexpr int kToolContract = 21;
     // How many requests that wait for a result are counted for one session in the operator's
     // overview, and how many of the oldest are listed there.
     static constexpr std::int64_t kOwedCounted = 50;
@@ -155,17 +155,28 @@ private:
     // computer, and who is it. {tool, changes?, detail?}; a change is written to the event
     // log. Answers {session_id, label, window, conversation_id} (where it is written to).
     json colab_use(const Session& session, const Window* window, const json& args);
+    // Gateway, with a session's own credential: may this session operate Thunder Compute.
+    json thunder_use(const Session& session, const Window* window, const json& args);
     // Gateway: how Colab stands (app, units, accounts, runtimes, jobs), kept in memory for
     // kColabSeconds and bounded in size whatever is handed in.
     json colab_state(const json& args);
+    // Gateway: the compact Thunder Compute state, kept in memory for 300 seconds.
+    json thunder_state(const json& args);
+    // Whether the multi-account tool read quota left on an account after `said_at`, when its
+    // client said the quota was used up: a sound reading that comes later wins.
+    bool overtaken(std::string_view app, std::string_view pool, std::string_view said_at);
     // What the load says about Colab: null while nothing recent is known or the app is not
     // installed. Sessions get the short form (no list of runtimes).
     json colab_view(bool everything);
+    // What the load says about Thunder Compute. Sessions get the short form.
+    json thunder_view(bool everything);
     /// Sessions that owe results and have open requests: [{session_id, count, more,
     /// oldest_at, requests: [...oldest first, Messages::owed_by]}].
     json owed_results();
     static constexpr std::int64_t kColabSeconds = 300;
     static constexpr std::size_t kMaxColabBytes = 32 * 1024;
+    static constexpr std::int64_t kThunderSeconds = 300;
+    static constexpr std::size_t kMaxThunderBytes = 16 * 1024;
     // Remote access to the console through a tunnel: the operator's settings and
     // the state the gateway last reported. Never contains the tunnel credential.
     json remote_view();
@@ -196,7 +207,11 @@ private:
     json load_;
     json colab_;
     TimePoint colab_at_{};
+    json thunder_;
+    TimePoint thunder_at_{};
     TimePoint load_at_{};
+    // Folders deleted in the multi-account tool that no task runs in any more: forgotten after the look that found them.
+    std::vector<std::pair<std::string, std::string>> forget_dropped_;
     Clock clock_;
 };
 

@@ -4,7 +4,7 @@
 // heard from and what went wrong lately. Read again every few seconds while the
 // page is in view.
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import type { AccountPoolChange, ColabAccount as ColabAccountState, ColabJob, ColabRuntime, ColabState, RunningLoad, RunningPool, RunningProcess, RunningSession, RunningView as Running, ToolAccount } from './api';
+import type { AccountPoolChange, AccountsChecked, RunningLoad, RunningPool, RunningProcess, RunningSession, RunningView as Running, ToolAccount } from './api';
 import { ConfirmDialog, useConsole } from './App';
 import { ActionButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, formatFullTime, formatTime, useBusy } from './format';
 import { useI18n, type Messages } from './i18n';
@@ -595,6 +595,8 @@ function AccountState({ account, full }: { account: RunningPool; full: boolean }
   const { t } = useI18n();
   const over = account.limit !== null && (account.account_tasks ?? account.tasks) > account.limit;
   return account.dropped ? <span className="run-account-quota" title={t.running.droppedTitle}><Pill tone="warn">{t.running.droppedTag}</Pill></span>
+    : account.quota_problem !== undefined && account.quota === undefined && account.balance === undefined
+      ? <span className="run-account-quota" title={t.running.quotaProblemTitle(account.quota_problem.read_at ? formatFullTime(account.quota_problem.read_at, t.dateLocale) : '')}><Pill tone="warn">{account.quota_problem.reason === 'failed' ? t.running.quotaFailed : t.running.quotaStale}</Pill></span>
     : account.out_of_quota_until !== undefined ? <Pill tone="danger">{t.running.accountOutUntil(formatTime(account.out_of_quota_until, t.dateLocale))}</Pill>
     : account.resting_until !== undefined ? <Pill tone="warn">{t.running.accountResting(formatTime(account.resting_until, t.dateLocale))}</Pill>
     : account.out_of_balance ? <span className="run-account-quota" title={t.running.balanceEmptyTitle}><Pill tone="danger">{t.running.balanceEmpty}</Pill><QuotaLeft account={account} /></span>
@@ -777,197 +779,18 @@ function SpareRow({ app, account, onChanged }: { app: string; account: ToolAccou
   );
 }
 
-/** How an account's balance went, as a small line: [unix seconds, units] points, oldest first. */
-function Trend({ points, label }: { points: [number, number][]; label: string }) {
-  const width = 88;
-  const height = 22;
-  const values = points.map((point) => point[1]);
-  const low = Math.min(...values);
-  const high = Math.max(...values);
-  const from = points[0][0];
-  const span = Math.max(1, points[points.length - 1][0] - from);
-  const path = points
-    .map(([at, value], index) => `${index === 0 ? 'M' : 'L'}${(((at - from) / span) * (width - 2) + 1).toFixed(1)} ${(high === low ? height / 2 : height - 2 - ((value - low) / (high - low)) * (height - 4)).toFixed(1)}`)
-    .join(' ');
-  return (
-    <svg className="run-colab-trend" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={label}>
-      <title>{label}</title>
-      <path d={path} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-/** One account of Colab: what it has and spends in one line; its runtimes behind "...". */
-function ColabAccount({ account, runtimes }: { account: ColabAccountState; runtimes: ColabRuntime[] }) {
+/** The accounts tasks run under: what is in force for each, and what is written down about how it is started. */
+function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => void }) {
+  const { api, run, data } = useConsole();
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const count = account.runtimes ?? runtimes.length;
-  const kinds = new Map<string, number>();
-  for (const runtime of runtimes) {
-    kinds.set(runtime.hardware, (kinds.get(runtime.hardware) ?? 0) + 1);
-  }
-  const hardware = [...kinds].sort((left, right) => right[1] - left[1]).map(([kind, times]) => (times > 1 ? t.running.colabTimes(kind, times) : kind)).join(' · ');
-  const trend = account.trend !== undefined && account.trend.length > 1 ? account.trend : undefined;
-  const spent = account.spent !== undefined && account.spent.units !== null && account.spent.hours !== null ? { units: account.spent.units, hours: account.spent.hours } : undefined;
-  const now = Date.now();
-  return (
-    <li className={`run-account ${open ? 'is-open' : ''}`}>
-      <div className="run-colab-line">
-        <span className="run-account-name">
-          <span className="tag">Colab</span>
-          <strong>{account.account}</strong>
-          {account.active && <span className="muted small run-account-plan">{t.running.colabActive}</span>}
-        </span>
-        <span className="run-colab-trend-cell">{trend !== undefined && <Trend points={trend} label={t.running.colabTrendAria((trend[trend.length - 1][0] - trend[0][0]) / 3600, trend[0][1], trend[trend.length - 1][1])} />}</span>
-        <span className="small run-colab-rate">{account.per_hour !== null && account.per_hour > 0 ? t.running.colabRate(account.per_hour, account.hours_left ?? null) : <span className="muted">{t.running.colabIdle}</span>}</span>
-        <span className="small run-colab-count" title={hardware}>
-          {count > 0 ? t.running.colabRuntimes(count) : <span className="muted">{t.running.colabNoRuntimes}</span>}
-          {hardware !== '' && <span className="muted mono"> · {hardware}</span>}
-        </span>
-        <span className="run-account-state">{account.balance !== null && <Pill tone={account.balance <= 0 ? 'danger' : account.balance < 20 ? 'warn' : 'muted'}>{t.running.colabUnitsOf(account.balance)}</Pill>}</span>
-        {runtimes.length > 0 || spent !== undefined ? <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.colabRuntimesAria(account.account)} /> : <span />}
-      </div>
-      {open && (
-        <ul className="run-colab-runtimes">
-          {spent !== undefined && <li className="muted small">{t.running.colabSpent(spent.units, spent.hours)}</li>}
-          {runtimes.map((runtime) => (
-            <li key={runtime.endpoint}>
-              <span className="tag">{runtime.hardware}{runtime.high_mem ? '+' : ''}</span>
-              <span className="mono run-colab-name" title={runtime.endpoint}>{runtime.name}</span>
-              <span className="muted small run-colab-facts">
-                {[
-                  runtime.region,
-                  runtime.started_at !== null ? t.running.colabUp(t.running.duration(Math.max(0, Math.round((now - Date.parse(runtime.started_at)) / 1000)))) : null,
-                  runtime.per_hour !== null ? t.running.colabPerHour(runtime.per_hour) : null,
-                  runtime.spent !== undefined && runtime.spent !== null ? t.running.colabUsed(runtime.spent) : null,
-                  runtime.auto_stop_at !== null ? t.running.colabAutoStop(formatTime(runtime.auto_stop_at, t.dateLocale)) : t.running.colabNoAutoStop,
-                  runtime.managed ? t.running.colabManaged : null,
-                  runtime.forwards > 0 ? t.running.colabForwards(runtime.forwards) : null,
-                ].filter((part) => part !== null).join(' · ')}
-              </span>
-            </li>
-          ))}
-          {count > runtimes.length && <li className="muted small">{t.running.colabMore(count - runtimes.length)}</li>}
-        </ul>
-      )}
-    </li>
-  );
-}
-
-/** Google Colab on this computer, to manage by: totals, accounts, standing work, and who operated it lately. */
-function Colab({ colab, onChanged }: { colab: ColabState; onChanged: () => void }) {
-  const { api, data, run } = useConsole();
-  const { t } = useI18n();
-  const [showRecent, setShowRecent] = useState(false);
-  // Asked first: whoever started the job counts on it going on.
-  const [stopping, setStopping] = useState<ColabJob | null>(null);
+  const [adding, setAdding] = useState(false);
+  // What the last "refresh & check" found: shown until the page is left.
+  const [checked, setChecked] = useState<AccountsChecked | null>(null);
   const mcpUrl = data.service.mcp_url;
   // The gateway is on another port: reachable from the machine the service runs on only.
   const local = mcpUrl !== undefined && ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
-  const state = colab.app.running !== true ? { tone: 'warn', text: t.running.colabNotRunning }
-    : colab.app.control !== 'on' ? { tone: 'warn', text: t.running.colabControlOff }
-    // Read-only is what the app said; where it could not tell yet, the next reading does.
-    : colab.app.changes === 'off' ? { tone: 'muted', text: t.running.colabChangesOff }
-    : { tone: 'ok', text: t.running.colabReady };
-  const jobs = colab.jobs ?? [];
-  const accounts = colab.accounts ?? [];
-  const runtimes = colab.runtimes ?? [];
-  const recent = [...(colab.recent ?? [])].reverse();
-  const going = (job: ColabJob) => job.state === 'waiting' || job.state === 'trying';
-  const kinds = new Map<string, number>();
-  for (const runtime of runtimes) {
-    kinds.set(runtime.hardware, (kinds.get(runtime.hardware) ?? 0) + 1);
-  }
-  const hardware = [...kinds].sort((left, right) => right[1] - left[1]).map(([kind, times]) => (times > 1 ? t.running.colabTimes(kind, times) : kind)).join(' · ');
-  // What all accounts spent over the time the app has readings of (the longest of them).
-  const spends = accounts.flatMap((account) => (account.spent !== undefined && account.spent.units !== null && account.spent.hours !== null ? [{ units: account.spent.units, hours: account.spent.hours }] : []));
-  const spentHours = Math.max(0, ...spends.map((spend) => spend.hours));
-  const units = colab.units;
-  return (
-    <section className="run-section">
-      <div className="run-section-head">
-        <h2>{t.running.colabTitle}</h2>
-        <div className="run-accounts-tools">
-          <Pill tone={state.tone}>{state.text}</Pill>
-          {local && colab.app.running !== true && <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.colabPlayground(mcpUrl, true), t.running.colabOpened).then(onChanged)}>{t.running.colabOpen}</ActionButton>}
-          <span className="run-switch">
-            {t.running.colabSessions}
-            <Switch checked={colab.sessions_may_use} label={t.running.colabSessions} onChange={(next) => run(() => api.setColabSessions(next), next ? t.running.colabSessionsOn : t.running.colabSessionsOff).then(onChanged)} />
-          </span>
-        </div>
-      </div>
-      {units !== undefined && units.balance !== null && (
-        <dl className="run-colab-stats">
-          <div><dt>{t.running.colabBalance}</dt><dd>{units.balance.toFixed(1)} <span className="muted small">{t.running.colabUnit}</span></dd></div>
-          <div><dt>{t.running.colabBurn}</dt><dd>{units.per_hour !== null ? units.per_hour.toFixed(1) : '-'}</dd></div>
-          <div><dt>{t.running.colabLeft}</dt><dd>{units.hours_left !== null ? t.running.colabHours(units.hours_left) : '-'}</dd></div>
-          <div><dt>{t.running.colabCount}</dt><dd>{colab.runtimes_total ?? runtimes.length}{hardware !== '' && <span className="muted small mono" title={hardware}> {hardware}</span>}</dd></div>
-          {spends.length > 0 && spentHours > 0 && <div><dt>{t.running.colabSpentLabel(spentHours)}</dt><dd>{spends.reduce((sum, spend) => sum + spend.units, 0).toFixed(1)}</dd></div>}
-        </dl>
-      )}
-      {accounts.length > 0 && (
-        <div className="run-card">
-          <ul className="run-accounts">
-            {accounts.map((account) => <ColabAccount key={account.id} account={account} runtimes={runtimes.filter((runtime) => runtime.account === account.id)} />)}
-          </ul>
-        </div>
-      )}
-      {jobs.length > 0 && (
-        <ul className="run-colab-jobs" aria-label={t.running.colabJobs}>
-          {jobs.map((job) => (
-            <li key={job.id} className={going(job) ? '' : 'is-over'} title={job.last?.note ?? job.last?.code}>
-              <strong>{job.kind === 'grab' ? t.running.colabGrab((job.hardware ?? []).join(' / '), job.name ?? '') : job.kind === 'auth' ? t.running.colabAuth(job.what ?? '', job.runtime ?? '', job.mode) : t.running.colabKeep(job.runtime ?? '')}</strong>
-              <span className="muted small run-colab-facts">
-                {job.kind === 'auth' ? t.running.colabAuthBy(job.by ?? '-', formatTime(job.started_at, t.dateLocale)) : t.running.colabJobBy(job.by ?? '-', job.attempts, formatTime(job.until, t.dateLocale))}
-                {(going(job) || job.kind === 'auth') && job.last !== undefined ? ` · ${job.last.code}` : ''}
-              </span>
-              <Pill tone={job.state === 'got' ? 'ok' : going(job) ? 'muted' : job.state === 'failed' || job.state === 'ended' || job.state === 'needs_user' ? 'danger' : 'warn'}>
-                {(job.kind === 'auth' ? t.running.colabAuthState[job.state] : undefined) ?? t.running.colabJobState[job.state] ?? job.state}
-              </Pill>
-              {going(job) && local ? <ActionButton className="btn btn-quiet btn-sm" onAction={() => setStopping(job)}>{t.running.colabJobStop}</ActionButton> : <span />}
-            </li>
-          ))}
-        </ul>
-      )}
-      {recent.length > 0 && (
-        <div className="run-colab-recent">
-          <div className="run-colab-recent-head">
-            <span className="muted small">{t.running.colabRecent(recent.length)}</span>
-            <MoreButton open={showRecent} onToggle={() => setShowRecent((value) => !value)} label={t.running.colabRecentAria} />
-          </div>
-          {showRecent && (
-            <ul>
-              {recent.map((entry, index) => (
-                <li key={`${entry.at}-${index}`}>
-                  <span className="muted small">{formatTime(entry.at, t.dateLocale)}</span>
-                  <span className="mono small">{entry.tool.replace(/^colab_call:/, '').replace(':', ' ')}</span>
-                  <span className="muted small run-colab-facts">{[entry.by, entry.detail].filter((part) => part !== undefined && part !== '').join(' · ')}</span>
-                  {entry.ok ? <span /> : <Pill tone="danger">{entry.code ?? t.running.colabRefused}</Pill>}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-      <p className="muted small run-note">{colab.app.next_step ?? t.running.colabHint}</p>
-      {stopping !== null && mcpUrl !== undefined && (
-        <ConfirmDialog
-          title={t.running.colabJobStopTitle}
-          message={stopping.kind === 'grab' ? t.running.colabJobStopGrab((stopping.hardware ?? []).join(' / ')) : stopping.kind === 'auth' ? t.running.colabJobStopAuth(stopping.runtime ?? '') : t.running.colabJobStopKeep(stopping.runtime ?? '')}
-          confirmLabel={t.running.colabJobStop}
-          onClose={() => setStopping(null)}
-          onConfirm={() => run(() => api.stopColabJob(mcpUrl, stopping.id), t.running.colabJobStopped).then(onChanged)}
-        />
-      )}
-    </section>
-  );
-}
-
-/** The accounts tasks run under: what is in force for each, and what is written down about how it is started. */
-function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => void }) {
-  const { api, run } = useConsole();
-  const { t } = useI18n();
-  const [adding, setAdding] = useState(false);
+  const tested = checked?.checked.filter((entry) => !entry.untested) ?? [];
+  const bad = tested.filter((entry) => !entry.ok);
   const [restoring, setRestoring] = useState(false);
   // One row per account: folders that run under the same account are one, the usual account of each application first.
   const everything: Account[][] = load.applications.map((entry) => entry.pools.map((pool) => ({ ...pool, app: entry.app, tool: entry.tool_accounts, main: entry.main_account ?? null, next: load.start_with !== undefined ? load.start_with !== null && load.start_with.app === entry.app && load.start_with.pool === pool.pool : entry.start_under === pool.pool, order: entry.start_order?.map((name) => { const found = entry.pools.find((other) => other.pool === name); return found === undefined ? name : accountName(found, t); }) })));
@@ -1008,6 +831,20 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
       <div className="run-section-head">
         <h2>{t.running.accountsTitle} <span className="muted small">{listed}</span></h2>
         <div className="run-accounts-tools">
+          {local && load.link !== undefined && load.link !== null && (
+            <ActionButton
+              className="btn btn-quiet btn-sm"
+              title={t.running.accountsRefreshTitle}
+              onAction={() => mcpUrl !== undefined && run(() => api.refreshAccounts(mcpUrl), undefined).then((result) => {
+                if (result) {
+                  setChecked(result);
+                }
+                onChanged();
+              })}
+            >
+              {t.running.accountsRefresh}
+            </ActionButton>
+          )}
           {load.accounts_adjusted && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setRestoring(true)}>{t.running.accountsRestore}</button>}
           {restoring && (
             <ConfirmDialog
@@ -1066,6 +903,12 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
         </div>
       )}
       </div>
+      {checked !== null && (
+        <p className={`small run-note ${bad.length > 0 ? 'run-link-problem' : 'muted'}`}>
+          {t.running.accountsRefreshed(tested.length - bad.length, bad.length)}
+          {bad.length > 0 && ` · ${t.running.accountsRefreshBad(bad.map((entry) => entry.account).join('、'))}`}
+        </p>
+      )}
       <p className="muted small run-note">
         {t.running.accountsHint}
         {load.link && (load.link.problem !== null
@@ -1373,7 +1216,6 @@ export function RunningView() {
 
         <Accounts load={view.load} onChanged={() => setAsked((value) => value + 1)} />
 
-        {view.load.colab !== undefined && <Colab colab={view.load.colab} onChanged={() => setAsked((value) => value + 1)} />}
 
         <section className="run-section">
           <div className="run-section-head">

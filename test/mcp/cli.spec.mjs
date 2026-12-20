@@ -28,11 +28,18 @@ let instance;
 let claude;
 const sessions = {};
 
-/** Runs the command line as one client; resolves to {code, document, stdout}. */
+/**
+ * Runs the command line as one client; resolves to {code, document, stdout}. The bot host's
+ * commands run as Grok Bot runs them: these tests may themselves run inside another AI client,
+ * whose commands the host guard refuses (that refusal is tested on its own below).
+ */
 async function cli(client, ...args) {
+  return cliWith({ ACM_TEST_PROCESS_ANCESTRY: JSON.stringify(['node.exe', 'Grok Bot.exe']) }, client, ...args);
+}
+async function cliWith(extraEnv, client, ...args) {
   const argv = [join(repoRoot, 'src', 'mcp', 'cli.mjs'), '--client', client, ...instance, '--no-autostart', ...args];
   try {
-    const { stdout } = await promisify(execFile)(process.execPath, argv);
+    const { stdout } = await promisify(execFile)(process.execPath, argv, { env: { ...process.env, ...extraEnv } });
     return { code: 0, document: JSON.parse(stdout), stdout };
   } catch (failure) {
     if (typeof failure.code !== 'number') {
@@ -111,7 +118,7 @@ describe('command-line entry and bot control', { concurrency: false }, () => {
     assert.equal(who.document.result.agent.display_name, 'Grok Bot');
     // It starts without flood limits, and its entry point reports how many tools it offers.
     assert.equal(who.document.result.rate_exempt, true);
-    assert.equal(who.document.result.bridge_tools, 31);
+    assert.equal(who.document.result.bridge_tools, 36);
     // The entry point and the control service must agree on the version of the tool contract.
     assert.equal(who.document.result.self_enrolled, true);
     assert.equal(who.document.result.bridge_contract, (await service.admin('GET', '/api/v1/bootstrap')).tool_contract);
@@ -121,7 +128,7 @@ describe('command-line entry and bot control', { concurrency: false }, () => {
     assert.equal((await cli('grok', 'call', 'get_session')).document.result.session_id, sessions.grok);
 
     const tools = (await cli('grok', 'tools')).document.result;
-    assert.equal(tools.length, 31);
+    assert.equal(tools.length, 36);
     assert.deepEqual(tools.find((tool) => tool.name === 'bot_respond').fields.filter((entry) => entry.required).map((entry) => entry.name), ['request_id', 'result']);
 
     // Long and non-ASCII text travels in a file, so no shell can mangle it.
@@ -218,6 +225,20 @@ describe('command-line entry and bot control', { concurrency: false }, () => {
     const idle = (await cli('grok', 'listen', '--timeout', '1', '--interval', '0.3')).document.result;
     assert.equal(idle.event, 'idle');
     assert.equal(idle.unanswered_requests.length, 1);
+    // With the whole command that settles it, so that whoever does the work can report through it.
+    assert.equal(idle.unanswered_requests[0].settle_with, `ACM respond ${asked.result.request_id} --file <result_file>`);
+    assert.match(idle.requests_note, /does not close it/);
+
+    // Progress on the way, under a shortened id as summaries write them: the request stays open
+    // and the requester sees how far it is, once.
+    const progress = await cli('grok', 'respond', asked.result.request_id.slice(0, 12), '--progress', '--text', '已看完 3 个文件中的 2 个');
+    assert.equal(progress.document.result.status, 'taken');
+    assert.deepEqual((await callTool(claude, 'check_in')).result.bot_progress.map((entry) => [entry.request_id, entry.progress]), [[asked.result.request_id, '已看完 3 个文件中的 2 个']]);
+    assert.equal((await callTool(claude, 'check_in')).result.bot_progress, undefined);
+    // An id that is none of its requests says which are open.
+    const wrong = await cli('grok', 'respond', 'brq_00000000', '--text', 'x');
+    assert.equal(wrong.document.error.code, 'NOT_FOUND');
+    assert.deepEqual(wrong.document.error.details.open_requests, [asked.result.request_id]);
 
     const answer = 'reviewer 回复：diff 没有问题，2 处建议。';
     const answered = await cli('grok', 'respond', asked.result.request_id, '--file', file('answer.txt', answer));
@@ -228,6 +249,51 @@ describe('command-line entry and bot control', { concurrency: false }, () => {
     assert.deepEqual((await callTool(claude, 'check_in')).result.bot_results, []);
     assert.equal((await callTool(claude, 'bot_requests')).result.requests[0].host.last_listened_at !== null, true);
     note('bot-control-flow', { request: 'queued -> taken -> done', hostLearnsBy: 'listen', requesterHearsBy: 'check_in bot_results', deliveredOnce: true });
+  });
+
+  it('lets the requester withdraw by shortened id and tells the host once', async () => {
+    const asked = await callTool(claude, 'bot_request', {
+      action: 'ask',
+      text: `withdraw-${runId}`,
+      idempotency_key: `withdraw-${runId}`,
+    });
+    const shortId = asked.result.request_id.slice(4, 12);
+    // The host takes it; then the requester no longer needs it.
+    assert.deepEqual((await cli('grok', 'listen', '--timeout', '8', '--interval', '0.3')).document.result.requests.map((request) => request.request_id), [asked.result.request_id]);
+    const withdrawn = await callTool(claude, 'bot_requests', { withdraw: shortId, reason: 'superseded' });
+    assert.equal(withdrawn.result.status, 'withdrawn');
+    assert.equal(withdrawn.result.withdraw_reason, 'superseded');
+    assert.deepEqual((await callTool(claude, 'check_in')).result.bot_results, []);
+    const work = (await cli('grok', 'listen', '--timeout', '8', '--interval', '0.3')).document.result;
+    assert.equal(work.event, 'work');
+    assert.deepEqual(work.unanswered_requests, []);
+    assert.deepEqual(work.withdrawn_requests.map((request) => request.request_id), [asked.result.request_id]);
+    assert.match(work.withdrawn_note, /stop work/);
+    const repeated = (await cli('grok', 'listen', '--timeout', '1', '--interval', '0.3')).document.result;
+    assert.equal(repeated.event, 'idle');
+    const operatorAsked = await callTool(claude, 'bot_request', {
+      action: 'ask',
+      text: `operator-withdraw-${runId}`,
+      idempotency_key: `operator-withdraw-${runId}`,
+    });
+    assert.equal((await cli('grok', 'listen', '--timeout', '8', '--interval', '0.3')).document.result.requests.length, 1);
+    const operatorWithdrawn = await service.admin('POST', `/api/v1/bot-requests/${operatorAsked.result.request_id}/withdraw`);
+    assert.equal(operatorWithdrawn.status, 'withdrawn');
+    const operatorNotice = (await cli('grok', 'listen', '--timeout', '1', '--interval', '0.3')).document.result;
+    assert.deepEqual(operatorNotice.withdrawn_requests.map((request) => request.request_id), [operatorAsked.result.request_id]);
+    const closed = await cli('grok', 'respond', asked.result.request_id.slice(0, 12), '--text', 'too late');
+    assert.equal(closed.code, 1);
+    assert.equal(closed.document.error.code, 'REQUEST_CLOSED');
+    assert.match(closed.document.error.message, /withdrawn by its requester/);
+    // The requester hears that the operator withdrew the other one.
+    assert.deepEqual((await callTool(claude, 'check_in')).result.bot_results.map((entry) => [entry.request_id, entry.status]), [[operatorAsked.result.request_id, 'withdrawn']]);
+    // Run from inside another AI client, the host's commands are refused, whatever identity they name.
+    for (const args of [['respond', asked.result.request_id, '--text', 'x'], ['listen', '--timeout', '1'], ['call', 'bot_pull']]) {
+      const refused = await cliWith({ ACM_TEST_PROCESS_ANCESTRY: JSON.stringify(['node.exe', 'bash.exe', 'claude.exe']) }, 'grok', ...args);
+      assert.equal(refused.code, 1);
+      assert.equal(refused.document.error.code, 'NOT_THE_HOST');
+    }
+    note('bot-withdraw', { requester: 'shortened id', hostNotice: 'once', responder: 'REQUEST_CLOSED' });
   });
 
   it('offers no way to delete a bot and holds requests worded that way', async () => {

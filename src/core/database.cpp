@@ -636,6 +636,58 @@ constexpr const char* kMigrations[] = {
     CREATE INDEX artifact_refs_by_message ON artifact_refs (message_id);
     CREATE INDEX message_artifacts_by_message ON message_artifacts (message_id);
     )sql",
+    // A request the bot host took and has not answered for long: whether its requester was told.
+    R"sql(
+    ALTER TABLE bot_requests ADD COLUMN overdue_told INTEGER NOT NULL DEFAULT 0;
+    -- What the host reported on a request it is still working on, when, and whether its requester saw it.
+    ALTER TABLE bot_requests ADD COLUMN progress TEXT;
+    ALTER TABLE bot_requests ADD COLUMN progress_at TEXT;
+    ALTER TABLE bot_requests ADD COLUMN progress_seen INTEGER NOT NULL DEFAULT 1;
+    )sql",
+    // 040 - requester and operator withdrawal of an open bot request. Rebuild the
+    // table because SQLite cannot alter the existing status CHECK constraint.
+    R"sql(
+    ALTER TABLE bot_requests RENAME TO bot_requests_before_withdraw;
+    CREATE TABLE bot_requests (
+        request_id            TEXT PRIMARY KEY,
+        project_id            TEXT NOT NULL REFERENCES projects(project_id),
+        requester_session_id  TEXT NOT NULL REFERENCES agent_sessions(session_id),
+        host_session_id       TEXT NOT NULL REFERENCES agent_sessions(session_id),
+        action                TEXT NOT NULL,
+        bot                   TEXT,
+        text                  TEXT,
+        status                TEXT NOT NULL CHECK (status IN ('held', 'queued', 'taken', 'done', 'failed', 'rejected', 'withdrawn')),
+        hold_reason           TEXT,
+        result                TEXT,
+        idempotency_key       TEXT NOT NULL,
+        seen_by_requester     INTEGER NOT NULL DEFAULT 0,
+        created_at            TEXT NOT NULL,
+        taken_at              TEXT,
+        finished_at           TEXT,
+        delivery_attempt_id   INTEGER,
+        overdue_told          INTEGER NOT NULL DEFAULT 0,
+        progress              TEXT,
+        progress_at           TEXT,
+        progress_seen         INTEGER NOT NULL DEFAULT 1,
+        withdrawn_at          TEXT,
+        withdrawn_by          TEXT,
+        withdraw_reason       TEXT,
+        withdrawn_told        INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (requester_session_id, idempotency_key)
+    );
+    -- rowid is kept: wake hooks remember the last announced request by rowid.
+    INSERT INTO bot_requests (
+        rowid, request_id, project_id, requester_session_id, host_session_id, action, bot, text, status,
+        hold_reason, result, idempotency_key, seen_by_requester, created_at, taken_at, finished_at,
+        delivery_attempt_id, overdue_told, progress, progress_at, progress_seen
+    ) SELECT rowid, request_id, project_id, requester_session_id, host_session_id, action, bot, text, status,
+        hold_reason, result, idempotency_key, seen_by_requester, created_at, taken_at, finished_at,
+        delivery_attempt_id, overdue_told, progress, progress_at, progress_seen
+      FROM bot_requests_before_withdraw;
+    DROP TABLE bot_requests_before_withdraw;
+    CREATE INDEX bot_requests_by_host ON bot_requests (host_session_id, status, created_at);
+    CREATE INDEX bot_requests_by_requester ON bot_requests (requester_session_id, created_at);
+    )sql",
 };
 
 }  // namespace

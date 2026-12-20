@@ -24,6 +24,7 @@ const BOT_STATUS_TONE: Record<BotRequest['status'], string> = {
   done: 'ok',
   failed: 'warn',
   rejected: 'danger',
+  withdrawn: 'muted',
 };
 
 function PairingWizard({ onClose, initialAgent }: { onClose: () => void; initialAgent?: string }) {
@@ -566,8 +567,10 @@ function HeldBotRequestCard({ request }: { request: BotRequest }) {
 }
 
 function BotRequestRow({ request }: { request: BotRequest }) {
+  const { api, run } = useConsole();
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
   return (
     <>
       <tr>
@@ -592,10 +595,20 @@ function BotRequestRow({ request }: { request: BotRequest }) {
                 <GrokPrefillButton
                   text={t.agents.botPrefillText(request.request_id, request.requester.display_name, t.agents.botAction[request.action], request.bot, request.text)}
                 />
+                <ActionButton onAction={() => setWithdrawing(true)}>{t.agents.withdrawBtn}</ActionButton>
               </div>
             )}
           </td>
         </tr>
+      )}
+      {withdrawing && (
+        <ConfirmDialog
+          title={t.agents.withdrawDialogTitle}
+          message={t.agents.withdrawDialogMsg}
+          confirmLabel={t.agents.withdrawBtn}
+          onConfirm={() => run(() => api.withdrawBotRequest(request.request_id), t.agents.withdrawBotToast)}
+          onClose={() => setWithdrawing(false)}
+        />
       )}
     </>
   );

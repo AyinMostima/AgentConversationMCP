@@ -38,6 +38,24 @@ describe('connector endpoints of the gateway', { concurrency: false }, () => {
     assert.equal((await fetch(`${service.mcpBase}/connectors/colab-playground`, { headers: { 'x-acm-admin-token': 'acmlogin_not-a-login' } })).status, 401);
     // Nothing else is served under that name.
     assert.equal((await fetch(`${service.mcpBase}/connectors/something-else`, { headers: { 'x-acm-admin-token': service.adminToken } })).status, 404);
+    // The code sources section reaches its endpoints the same way.
+    for (const path of ['/code/versions', '/code/sources/configure']) {
+      const asked = await fetch(`${service.mcpBase}${path}`, { method: 'OPTIONS', headers: { origin: service.coreUrl, 'access-control-request-method': 'POST', 'access-control-request-headers': 'x-acm-admin-token,content-type' } });
+      assert.equal(asked.status, 204, path);
+      assert.equal(asked.headers.get('access-control-allow-origin'), service.coreUrl);
+    }
+    assert.equal((await fetch(`${service.mcpBase}/code/sources`)).status, 401);
+    const listed = await fetch(`${service.mcpBase}/code/sources`, { headers: { 'x-acm-admin-token': service.adminToken } });
+    assert.deepEqual([listed.status, (await listed.json()).result.sources], [200, []]);
+    // The shared GitHub token: its state only, a malformed one refused, nothing without the credential.
+    const admin = { 'x-acm-admin-token': service.adminToken, 'content-type': 'application/json' };
+    const summary = await (await fetch(`${service.mcpBase}/code/versions`, { headers: admin })).json();
+    assert.deepEqual(summary.result.github_token, { state: 'missing' });
+    assert.equal((await fetch(`${service.mcpBase}/code/token`, { method: 'POST', body: '{"token":"x"}' })).status, 401);
+    const bad = await fetch(`${service.mcpBase}/code/token`, { method: 'POST', headers: admin, body: JSON.stringify({ token: 'two words' }) });
+    assert.deepEqual([bad.status, (await bad.json()).error.code], [400, 'INVALID_ARGUMENT']);
+    const removed = await fetch(`${service.mcpBase}/code/token/remove`, { method: 'POST', headers: admin, body: '{}' });
+    assert.deepEqual((await removed.json()).result, { state: 'missing' });
   });
 
   it('says how the app stands, and opens nothing that is not installed', async () => {

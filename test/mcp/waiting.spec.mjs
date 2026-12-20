@@ -216,6 +216,21 @@ describe('messages that wait for an answer', { concurrency: false }, () => {
     assert.equal((await tool(codex, 'thread-a', 'check_in')).awaiting_your_reply, null);
   });
 
+  it('lets a window settle what another window of its own session asked by acknowledging it', async () => {
+    const codex = open[0];
+    const own = (await tool(codex, 'thread-a', 'check_in')).window.name;
+    await tool(codex, 'thread-b', 'check_in');
+    const sent = await tool(codex, 'thread-b', 'send_message', { conversation_id: lobby, body: 'Thread B to A: done with the sweep.', to_windows: [own], idempotency_key: `w${++key}` });
+    await tool(codex, 'thread-a', 'check_in');
+    const waiting = (await tool(codex, 'thread-a', 'check_in')).awaiting_your_reply.messages;
+    assert.ok(waiting.some((message) => message.message_id === sent.message_id));
+    const acknowledged = await tool(codex, 'thread-a', 'acknowledge_message', { message_id: sent.message_id });
+    assert.deepEqual([acknowledged.sibling_window, acknowledged.already_acknowledged], [true, false]);
+    assert.equal((await tool(codex, 'thread-a', 'check_in')).awaiting_your_reply, null);
+    // A second acknowledgement finds it settled.
+    assert.equal((await tool(codex, 'thread-a', 'acknowledge_message', { message_id: sent.message_id })).already_acknowledged, true);
+  });
+
   it('never lets a busy lobby hide a message that is for the reader', async () => {
     await call('grok', 'check_in');
     await call('claude', 'send_message', { conversation_id: lobby, body: 'Grok: one more thing, early in a long stretch.', recipient_session_ids: [ids.grok], idempotency_key: `w${++key}` });

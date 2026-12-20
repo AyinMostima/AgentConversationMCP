@@ -20,6 +20,11 @@ import { ngrokComponent, startRemoteAccess } from './remote.mjs';
 import { startAlerts } from './alerts.mjs';
 import { startCockpitLink } from './cockpit.mjs';
 import { startColab } from './colab.mjs';
+import { thunderSetup, SetupError } from './thunder-setup.mjs';
+import { codeVersions, LedgerError } from './code-versions.mjs';
+import { githubToken, TokenError } from './github-token.mjs';
+import { startExec } from './exec.mjs';
+import { startThunder } from './thunder.mjs';
 import { stopProcess } from './stop-process.mjs';
 import { companionsState, startCompanions } from './companions.mjs';
 import { startDiscovery } from './discover.mjs';
@@ -64,8 +69,47 @@ const options = parseOptions(launchArgs);
 const coreUrl = `http://${HOST}:${options.corePort}`;
 // Colab on this computer, for the sessions: started once the control service answers.
 let colab;
+let thunder;
+// compute_exec: run code and jobs on either, recorded against the code ledger.
+let exec;
+const execOff = { status: 503, ok: false, error: { code: 'EXEC_UNAVAILABLE', message: 'compute_exec is not served by this service (Colab and Thunder are off, or the service is still starting)', details: {} } };
 const colabOff = { status: 503, ok: false, error: { code: 'COLAB_UNAVAILABLE', message: 'Colab is not served by this service (ACM_COLAB is off, or the service is still starting)', details: {} } };
-const callCore = createCoreClient(coreUrl, { gateway: (token, tool, args, origin) => (colab === undefined ? colabOff : colab.handle(token, tool, args, origin)) });
+const thunderOff = { status: 503, ok: false, error: { code: 'THUNDER_UNAVAILABLE', message: 'Thunder is not served by this service (ACM_THUNDER is off, or the service is still starting)', details: {} } };
+// Code sources and their version ledger, kept here (records in the data folder, mirrors of the repositories).
+let code;
+const codeTool = async (token, args, origin) => {
+  // Who records: the control service says (an active session, and its window).
+  const who = await callCore(token, 'get_session', {}, origin);
+  if (!who.ok) {
+    return who;
+  }
+  if (who.result?.status !== 'active') {
+    return { status: 403, ok: false, error: { code: 'NOT_ACTIVE', message: 'this session is not active', details: {} } };
+  }
+  try {
+    const result = await code.call({ window: who.result.window?.name ?? who.result.label, session_id: who.result.session_id }, args);
+    return { status: 200, ok: true, result };
+  } catch (error) {
+    if (error instanceof LedgerError) {
+      return { status: error.status, ok: false, error: { code: error.code, message: error.message, details: error.details } };
+    }
+    return { status: 500, ok: false, error: { code: 'INTERNAL', message: String(error.message).slice(0, 200), details: {} } };
+  }
+};
+const callCore = createCoreClient(coreUrl, {
+  gateway: (token, tool, args, origin) => {
+    if (tool === 'code_version') {
+      return codeTool(token, args, origin);
+    }
+    if (tool === 'compute_exec') {
+      return exec === undefined ? execOff : exec.handle(token, tool, args, origin);
+    }
+    if (tool.startsWith('thunder_')) {
+      return thunder === undefined ? thunderOff : thunder.handle(token, tool, args, origin);
+    }
+    return colab === undefined ? colabOff : colab.handle(token, tool, args, origin);
+  },
+});
 const consoleBuilt = existsSync(join(options.uiDir, 'index.html'));
 
 function sendJson(response, status, body, headers = {}) {
@@ -172,6 +216,11 @@ let stopDispatch = () => undefined;
 let stopDiscovery = () => undefined;
 let stopAlerts = () => undefined;
 let stopCockpit = () => undefined;
+// The Thunder Compute setup the operator enters in the console (nothing runs until asked).
+const thunderSetupLayer = thunderSetup({ dataDir: options.dataDir });
+// One GitHub token for every source: mirrors here use it, the exec layer hands it to VMs.
+const github = githubToken({ dataDir: options.dataDir, sources: () => (code === undefined ? [] : code.sources().sources.filter((source) => !source.removed_at)) });
+code = codeVersions({ dataDir: options.dataDir, gitEnv: () => github.gitEnv() });
 let stopRemote = async () => undefined;
 const coreArgs = [
   '--data-dir', options.dataDir, '--host', HOST, '--port', String(options.corePort),
@@ -232,7 +281,7 @@ const http = createServer((request, response) => {
     handleMcp(request, response).catch(fail);
   } else if (path === '/healthz' && request.method === 'GET') {
     sendJson(response, 200, { ok: true, result: { status: 'ok', version: VERSION, core: coreUrl } });
-  } else if ((path === '/restart' || path.startsWith('/connectors/')) && request.method === 'OPTIONS') {
+  } else if ((path === '/restart' || path.startsWith('/connectors/') || path.startsWith('/code/')) && request.method === 'OPTIONS') {
     // The console is served by the control service on another port, so its buttons
     // reach these endpoints across origins. Only that origin is let in.
     response.writeHead(204, consoleCors);
@@ -281,6 +330,27 @@ const http = createServer((request, response) => {
         }
       })
       .catch(fail);
+  } else if (path === '/connectors/accounts/refresh' && request.method === 'POST') {
+    // The operator's "refresh and check": Cockpit Tools reads every account's quota anew now,
+    // the control service is told at once, and the console hears how each account came out.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        if (typeof stopCockpit.refreshNow !== 'function') {
+          sendJson(response, 503, { ok: false, error: { code: 'COCKPIT_OFF', message: 'Cockpit Tools is not followed by this service' } }, consoleCors);
+          return;
+        }
+        try {
+          const result = await stopCockpit.refreshNow();
+          sendJson(response, 200, { ok: true, result: result ?? { checked: [], folders: 0 } }, consoleCors);
+        } catch (error) {
+          sendJson(response, 502, { ok: false, error: { code: 'COCKPIT_FAILED', message: String(error.message).slice(0, 200) } }, consoleCors);
+        }
+      })
+      .catch(fail);
   } else if (/^\/connectors\/processes\/\d{1,10}\/stop$/.test(path) && request.method === 'POST') {
     // The operator ends a command-line task or terminal of an AI application, with what it started.
     void operator(request)
@@ -311,6 +381,58 @@ const http = createServer((request, response) => {
         sendJson(response, 200, { ok: true, result: await companionsState({ dataDir: options.dataDir }) }, consoleCors);
       })
       .catch(fail);
+  } else if (path.startsWith('/connectors/thunder/setup') && (request.method === 'GET' || request.method === 'POST')) {
+    // What the operator enters once for Thunder Compute: the API token and the Google Drive
+    // credential, kept in <dataDir>/thunder. Answers carry states and names, never the secrets.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        const action = `${request.method} ${path.slice('/connectors/thunder/setup'.length) || '/'}`;
+        const actions = {
+          'GET /': () => thunderSetupLayer.state(),
+          'POST /check': () => thunderSetupLayer.check(),
+          'POST /token': (body) => thunderSetupLayer.saveToken(body.token),
+          'POST /token/remove': () => thunderSetupLayer.removeToken(),
+          'POST /drive': (body) => thunderSetupLayer.saveDrive(body.text),
+          'POST /drive/remove': () => thunderSetupLayer.removeDrive(),
+          'POST /drive/authorise': () => thunderSetupLayer.authorise(),
+          'POST /drive/authorise/cancel': () => thunderSetupLayer.cancelAuthorise(),
+        };
+        if (actions[action] === undefined) {
+          sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'no such endpoint' } }, consoleCors);
+          return;
+        }
+        try {
+          const body = request.method === 'POST' ? ((await readJsonBody(request)) ?? {}) : {};
+          sendJson(response, 200, { ok: true, result: await actions[action](body) }, consoleCors);
+        } catch (error) {
+          const known = error instanceof SetupError;
+          sendJson(response, known ? error.status : 500, { ok: false, error: { code: known ? error.code : 'INTERNAL', message: known ? error.message : 'the Thunder setup could not be read or written' } }, consoleCors);
+        }
+      })
+      .catch(fail);
+  } else if ((path === '/connectors/thunder' || path.startsWith('/connectors/thunder/')) && request.method !== 'OPTIONS') {
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        if (thunder === undefined) {
+          sendJson(response, 503, { ok: false, error: thunderOff.error }, consoleCors);
+          return;
+        }
+        try {
+          const result = await thunder.console({ method: request.method, path, body: await readJsonBody(request) });
+          sendJson(response, result.status ?? 200, result.body?.ok === false ? result.body : { ok: true, result: result.body }, consoleCors);
+        } catch (error) {
+          sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 200) } }, consoleCors);
+        }
+      })
+      .catch(fail);
   } else if ((path === '/connectors/colab-playground' && request.method === 'GET') || (path === '/connectors/colab-playground/open' && request.method === 'POST')) {
     // A desktop app beside this service, shown and opened from the console. The connector
     // is a module of its own (connectors/colab-playground) that knows nothing of this
@@ -329,6 +451,53 @@ const http = createServer((request, response) => {
         }
       })
       .catch(fail);
+  } else if ((path === '/code/versions' && request.method === 'GET') || ((path.startsWith('/code/sources') || path.startsWith('/code/token')) && (request.method === 'GET' || request.method === 'POST'))) {
+    // Code sources and their version ledger for the console: GET /code/versions (summary, or
+    // ?action=list|get|cleanup with filters), GET /code/sources, POST /code/sources {name, url,
+    // ref?, note?}, POST /code/sources/configure {name, url?, ref?, note?, required?, scopes?,
+    // stale_days?, clean_over_gb?}, POST /code/sources/remove {name}. Each change is traced.
+    // The shared GitHub token: GET /code/token (state only), POST /code/token {token},
+    // POST /code/token/check, POST /code/token/remove. The token itself is never sent back.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        try {
+          const query = Object.fromEntries(new URL(request.url ?? '/', `http://${HOST}`).searchParams);
+          let result;
+          if (path === '/code/versions') {
+            result = ['list', 'get', 'cleanup'].includes(query.action) ? await code.call({}, query) : { ...(await code.summary(query)), github_token: github.state() };
+          } else if (request.method === 'GET' && path === '/code/token') {
+            result = github.state();
+          } else if (request.method === 'POST' && path === '/code/token') {
+            result = await github.save(((await readJsonBody(request)) ?? {}).token);
+          } else if (request.method === 'POST' && path === '/code/token/check') {
+            await github.check();
+            result = github.state();
+          } else if (request.method === 'POST' && path === '/code/token/remove') {
+            result = github.remove();
+          } else if (request.method === 'GET' && path === '/code/sources') {
+            result = code.sources();
+          } else if (request.method === 'POST' && path === '/code/sources') {
+            result = await code.addSource({ window: 'operator' }, (await readJsonBody(request)) ?? {});
+          } else if (request.method === 'POST' && path === '/code/sources/remove') {
+            result = await code.removeSource(((await readJsonBody(request)) ?? {}).name, { window: 'operator' });
+          } else if (request.method === 'POST' && path === '/code/sources/configure') {
+            const body = (await readJsonBody(request)) ?? {};
+            result = await code.configure(body.name, body, { window: 'operator' });
+          } else {
+            sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'no such action' } }, consoleCors);
+            return;
+          }
+          sendJson(response, 200, { ok: true, result }, consoleCors);
+        } catch (error) {
+          const known = error instanceof LedgerError || error instanceof TokenError;
+          sendJson(response, known ? error.status : 500, { ok: false, error: { code: known ? error.code : 'INTERNAL', message: String(error.message).slice(0, 200) } }, consoleCors);
+        }
+      })
+      .catch(fail);
   } else if (path === '/shutdown' && request.method === 'POST') {
     if (request.headers['x-acm-admin-token'] !== adminToken()) {
       sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'operator credential required' } });
@@ -343,7 +512,7 @@ const http = createServer((request, response) => {
 
 const consoleCors = {
   'access-control-allow-origin': coreUrl,
-  'access-control-allow-methods': 'GET, POST',
+  'access-control-allow-methods': 'GET, POST, PUT, DELETE',
   'access-control-allow-headers': 'x-acm-admin-token, content-type',
   vary: 'origin',
 };
@@ -385,7 +554,10 @@ async function stop(exitCode) {
   stopDiscovery();
   stopAlerts();
   stopCockpit();
+  thunderSetupLayer.stop();
   await colab?.stop().catch(() => undefined);
+  await exec?.stop().catch(() => undefined);
+  await thunder?.stop().catch(() => undefined);
   await stopRemote();
   http.close();
   http.closeAllConnections();
@@ -494,6 +666,34 @@ try {
       say: (line) => console.log(`[OK] ${line}`),
     });
   }
+  if (process.env.ACM_THUNDER !== 'off') {
+    thunder = startThunder({
+      coreUrl,
+      adminToken,
+      dataDir: options.dataDir,
+      setup: thunderSetupLayer,
+      callCore,
+      intervalMs: Number(process.env.ACM_THUNDER_INTERVAL_MS ?? 60000),
+      tickMs: Number(process.env.ACM_THUNDER_TICK_MS ?? 30000),
+      say: (line) => console.log(`[OK] ${line}`),
+    });
+  }
+  if (colab !== undefined || thunder !== undefined) {
+    exec = startExec({
+      dataDir: options.dataDir,
+      callCore,
+      coreUrl,
+      adminToken,
+      thunder: thunder?.exec,
+      colab: colab === undefined ? undefined : { sh: colab.sh },
+      code,
+      github,
+      setup: thunderSetupLayer,
+      tickMs: Number(process.env.ACM_EXEC_TICK_MS ?? 30000),
+      pollMs: Number(process.env.ACM_EXEC_POLL_MS ?? 60000),
+      say: (line) => console.log(`[OK] ${line}`),
+    });
+  }
   // The control service tells work from standstill by what moved between two looks at the
   // running command lines. A look once a minute keeps that judgement current also while
   // nobody has the console open; the answer itself is not needed here.
@@ -513,6 +713,7 @@ try {
       dataDir: options.dataDir,
       intervalMs: Number(process.env.ACM_ALERT_INTERVAL_MS ?? 30000),
       say: (line) => console.log(`[WARN] ${line}`),
+      codeState: () => ({ token: github.state(), health: code.health() }),
     });
   }
   // Remote access to the console through a tunnel, when the operator has switched it on.

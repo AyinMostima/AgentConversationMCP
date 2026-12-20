@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { instancesOf, poolOf, quotaOf, readAccounts, shortName } from '../../src/mcp/cockpit.mjs';
+import { instancesOf, poolOf, quotaOf, quotaProblem, readAccounts, shortName, wantsRefresh } from '../../src/mcp/cockpit.mjs';
 import { accountOf } from '../../src/mcp/hook.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
@@ -356,6 +356,29 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.equal((await pool('by-hand')).note, 'started by hand, outside the tool', 'the tool telling its accounts again does not take it away');
   });
 
+  it('lets a later reading of quota left outweigh what a client said before it', async () => {
+    const application = async () => (await service.admin('GET', '/api/v1/running')).load.applications.find((entry) => entry.app === 'codex');
+    const marks = async () => (await service.admin('GET', '/api/v1/bootstrap')).client_limits;
+    const keyOf = async (name) => (await application()).tool_accounts.find((entry) => entry.account === name).key;
+    const until = soon();
+    const before = new Date(Date.now() - 2 * 3600_000).toISOString();
+    // Nobody's yet: an old word of the client marks the usual account, as ever.
+    await limit({ client: 'codex', until, detail: 'You have hit your usage limit.', at: before });
+    assert.equal((await marks()).codex.until, until);
+    // Said to be an account the tool reads with quota left, read after that: the mark goes on the tool's next round ...
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', main_account: await keyOf('sec...@example.org') });
+    await waitFor(async () => (await marks()).codex === undefined, 15000, 'the old mark to be taken away');
+    // ... and the same old word, said again (as after a restart), is not taken.
+    assert.equal((await limit({ client: 'codex', until, detail: 'You have hit your usage limit.', at: before })).overtaken, true);
+    assert.equal((await marks()).codex, undefined);
+    // What the client says after the reading counts, and stays.
+    await limit({ client: 'codex', until, detail: 'You have hit your usage limit.', at: new Date(Date.now() + 60_000).toISOString() });
+    await sleep(1600);
+    assert.equal((await marks()).codex?.until, until);
+    await limit({ client: 'codex' });
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', main_account: null });
+  });
+
   it('leaves an account the operator switched off out of what sessions are told, and starts nothing under it', async () => {
     const use = (name, used) => service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: name, off: !used });
     const operators = async (name) => (await service.admin('GET', '/api/v1/running')).load.applications.find((entry) => entry.app === 'codex').pools.find((entry) => entry.pool === name);
@@ -551,6 +574,16 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.deepEqual(quotaOf(answer({ hourly: { remainingPercent: 0, resetAt: at + 600 } }, 'failed'), now), {});
     assert.deepEqual(quotaOf(answer({ hourly: { remainingPercent: 0, resetAt: at + 600 } }, 'available', at - 7 * 3600), now), {});
     assert.deepEqual(quotaOf(undefined, now), {});
+    // Why there is nothing to go by, with when it was last read: shown instead of an empty line.
+    assert.deepEqual(quotaProblem(answer({ providerUsage: {} }, 'failed', at - 79 * 3600), now), { problem: 'failed', read_at: new Date((at - 79 * 3600) * 1000).toISOString() });
+    assert.equal(quotaProblem(answer({}, 'stale'), now).problem, 'stale');
+    assert.equal(quotaProblem(answer({ hourly: { remainingPercent: 5 } }, 'available', at - 7 * 3600), now).problem, 'old');
+    assert.deepEqual(quotaProblem(answer({ hourly: { remainingPercent: 5 } }), now), {});
+    assert.equal(quotaProblem(undefined, now).problem, 'failed');
+    // Read anew at Cockpit: one that failed or is older than half an hour; a fresh one is not.
+    assert.equal(wantsRefresh(answer({}, 'failed'), now), true);
+    assert.equal(wantsRefresh(answer({}, 'available', at - 31 * 60), now), true);
+    assert.equal(wantsRefresh(answer({}, 'available', at - 60), now), false);
     // Without the register: the list Cockpit keeps beside it.
     const plain = join(base, 'cockpit-plain');
     mkdirSync(plain, { recursive: true });
@@ -566,6 +599,9 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.deepEqual(seen.known.map((entry) => [entry.app, entry.account.replace(/[0-9a-f]{6}$/, '#'), entry.plan, entry.current === true]), [['codex', 'fir...@example.com', 'promax', true], ['codex', 'sec...@example.org', 'plus', false], ['codex', 'API key #', 'api_key', false], ['codex', 'new...@example.net', 'plus', false]]);
     assert.deepEqual(seen.accounts.map((entry) => [entry.pool, entry.account, entry.key === seen.known[0].key, entry.current]), [['cli-aaa', 'fir...@example.com', true, undefined]]);
     assert.equal(seen.problem, undefined);
+    // How each account came out, by its shortened name only.
+    assert.equal(seen.checked.length, seen.known.length);
+    assert.doesNotMatch(JSON.stringify(seen.checked), /firstperson|second@/);
     assert.deepEqual(await readAccounts({ env: { COCKPIT_TOOLS_DATA_DIR: join(base, 'no-cockpit-here') } }), { accounts: [], known: [], problem: 'Cockpit Tools has no data on this computer' });
   });
 });

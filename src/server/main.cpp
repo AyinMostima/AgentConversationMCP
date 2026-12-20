@@ -487,6 +487,10 @@ private:
         if (path.size() == 4 && resource == "running" && is(3, "colab") && method == drogon::Post) {
             return ok(service_.admin("colab_state", "", parse_body(request)));
         }
+        // Gateway: how Thunder Compute stands (instances, spend, limits), kept briefly.
+        if (path.size() == 4 && resource == "running" && is(3, "thunder") && method == drogon::Post) {
+            return ok(service_.admin("thunder_state", "", parse_body(request)));
+        }
         if (path.size() == 3) {
             if (resource == "bootstrap" && method == drogon::Get) {
                 json state = service_.admin("bootstrap", "", json::object());
@@ -559,9 +563,11 @@ private:
             if (resource == "sessions" && is(4, "revoke")) {
                 return ok(service_.admin("revoke_session", path[3], json::object()));
             }
-            if (resource == "bot-requests" && (is(4, "approve") || is(4, "reject"))) {
-                return ok(service_.admin(is(4, "approve") ? "approve_bot_request" : "reject_bot_request", path[3],
-                                         json::object()));
+            if (resource == "bot-requests" && (is(4, "approve") || is(4, "reject") || is(4, "withdraw"))) {
+                const std::string operation = is(4, "approve")
+                                                  ? "approve_bot_request"
+                                                  : is(4, "reject") ? "reject_bot_request" : "withdraw_bot_request";
+                return ok(service_.admin(operation, path[3], json::object()));
             }
             if (resource == "proposals" && (is(4, "approve") || is(4, "reject"))) {
                 return ok(service_.admin(is(4, "approve") ? "approve_proposal" : "reject_proposal", path[3],

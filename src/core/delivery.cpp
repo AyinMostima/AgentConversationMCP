@@ -141,10 +141,15 @@ std::vector<Delivery::Pending> Delivery::interrupting(std::string_view session_i
     Statement self = database_.query("SELECT imported FROM windows WHERE window_id = ?", window_id);
     // A window that is only known from its client's record stands for no session: it is started when named.
     const bool recorded = self.step() && self.integer(0) != 0;
+    // For the session as such, the window that can take it now: the last used of those at rest
+    // with a watcher running (it wakes at once), else the last used one (it is told at its next
+    // hook). A window deep in a long turn would otherwise hold it until that turn ends.
+    const std::string watching_since = to_rfc3339(clock_() - std::chrono::seconds(kWatchAliveSeconds));
     Statement front = database_.query(
         "SELECT window_id FROM windows WHERE session_id = ? AND addressable = 1 AND imported = 0 AND off_at IS NULL "
-        "ORDER BY seen_at DESC, window_id LIMIT 1",
-        session_id);
+        "ORDER BY CASE WHEN event = 'stop' AND watch_seen_at IS NOT NULL AND watch_seen_at >= ? THEN 0 ELSE 1 END, "
+        "seen_at DESC, window_id LIMIT 1",
+        session_id, watching_since);
     const bool latest = !recorded && front.step() && front.text(0) == window_id;
     std::erase_if(found, [&](const Pending& entry) {
         if (entry.to_you) {
@@ -659,6 +664,8 @@ json Delivery::set_limit(const json& args) {
     const auto until = optional_string(args, "until", 40);
     const auto detail = optional_string(args, "detail", 400);
     const auto source = optional_string(args, "source", 24);
+    // When the client said so, where that is known (a turn's record), else now.
+    const auto said_at = optional_string(args, "at", 40);
     if (client.find('/') != std::string::npos || std::ranges::any_of(pool, [](unsigned char letter) { return letter < 0x20 || letter == 0x7f; })) {
         fail("INVALID_ARGUMENT", "client and pool must be plain names");
     }
@@ -670,7 +677,11 @@ json Delivery::set_limit(const json& args) {
         const bool had = current.contains(key);
         const std::string previous_until = had ? current.at(key).value("until", std::string()) : std::string();
         if (until && !until->empty()) {
-            current[key] = {{"until", *until}, {"detail", detail.value_or("")}, {"noted_at", to_rfc3339(clock_())}};
+            const std::string previous_seen = had ? current.at(key).value("seen_at", current.at(key).value("noted_at", std::string())) : std::string();
+            const std::string seen_at = said_at && !said_at->empty() ? *said_at
+                                        : had && previous_until == *until && !previous_seen.empty() ? previous_seen
+                                                                                                    : to_rfc3339(clock_());
+            current[key] = {{"until", *until}, {"detail", detail.value_or("")}, {"noted_at", to_rfc3339(clock_())}, {"seen_at", seen_at}};
             if (source && !source->empty()) {
                 current[key]["source"] = *source;
             }

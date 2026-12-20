@@ -305,6 +305,32 @@ TEST_CASE("the author always comes from the credential, never from arguments", "
     REQUIRE(receipt_status(sent, f.claude) == "available");
 }
 
+TEST_CASE("a sibling window acknowledges an addressed message instead of withdrawing it", "[message][windows]") {
+    Fixture f;
+    const auto add_window = [&](const acm::Session& session, const std::string& id, const std::string& client_session) {
+        f.core->database.execute(
+            "INSERT INTO windows (window_id, session_id, client, client_session, name, event, seen_at, created_at) "
+            "VALUES (?, ?, 'test', ?, ?, 'tool', '2026-11-20T00:00:00.000Z', '2026-11-20T00:00:00.000Z')",
+            id, session.session_id, client_session, id);
+        return acm::Window{id, session.session_id, id};
+    };
+    const acm::Window author = add_window(f.claude, "win_author", "author");
+    const acm::Window sibling = add_window(f.claude, "win_sibling", "sibling");
+    const json sent = f.core->messages.send(f.claude,
+                                            {{"conversation_id", f.conversation},
+                                             {"body", "status report"},
+                                             {"idempotency_key", "k-sibling-ack"}},
+                                            &author, {sibling});
+
+    const json acknowledged = f.core->messages.acknowledge(
+        f.claude, {{"message_id", sent.at("message_id")}}, &sibling);
+    REQUIRE(acknowledged.at("status") == "acknowledged");
+    REQUIRE_FALSE(acknowledged.contains("already_withdrawn"));
+
+    const json withdrawn = f.core->messages.acknowledge(f.claude, {{"message_id", sent.at("message_id")}}, &author);
+    REQUIRE(withdrawn.at("status") == "withdrawn");
+}
+
 TEST_CASE("losing membership or the credential cuts off earlier messages", "[message][revocation]") {
     Fixture f;
     const json sent = f.send(f.claude, "for both codex windows", "k-rev-1");

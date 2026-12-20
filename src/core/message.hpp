@@ -90,7 +90,7 @@ public:
 
     // Agent: {message_id}. A recipient acknowledges: nothing is to be said to it. The one
     // who wrote it withdraws it: it no longer waits for anybody. Repeating is a no-op.
-    json acknowledge(const Session& session, const json& args);
+    json acknowledge(const Session& session, const json& args, const Window* window = nullptr);
 
     // How many requests a message may answer at once.
     static constexpr std::size_t kMaxAnswers = 16;

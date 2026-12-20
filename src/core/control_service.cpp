@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <utility>
 
 namespace acm {
 
@@ -78,7 +79,7 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
     }
     // colab_use is the gateway's question on behalf of a session (the colab_* tools are
     // carried out there); like the hook above it is not listed with the tools.
-    if (tool != "colab_use" && std::ranges::find(agent_tools(), tool) == agent_tools().end()) {
+    if (tool != "colab_use" && tool != "thunder_use" && std::ranges::find(agent_tools(), tool) == agent_tools().end()) {
         fail("UNKNOWN_TOOL", std::format("tool {} is not available", tool));
     }
     const Session session = identity_.authenticate(token);
@@ -137,6 +138,9 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
     if (tool == "colab_use") {
         return colab_use(session, window, args);
     }
+    if (tool == "thunder_use") {
+        return thunder_use(session, window, args);
+    }
     if (tool == "compact_conversation") {
         return compact(&session, args, window != nullptr ? window->name : session.label);
     }
@@ -172,6 +176,9 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
         return bots_.request(session, args);
     }
     if (tool == "bot_requests") {
+        if (args.is_object() && args.contains("withdraw") && !args.at("withdraw").is_null()) {
+            return bots_.request(session, args);
+        }
         return bots_.list(session, args);
     }
     if (tool == "bot_pull") {
@@ -347,7 +354,7 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
         return messages_.inbox(session, args);
     }
     if (tool == "acknowledge_message") {
-        return messages_.acknowledge(session, args);
+        return messages_.acknowledge(session, args, window);
     }
     if (tool == "report_progress") {
         return progress_.report_progress(session, args);
@@ -429,9 +436,9 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 {"client_limits", delivery_.limits()},
                 {"remote_access", remote_view()},
                 // What a current bridge offers; a session reporting another number runs an older bridge.
-                // The tools a bridge lists: the ones answered here, and the five that the gateway
-                // carries out on this computer (colab_status, colab_call, colab_grab, colab_keep_alive, colab_auth).
-                {"tool_count", agent_tools().size() + 5},
+                // The tools a bridge lists: the ones answered here, and the gateway tools carried
+                // out on this computer (five Colab tools and two Thunder tools).
+                {"tool_count", agent_tools().size() + 7},
                 {"tool_contract", kToolContract},
                 {"event_watermark", events_.watermark()},
                 {"schema_version", database_.schema_version()}};
@@ -564,6 +571,9 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         if (args.contains("colab_sessions") && !args.at("colab_sessions").is_boolean()) {
             fail("INVALID_ARGUMENT", "colab_sessions must be true or false");
         }
+        if (args.contains("thunder_sessions") && !args.at("thunder_sessions").is_boolean()) {
+            fail("INVALID_ARGUMENT", "thunder_sessions must be true or false");
+        }
         for (const char* field : {"autostart_colab", "autostart_cockpit", "quiet_lobby", "agent_channels"}) {
             if (args.contains(field) && !args.at(field).is_boolean()) {
                 fail("INVALID_ARGUMENT", std::format("{} must be true or false", field));
@@ -667,6 +677,11 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 store_text_setting(database_, "colab_sessions", args.at("colab_sessions").get<bool>() ? "1" : "0");
                 load_at_ = {};
                 events_.append("settings.changed", {}, "colab", {{"colab_sessions", args.at("colab_sessions")}});
+            }
+            if (args.contains("thunder_sessions")) {
+                store_text_setting(database_, "thunder_sessions", args.at("thunder_sessions").get<bool>() ? "1" : "0");
+                load_at_ = {};
+                events_.append("settings.changed", {}, "thunder", {{"thunder_sessions", args.at("thunder_sessions")}});
             }
             if (args.contains("alerts_enabled")) {
                 store_text_setting(database_, "alerts_enabled", args.at("alerts_enabled").get<bool>() ? "1" : "0");
@@ -914,11 +929,14 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
     if (operation == "colab_state") {
         return colab_state(args);
     }
+    if (operation == "thunder_state") {
+        return thunder_state(args);
+    }
     if (operation == "link_accounts") {
         json state = database_.transaction([&] { return pools_.link(args); });
         // An account the tool reads as empty is out of quota until its window starts anew, like
         // one whose client said so; one the tool reads as filled again is not. What a client
-        // itself said stays as it is.
+        // itself said stays as it is, until the tool reads quota left after the client said it.
         const std::string now = to_rfc3339(clock_());
         const std::string source = args.value("source", std::string());
         const json marks = delivery_.limits();
@@ -944,6 +962,10 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
             const std::string pool = slash == std::string::npos ? std::string("default") : key.substr(slash + 1);
             if (mark.value("source", std::string()) == source && !pools_.linked(app, pool)) {
                 delivery_.set_limit({{"client", app}, {"pool", pool}});
+            } else if (mark.value("source", std::string()) != source &&
+                       overtaken(app, pool, mark.value("seen_at", mark.value("noted_at", std::string())))) {
+                // A client's word that the tool has since read quota left against.
+                delivery_.set_limit({{"client", app}, {"pool", pool}});
             }
         }
         load_at_ = {};
@@ -958,10 +980,22 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
     if (operation == "delivery_limit") {
         // The load tells which account is out: it is read anew.
         load_at_ = {};
+        // A client's word older than the tool's reading of quota left is not news any more.
+        const std::string said_at = args.contains("at") && args.at("at").is_string() ? args.at("at").get<std::string>() : std::string();
+        if (args.contains("until") && !said_at.empty() &&
+            overtaken(args.value("client", std::string()), args.value("pool", std::string("default")), said_at)) {
+            return json{{"client_limits", delivery_.limits()}, {"overtaken", true}};
+        }
         return json{{"client_limits", delivery_.set_limit(args)}};
     }
     if (operation == "approve_bot_request" || operation == "reject_bot_request") {
         return bots_.decide(target_id, operation == "approve_bot_request");
+    }
+    if (operation == "withdraw_bot_request") {
+        const auto reason = args.is_object() && args.contains("reason") && !args.at("reason").is_null()
+                                ? require_string(args, "reason", 2000)
+                                : std::string();
+        return bots_.operator_withdraw(target_id, reason);
     }
     if (operation == "set_session") {
         // {linked?, rate_exempt?, urgent_dispatch?, result_required?}: at least one, each true or false.
@@ -1620,7 +1654,7 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
     // Which model is at work here, as far as it is known. A client whose hooks do not say
     // (or that has none) is asked to say so itself, once, with its next check-in.
     const auto model = windows_.model_of(session, window);
-    return {{"session_id", session.session_id},
+    json answer = {{"session_id", session.session_id},
             {"label", session.label},
             // Named so that it comes first in the answer (the fields are written in alphabetical order).
             {"awaiting_your_reply",
@@ -1664,12 +1698,22 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
             // Finished requests not in this answer: the next check-in has them.
             {"bot_results_more", bot_news.at("more")},
             {"bot_requests_waiting_for_you", bot_news.at("waiting_for_you")},
+            // Said once per request, and only when there is one: taken by the bot host long ago, no result yet.
+            {"bot_requests_overdue", bot_news.at("overdue").empty() ? json(nullptr) : bot_news.at("overdue")},
+            // The bot host's progress on requests it is still working on, each report once.
+            {"bot_progress", bot_news.at("progress").empty() ? json(nullptr) : bot_news.at("progress")},
             {"conversations", conversations},
             // Who can be reached with direct_message.
             {"project_sessions", roster(session, window, all_windows)},
             // Direct conversations with nothing for this reader now (list_conversations has them).
             {"quiet_direct_conversations", quiet},
             {"proposals", proposal_news(session)}};
+    for (const char* quiet_when_empty : {"bot_requests_overdue", "bot_progress"}) {
+        if (answer.at(quiet_when_empty).is_null()) {
+            answer.erase(quiet_when_empty);
+        }
+    }
+    return answer;
 }
 
 json ControlService::shared_rules_for(const Window* window) {
@@ -1897,10 +1941,19 @@ json ControlService::running_view() {
                             {"recent_failure", std::move(failure)},
                             {"windows", {{"total", busy + watching + idle}, {"busy", busy}, {"watching", watching}, {"idle", idle}}}});
     }
+    forget_dropped_.clear();
     json load = load_of(processes, sessions, true);
     load["scanned_at"] = to_rfc3339(now);
     load_ = load_of(processes, sessions, false);
     load_["scanned_at"] = to_rfc3339(now);
+    // Deleted in the tool and nothing runs there any more: nothing to show or keep of it.
+    for (const auto& [app, pool] : std::exchange(forget_dropped_, {})) {
+        try {
+            database_.transaction([&] { return pools_.change({{"app", app}, {"pool", pool}, {"forget", true}}, "Cockpit Tools", AccountPools::kMaxPools); });
+        } catch (const std::exception&) {
+            // Forgotten at the next look.
+        }
+    }
     load_at_ = now;
     return {{"supported", process_scan_supported()},
             {"scanned_at", to_rfc3339(now)},
@@ -2143,6 +2196,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             // Percent left of its quota: what the multi-account tool says, else what somebody wrote down (told).
             std::optional<std::int64_t> left;
             bool told = false;
+            // Put after every other account: little left, or no reading of what is left.
+            bool last_resort = false;
         };
         std::vector<Line> lines;
         for (const auto& [pool, count] : tally.pools) {
@@ -2170,6 +2225,18 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             if (!line.link && pool != "default" && count == 0 && pools_.spoken_for(app) &&
                 (line.record == nullptr || line.record->changed_by.empty()) && line.out_until.empty()) {
                 continue;
+            }
+            // Deleted in the tool, and no task runs there any more: not shown, and forgotten.
+            if (count == 0 && line.record != nullptr && pools_.dropped(*line.record)) {
+                if (everything) {
+                    forget_dropped_.emplace_back(app, pool);
+                }
+                continue;
+            }
+            // Little left, or the tool could not read what is left: used only when nothing else has room.
+            if ((line.left && *line.left <= AccountPools::kLowLeft) || (line.link && !line.link->problem.empty())) {
+                line.rank = std::max(line.rank, AccountPools::kLastResort);
+                line.last_resort = true;
             }
             if (line.link && line.link->left && *line.link->left <= 0 && line.link->resets_at > now && line.link->resets_at > line.out_until) {
                 line.out_until = line.link->resets_at;
@@ -2300,8 +2367,11 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 spent += 1;
                 some_empty = true;
             }
-            if (line.rank != 1) {
+            if (line.record != nullptr && AccountPools::rank_of(line.record->priority) != 1) {
                 entry["priority"] = line.record->priority;
+            }
+            if (line.last_resort) {
+                entry["last_resort"] = true;
             }
             // What is kept of it, where that is more than nothing or the operator said so for this account.
             if (percent > 0 || amount > 0.0 || (everything && (own_percent || own_amount))) {
@@ -2358,6 +2428,10 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 }
                 if (!line.link->balance.empty()) {
                     entry["balance"] = line.link->balance;
+                }
+                if (!line.link->problem.empty()) {
+                    // No reading of its quota: why, and when the tool last had one.
+                    entry["quota_problem"] = {{"reason", line.link->problem}, {"read_at", line.link->read_at.empty() ? json(nullptr) : json(line.link->read_at)}};
                 }
             }
             if (line.told) {
@@ -2550,6 +2624,9 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     if (json colab = colab_view(everything); !colab.is_null()) {
         load["colab"] = std::move(colab);
     }
+    if (json thunder = thunder_view(everything); !thunder.is_null()) {
+        load["thunder"] = std::move(thunder);
+    }
     return load;
 }
 
@@ -2569,6 +2646,34 @@ json ControlService::colab_use(const Session& session, const Window* window, con
         });
     }
     // Where the service writes to this session about work it left standing: its project's shared conversation.
+    json lobby = nullptr;
+    for (const auto& conversation : conversations_.list_for_session(session)) {
+        if (conversation.at("kind") == "lobby") {
+            lobby = conversation.at("conversation_id");
+            break;
+        }
+    }
+    return {{"session_id", session.session_id},
+            {"label", session.label},
+            {"window", window != nullptr ? json(window->name) : json(nullptr)},
+            {"conversation_id", std::move(lobby)}};
+}
+
+json ControlService::thunder_use(const Session& session, const Window* window, const json& args) {
+    if (text_setting(database_, "thunder_sessions").value_or("1") != "1") {
+        fail("THUNDER_LOCKED", "the operator does not let sessions operate Thunder Compute from here; it is done at the console. Ask the operator.");
+    }
+    const std::string tool = require_string(args, "tool", 80);
+    const std::string by = window != nullptr ? window->name : session.label;
+    if (optional_bool(args, "changes", false)) {
+        database_.transaction([&] {
+            EventScope scope;
+            scope.project_id = session.project_id;
+            scope.actor_id = session.session_id;
+            events_.append("thunder.used", scope, "thunder",
+                           {{"tool", tool}, {"detail", optional_string(args, "detail", 200).value_or("")}, {"window", by}});
+        });
+    }
     json lobby = nullptr;
     for (const auto& conversation : conversations_.list_for_session(session)) {
         if (conversation.at("kind") == "lobby") {
@@ -2639,6 +2744,29 @@ json ControlService::colab_state(const json& args) {
     return {{"kept", true}, {"bytes", colab_.dump().size()}};
 }
 
+bool ControlService::overtaken(std::string_view app, std::string_view pool, std::string_view said_at) {
+    const auto known = pools_.linked(app, pool.empty() ? std::string_view("default") : pool);
+    return known && known->problem.empty() && known->left && *known->left > 0 && !known->read_at.empty() &&
+           !said_at.empty() && known->read_at > said_at;
+}
+
+json ControlService::thunder_state(const json& args) {
+    if (!args.is_object()) {
+        fail("INVALID_ARGUMENT", "how Thunder Compute stands is an object");
+    }
+    if (args.dump().size() > kMaxThunderBytes) {
+        fail("INVALID_ARGUMENT", "Thunder state is at most 16384 bytes");
+    }
+    json kept = bounded_copy(args, 0);
+    if (kept.dump().size() > kMaxThunderBytes) {
+        fail("INVALID_ARGUMENT", "Thunder state is at most 16384 bytes");
+    }
+    thunder_ = std::move(kept);
+    thunder_at_ = clock_();
+    load_at_ = {};
+    return {{"kept", true}, {"bytes", thunder_.dump().size()}};
+}
+
 json ControlService::colab_view(bool everything) {
     if (!colab_.is_object() || clock_() - colab_at_ >= std::chrono::seconds(kColabSeconds)) {
         return nullptr;
@@ -2674,6 +2802,24 @@ json ControlService::colab_view(bool everything) {
     return view;
 }
 
+json ControlService::thunder_view(bool everything) {
+    if (!thunder_.is_object() || clock_() - thunder_at_ >= std::chrono::seconds(kThunderSeconds)) {
+        return nullptr;
+    }
+    const bool ready = thunder_.value("ready", false);
+    const std::int64_t instances = thunder_.value("instances", 0);
+    if (!ready && instances == 0) {
+        return nullptr;
+    }
+    json view = thunder_;
+    view["sessions_may_use"] = text_setting(database_, "thunder_sessions").value_or("1") == "1";
+    if (!everything) {
+        view.erase("by_instance");
+        view["note"] = "thunder_status lists instances; thunder_call creates, runs on and deletes them within the operator's limits.";
+    }
+    return view;
+}
+
 json ControlService::settings_view() {
     const MessageLimits limits = message_limits(database_);
     return {{"open_mode", open_mode(database_)},
@@ -2685,6 +2831,8 @@ json ControlService::settings_view() {
             {"alerts_enabled", text_setting(database_, "alerts_enabled").value_or("1") == "1"},
             // Whether sessions may operate Colab on this computer through the service.
             {"colab_sessions", text_setting(database_, "colab_sessions").value_or("1") == "1"},
+            // Whether sessions may operate Thunder Compute through the service.
+            {"thunder_sessions", text_setting(database_, "thunder_sessions").value_or("1") == "1"},
             // Whether Colab Playground and Cockpit Tools are started with the service, where installed.
             {"autostart_colab", text_setting(database_, "autostart_colab").value_or("1") == "1"},
             {"autostart_cockpit", text_setting(database_, "autostart_cockpit").value_or("1") == "1"},

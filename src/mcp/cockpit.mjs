@@ -33,6 +33,12 @@ const CLI_PLATFORM = { claude: 'claude_manager' };
 const USUAL_FOLDER = { codex: '.codex', claude: '.claude' };
 const CLI_NAMES = process.platform === 'win32' ? ['cockpit-cli.exe', 'cockpit-cli-bundled.exe', 'cockpit-cli.cmd'] : ['cockpit-cli'];
 const CALL_TIMEOUT_MS = 15_000;
+// Asking Cockpit to read a quota anew goes to the vendor and takes longer.
+const REFRESH_TIMEOUT_MS = 60_000;
+// A reading older than this, or one that failed, is read anew by itself, at most this often per account.
+const REFRESH_AFTER_MS = 30 * 60_000;
+// Platforms whose quotas Cockpit reads: for the others (Claude) every reading says "failed", which says nothing.
+const QUOTA_READ = new Set(['codex']);
 // A reading older than this says nothing about now.
 const QUOTA_MAX_AGE_MS = 6 * 3600_000;
 const MAX_ACCOUNTS = 24;
@@ -56,6 +62,37 @@ export function poolOf(folder) {
 function timeOf(value) {
   const at = typeof value === 'number' ? (value > 1e12 ? value : value * 1000) : typeof value === 'string' ? Date.parse(value) : NaN;
   return Number.isFinite(at) && at > 0 ? new Date(at).toISOString() : undefined;
+}
+
+/**
+ * Why an answer of "account quota" has nothing to go by: "failed" (Cockpit could not read it,
+ * e.g. a key that is no longer accepted), "stale" (Cockpit marks its reading as out of date)
+ * or "old" (read too long ago), with when it was last read. {} when there is no such reason.
+ */
+export function quotaProblem(answer, now = Date.now()) {
+  const quota = answer?.quota;
+  if (quota === null || typeof quota !== 'object') {
+    return { problem: 'failed' };
+  }
+  const read = timeOf(quota.updatedAt ?? quota.updated_at);
+  const when = read === undefined ? {} : { read_at: read };
+  if (quota.status === 'failed' || quota.status === 'error') {
+    return { problem: 'failed', ...when };
+  }
+  if (quota.status === 'stale') {
+    return { problem: 'stale', ...when };
+  }
+  if (read !== undefined && now - Date.parse(read) > QUOTA_MAX_AGE_MS) {
+    return { problem: 'old', ...when };
+  }
+  return {};
+}
+
+/** Whether a reading is worth asking Cockpit to take anew. */
+export function wantsRefresh(answer, now = Date.now()) {
+  const quota = answer?.quota;
+  const read = timeOf(quota?.updatedAt ?? quota?.updated_at);
+  return quota?.status !== 'available' || read === undefined || now - Date.parse(read) > REFRESH_AFTER_MS;
 }
 
 /**
@@ -206,7 +243,15 @@ export async function findCli(env = process.env) {
  * account is known, the same fields. `key` is the same for one account wherever it
  * appears, and nothing that leads back to it.
  */
-export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf(env), now = Date.now() } = {}) {
+// When each account was last read anew at Cockpit, by "<platform>/<id>": kept for the life of the gateway.
+const refreshedAt = new Map();
+
+/**
+ * `refresh`: "stale" reads anew, at Cockpit, an account whose reading failed or is old (at
+ * most every REFRESH_AFTER_MS); "all" reads every account anew now, which also tests that
+ * each still works. `checked` says how each account came out.
+ */
+export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf(env), now = Date.now(), refresh = 'none' } = {}) {
   if (dataDir === undefined) {
     return { accounts: [], known: [], problem: 'Cockpit Tools has no data on this computer' };
   }
@@ -217,7 +262,8 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
     return app !== undefined && entry.folder !== '' && entry.instance !== '__default__' && poolOf(entry.folder) !== USUAL_FOLDER[app];
   });
   const command = cli ?? (await findCli(env));
-  const ask = async (...args) => JSON.parse(await execute(command[0], [...command.slice(1), ...args, '--json']));
+  const ask = async (...args) => JSON.parse(await execute(command[0], [...command.slice(1), ...args, '--json'], args.includes('--refresh') ? REFRESH_TIMEOUT_MS : CALL_TIMEOUT_MS));
+  const checked = [];
   const keyOf = (platform, id) => createHash('sha256').update(`${platform}/${id}`).digest('hex').slice(0, 6);
   let problem;
   const told = new Map();
@@ -252,11 +298,31 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
         const key = keyOf(platform, account.id);
         const keyed = /api.?key/i.test(String(account.plan ?? ''));
         const entry = { app: APP_OF_PLATFORM[platform], key, account: keyed ? `API key ${key}` : shortName(account.email ?? account.name), plan: String(account.plan ?? '').toLowerCase().slice(0, 24) };
+        const id = `${platform}/${account.id}`;
+        let answer;
+        let refreshed = false;
         try {
-          Object.assign(entry, quotaOf(await ask('account', 'quota', named, account.id), now));
+          answer = await ask('account', 'quota', named, account.id);
         } catch {
-          // No reading for this one.
+          answer = undefined;
         }
+        // A prepaid key is read by Cockpit itself; its command line refuses to read one anew (quota_unsupported).
+        if (QUOTA_READ.has(platform) && !keyed && (refresh === 'all' || (refresh === 'stale' && wantsRefresh(answer, now) && now - (refreshedAt.get(id) ?? 0) > REFRESH_AFTER_MS))) {
+          refreshedAt.set(id, now);
+          try {
+            answer = await ask('account', 'quota', named, account.id, '--refresh');
+            refreshed = true;
+          } catch {
+            // What Cockpit had before stands.
+          }
+        }
+        const reading = answer === undefined ? {} : quotaOf(answer, now);
+        const problem = Object.keys(reading).length === 0 && QUOTA_READ.has(platform) ? (answer === undefined ? { problem: 'failed' } : quotaProblem(answer, now)) : {};
+        // A sound reading says when it was taken too: a client's older word that the quota was
+        // used up does not stand against it.
+        const readAt = Object.keys(reading).length > 0 ? timeOf(answer?.quota?.updatedAt ?? answer?.quota?.updated_at) : undefined;
+        Object.assign(entry, reading, problem, readAt === undefined ? {} : { read_at: readAt });
+        checked.push({ app: entry.app, account: entry.account, ok: problem.problem === undefined, ...(problem.problem ? { problem: problem.problem } : {}), ...(refreshed ? { refreshed: true } : {}), ...(QUOTA_READ.has(platform) ? {} : { untested: true }) });
         if (account.id === selected) {
           entry.current = true;
         }
@@ -273,7 +339,7 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
     }
     accounts.push(folder);
   }
-  return { accounts, known: [...told.values()], problem, complete: listed.complete === true && instances.length <= MAX_ACCOUNTS };
+  return { accounts, known: [...told.values()], problem, checked, complete: listed.complete === true && instances.length <= MAX_ACCOUNTS };
 }
 
 /**
@@ -281,21 +347,28 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
  * folders. Quiet on a computer without Cockpit. Returns a function that stops it.
  */
 export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, say, env = process.env }) {
-  let busy = false;
+  let busy = Promise.resolve();
+  let running = false;
   let last = '';
   let told = false;
-  async function round() {
-    if (busy) {
-      return;
+  async function round(refresh = 'stale') {
+    if (running && refresh !== 'all') {
+      return undefined;
     }
-    busy = true;
+    // One reading at a time; one that was asked for waits for the one under way.
+    const turn = busy.then(() => once(refresh));
+    busy = turn.catch(() => undefined);
+    return turn;
+  }
+  async function once(refresh) {
+    running = true;
     try {
       const dataDir = dataDirOf(env);
       // Never there: nothing to say. Gone since: say so once, so that what was told is dropped.
       if (dataDir === undefined && !told) {
-        return;
+        return { checked: [], problem: 'Cockpit Tools has no data on this computer' };
       }
-      const { accounts, known, problem, complete } = await readAccounts({ env, dataDir });
+      const { accounts, known, problem, checked, complete } = await readAccounts({ env, dataDir, refresh });
       const response = await fetch(`${coreUrl}/api/v1/running/accounts`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
@@ -314,21 +387,29 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
         last = state;
         say(state);
       }
+      return { checked, folders: accounts.length, ...(problem === undefined ? {} : { problem }) };
     } catch (error) {
       if (error.message !== last) {
         last = error.message;
         say(`Cockpit Tools link failed: ${error.message}`);
       }
+      if (refresh === 'all') {
+        throw error;
+      }
+      return undefined;
     } finally {
-      busy = false;
+      running = false;
     }
   }
-  const first = setTimeout(round, Math.min(3000, intervalMs));
-  const timer = setInterval(round, intervalMs);
+  const first = setTimeout(() => void round(), Math.min(3000, intervalMs));
+  const timer = setInterval(() => void round(), intervalMs);
   first.unref();
   timer.unref();
-  return () => {
+  const stop = () => {
     clearTimeout(first);
     clearInterval(timer);
   };
+  // The operator's "refresh and check": every account read anew at Cockpit now, and told at once.
+  stop.refreshNow = () => round('all');
+  return stop;
 }

@@ -19,7 +19,12 @@ import { freePort, repoRoot, startService } from '../support/service.mjs';
 // What all clients carry at all times, in bytes. Raise a budget only for something a
 // caller cannot do without; a longer explanation is not that.
 const INSTRUCTIONS_BYTES = 2200;
-const TOOL_LIST_BYTES = 31600;
+// 33700: raised for code_version (sources and the version ledger), a tool no caller can do without,
+// and its configure action, by which scheduling sessions change a source (the operator asked for it).
+// 35400: raised for thunder_status and thunder_call (Thunder Compute instances, which no caller can reach otherwise).
+// 36700: raised for compute_exec (code, files and jobs on Colab and Thunder, recorded against the
+// code ledger: one tool for both, which no caller can do without) and the Drive refusals it brought.
+const TOOL_LIST_BYTES = 36700;
 const DESCRIPTION_BYTES = 1100;
 
 const runId = randomBytes(4).toString('hex');
@@ -81,7 +86,7 @@ describe('what a session is handed stays lean', { concurrency: false }, () => {
       assert.ok(instructions.includes(word), `the instructions name ${word}`);
     }
     const { tools } = await codex.listTools();
-    assert.equal(tools.length, 32);
+    assert.equal(tools.length, 36);
     assert.ok(bytes(tools) <= TOOL_LIST_BYTES, `the tool list is ${bytes(tools)} bytes`);
     for (const listed of tools) {
       assert.ok(listed.description.length > 20 && bytes(listed.description) <= DESCRIPTION_BYTES, `${listed.name}: ${bytes(listed.description)} bytes of description`);

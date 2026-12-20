@@ -142,6 +142,8 @@ public:
         std::string resets_at;             // when that window starts anew
         std::string balance;               // what is left on a prepaid key, as the tool says it
         bool current = false;              // the one the tool itself has selected for the application
+        std::string problem;               // why there is no reading of its quota: "failed", "stale" or "old"
+        std::string read_at;               // when the tool last read its quota, where it says so
     };
     // Gateway: {source, accounts: [{app, pool, home?, key?, ...}], known: [{app, key, account?,
     // plan?, left?, resets_at?, balance?, current?}], problem?}. `known` is every account the
@@ -218,6 +220,10 @@ public:
     // left is not known; then the fewest tasks, then the one listed first. None when none
     // has room.
     static constexpr std::int64_t kUnknownLeft = 50;
+    // An account with this little left, or whose quota the tool could not read, is used only
+    // when no other account has room: like a reserve.
+    static constexpr std::int64_t kLowLeft = 10;
+    static constexpr int kLastResort = 3;
     static std::optional<std::size_t> next_of(const std::vector<Candidate>& candidates);
     // The accounts the next `count` tasks start under, one after the other, each counted as
     // running when the next is chosen; fewer when the accounts run out of room.

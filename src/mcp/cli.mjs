@@ -9,7 +9,7 @@
 //   node src/mcp/cli.mjs --client grok tools
 //   node src/mcp/cli.mjs --client grok call <tool> [arguments]
 //   node src/mcp/cli.mjs --client grok listen [--timeout 50] [--interval 2]
-//   node src/mcp/cli.mjs --client grok respond <request_id> [--failed] (--text TEXT | --file PATH)
+//   node src/mcp/cli.mjs --client grok respond <request_id> [--failed | --progress] (--text TEXT | --file PATH)
 //   node src/mcp/cli.mjs --client grok wake set --url URL (--key KEY | --key-file PATH) [--with-text]
 //   node src/mcp/cli.mjs --client grok wake test [--wait 150] | status | remove
 //
@@ -145,6 +145,12 @@ if (!['call', 'listen', 'respond', 'wake'].includes(command)) {
 }
 
 const bridge = createBridge(options, (line) => console.error(`[acm] ${line}`));
+const hostOperation = command === 'call' ? rest[0] : command;
+const startupRefusal = bridge.hostRefusal(hostOperation);
+if (startupRefusal !== undefined) {
+  print({ ok: false, error: startupRefusal });
+  process.exitCode = 1;
+} else {
 await bridge.start();
 
 /** Thrown after a refusal was printed, to end the command with exit code 1. */
@@ -185,11 +191,13 @@ if (command === 'call') {
     usage('respond needs the request id');
   }
   const failed = list.includes('--failed') && list.splice(list.indexOf('--failed'), 1).length === 1;
+  // An interim report: the request stays open and its requester sees how far it is.
+  const progress = list.includes('--progress') && list.splice(list.indexOf('--progress'), 1).length === 1;
   const texts = [...take(list, '--text'), ...take(list, '--file').map(readText)];
-  if (texts.length !== 1 || list.length > 0) {
-    usage('respond needs exactly one of --text TEXT or --file PATH');
+  if (texts.length !== 1 || list.length > 0 || (failed && progress)) {
+    usage('respond needs exactly one of --text TEXT or --file PATH, and at most one of --failed and --progress');
   }
-  print({ ok: true, result: await run('bot_respond', { request_id: requestId, ok: !failed, result: texts[0] }) });
+  print({ ok: true, result: await run('bot_respond', { request_id: requestId, ok: !failed, result: texts[0], ...(progress && { final: false }) }) });
 } else if (command === 'wake') {
   const [action, ...list] = rest;
   const own = (body) => run('own_wake_hook', body);
@@ -336,17 +344,27 @@ if (command === 'call') {
     }));
     const owed = owedOf(caught);
     const owedNote = owed.length > 0 ? caught.awaiting_your_reply.note : undefined;
+    // Each request with the command that settles it, whole: whoever does the work (also another
+    // conversation it is handed to) reports through it, or the requester never hears.
+    const settled = (request) => ({ ...request, settle_with: `ACM respond ${request.request_id} --file <result_file>` });
+    const requestsNote = pulled.requests.length + unfinished.length > 0
+      ? 'Report every request with its settle_with command: --progress for an interim report (it stays open), --failed for a blocker. A message elsewhere does not close it; when you hand one to another conversation, pass the whole request_id and this command along.'
+      : undefined;
+    const withdrawnNote = pulled.withdrawn?.length > 0
+      ? 'The requester withdrew these requests; stop work on them and do not call bot_respond.'
+      : undefined;
     // Noted as told with every pass that hands the list out, whatever else that pass carries.
     const owedNews = owed.length > 0 && owedIsNews(owed);
-    if (pulled.requests.length > 0 || conversations.length > 0 || caught.bot_results.length > 0 || owedNews) {
-      print({ ok: true, result: { event: 'work', requests: pulled.requests, unanswered_requests: unfinished, conversations, owed_replies: owed, owed_note: owedNote, bot_results: caught.bot_results, you: { session_id: caught.session_id, label: caught.label } } });
+    if (pulled.requests.length > 0 || pulled.withdrawn?.length > 0 || conversations.length > 0 || caught.bot_results.length > 0 || owedNews) {
+      print({ ok: true, result: { event: 'work', requests: pulled.requests.map(settled), unanswered_requests: unfinished.map(settled), ...(pulled.withdrawn?.length > 0 && { withdrawn_requests: pulled.withdrawn, withdrawn_note: withdrawnNote }), requests_note: requestsNote, conversations, owed_replies: owed, owed_note: owedNote, bot_results: caught.bot_results, you: { session_id: caught.session_id, label: caught.label } } });
       break;
     }
     if (Date.now() + interval * 1000 > deadline) {
-      print({ ok: true, result: { event: 'idle', waited_seconds: timeout, unanswered_requests: unfinished, owed_replies: owed, owed_note: owedNote } });
+      print({ ok: true, result: { event: 'idle', waited_seconds: timeout, unanswered_requests: unfinished.map(settled), requests_note: requestsNote, owed_replies: owed, owed_note: owedNote } });
       break;
     }
     await new Promise((done) => setTimeout(done, interval * 1000));
   }
+}
 }
 }

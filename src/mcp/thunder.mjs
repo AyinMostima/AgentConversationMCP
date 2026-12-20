@@ -1,0 +1,1672 @@
+// Thunder gateway for setup, catalog, instances, limits, reminders, and idle protection.
+// Setup is performed by thunder-setup.mjs. Instances are created and managed within
+// configured limits, with reminders and automatic deletion for idle resources.
+// The Drive mount scripts run on instances while API tokens and rclone.conf
+// contents stay private and are scrubbed from all outward results.
+
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  renameSync,
+  chmodSync,
+  rmSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { systemNotification } from './alerts.mjs';
+
+const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'thunder');
+// Where Colab mounts Drive; Thunder instances mount it there too.
+export const DRIVE_PATH = '/content/drive/MyDrive';
+
+export const THUNDER_TOOLS = new Set(['thunder_status', 'thunder_call']);
+// Instances and GPUs are not counted by default (null): money is what the operator caps.
+const DEFAULT_LIMITS = {
+  max_instances: null,
+  max_gpus: null,
+  max_per_hour_usd: 6,
+};
+const DEFAULT_IDLE = {
+  remind_after_hours: 3,
+  auto_delete_after_hours: null,
+  idle_minutes: 60,
+  idle_action: 'remind',
+};
+const DEFAULTS = { template: 'base', disk_gb: 100, hours: null };
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const iso = (value) => new Date(value).toISOString();
+const round = (n, digits = 2) => Number(Number(n || 0).toFixed(digits));
+const short = (v, n = 300) =>
+  String(v ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, n);
+const shellQuote = (value) => `'${String(value).replaceAll(/'/g, "'\\''")}'`;
+
+class Refusal extends Error {
+  constructor(code, message, details = {}, status = 400) {
+    super(message);
+    this.code = code;
+    this.details = details;
+    this.status = status;
+  }
+}
+
+export function scrub(text, secrets = []) {
+  let out = String(text ?? '');
+  for (const secret of secrets)
+    if (secret) out = out.split(String(secret)).join('***');
+  return out.slice(0, 2000);
+}
+
+export function estimatePerHour(catalog, { spec, vcpus, disk_gb }) {
+  const pricing =
+    catalog?.pricing?.pricing ??
+    catalog?.pricing ??
+    catalog?.prices ??
+    catalog ??
+    {};
+  const item =
+    catalog?.specs?.specs?.[spec] ??
+    catalog?.specs?.[spec] ??
+    catalog?.specs?.find?.((x) => x.spec === spec);
+  const base = Number(pricing[spec]);
+  const first = Number(item?.vcpuOptions?.[0] ?? item?.vcpus?.[0] ?? 0);
+  const extra =
+    Number(pricing.additional_vcpus ?? 0) * Math.max(0, Number(vcpus) - first);
+  return round(
+    base + extra + Number(pricing.disk_gb ?? 0) * Number(disk_gb),
+    5,
+  );
+}
+
+export function shapeCatalog(pricing, specs, status, templates) {
+  const p = pricing?.pricing ?? pricing ?? {};
+  const s = specs?.specs ?? specs ?? {};
+  const st = status?.specs ?? status ?? {};
+  return {
+    specs: Object.entries(s).map(([key, value]) => ({
+      spec: key,
+      gpu: key.replace(/_x\d+$/, ''),
+      gpus: value.gpuCount,
+      display: value.displayName,
+      vram_gb: value.vramGB,
+      vcpus: value.vcpuOptions ?? [],
+      ram_per_vcpu_gb: value.ramPerVCPUGiB,
+      disk_gb: [value.storageGB?.min, value.storageGB?.max],
+      available: st[key] === 'available',
+      per_hour: Number(p[key] ?? 0),
+    })),
+    templates: Object.entries(templates?.templates ?? templates ?? {}).map(
+      ([name, value]) => ({
+        name,
+        display: value.displayName ?? name,
+        ports: value.openPorts ?? [],
+      }),
+    ),
+    prices: {
+      additional_vcpus: Number(p.additional_vcpus ?? 0),
+      disk_gb: Number(p.disk_gb ?? 0),
+      snapshot_gb: Number(p.snapshot_gb ?? 0),
+    },
+    read_at: new Date().toISOString(),
+  };
+}
+
+// What the recorded instances cost between two moments (ms), by their hourly price.
+export function spentBetween(registry, since, now = Date.now()) {
+  return round(
+    Object.values(registry ?? {}).reduce((sum, item) => {
+      const start = new Date(item.created_at ?? now).getTime();
+      const end = new Date(item.ended_at ?? now).getTime();
+      const hours =
+        Math.max(0, Math.min(end, now) - Math.max(start, since)) / 3600_000;
+      return sum + Number(item.per_hour ?? 0) * hours;
+    }, 0),
+    4,
+  );
+}
+
+export function spent24h(registry, now = Date.now()) {
+  return spentBetween(registry, now - 24 * 3600_000, now);
+}
+
+// Thunder's API tells no balance: the operator enters it, and what AGORA saw spent since is
+// taken off. The trend has one point per hour over the last day (from the entry at the
+// earliest), so the console can draw where it is heading.
+export function balanceView(balance, registry, perHour, now = Date.now()) {
+  if (!balance || !Number.isFinite(Number(balance.usd))) return null;
+  const setAt = new Date(balance.at).getTime();
+  const at = (moment) => round(Number(balance.usd) - spentBetween(registry, setAt, moment), 2);
+  const estimate = at(now);
+  const from = Math.max(setAt, now - 24 * 3600_000);
+  const trend = [];
+  for (let moment = from; moment < now; moment += 3600_000) trend.push(at(moment));
+  trend.push(estimate);
+  return {
+    entered_usd: Number(balance.usd),
+    entered_at: balance.at,
+    estimate_usd: estimate,
+    hours_left: perHour > 0 ? round(Math.max(0, estimate) / perHour, 1) : null,
+    trend,
+  };
+}
+
+function atomic(path, value, mode, raw = false) {
+  mkdirSync(join(path, '..'), { recursive: true });
+  const part = `${path}.part`;
+  writeFileSync(
+    part,
+    raw ? String(value) : `${JSON.stringify(value, null, 1)}\n`,
+  );
+  if (mode) chmodSync(part, mode);
+  renameSync(part, path);
+}
+function atomicText(path, value, mode) {
+  mkdirSync(join(path, '..'), { recursive: true });
+  const part = `${path}.part`;
+  writeFileSync(part, `${String(value)}\n`);
+  if (mode) chmodSync(part, mode);
+  renameSync(part, path);
+}
+
+function runDefault(command, args, { input, timeoutMs = 120000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const stdout = [];
+    const stderr = [];
+    let timedOut = false;
+    child.stdout.on('data', (x) => stdout.push(x));
+    child.stderr.on('data', (x) => stderr.push(x));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, timeoutMs);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ code: 1, stdout: '', stderr: error.message, timedOut });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({
+        code: code ?? 1,
+        stdout: Buffer.concat(stdout).toString(),
+        stderr: Buffer.concat(stderr).toString(),
+        timedOut,
+      });
+    });
+    if (input !== undefined) child.stdin.end(input);
+    else child.stdin.end();
+  });
+}
+
+export function startThunder({
+  coreUrl,
+  adminToken,
+  dataDir,
+  setup,
+  callCore,
+  apiBase,
+  fetchImpl = fetch,
+  run = runDefault,
+  intervalMs = 60000,
+  tickMs = 30000,
+  say = () => undefined,
+  env = process.env,
+  notifyUser = env.ACM_ALERTS === 'off' ? () => undefined : systemNotification,
+}) {
+  const dir = join(dataDir, 'thunder');
+  const configFile = join(dir, 'config.json');
+  const instancesFile = join(dir, 'instances.json');
+  let config = {
+    limits: { ...DEFAULT_LIMITS },
+    idle: { ...DEFAULT_IDLE },
+    ssh_user: 'ubuntu',
+    defaults: { ...DEFAULTS },
+  };
+  let registry = {};
+  let pricing;
+  let specs;
+  let status;
+  let templates;
+  let catalogAt = 0;
+  let listedAt = 0;
+  let listed = {};
+  const recent = [];
+  let stopped = false;
+  let syncBusy = false;
+  let tickBusy = false;
+  let liveTokenState = 'missing';
+  let postedNotReady = false;
+  try {
+    if (existsSync(configFile))
+      config = { ...config, ...JSON.parse(readFileSync(configFile, 'utf8')) };
+    // There is no daily cap any more: one kept from before is dropped.
+    if (config.limits) {
+      const { daily_cap_usd: _dropped, ...limits } = config.limits;
+      config.limits = { ...DEFAULT_LIMITS, ...limits };
+    }
+  } catch (error) {
+    say(`[WARN] Thunder config could not be read: ${scrub(error.message)}`);
+  }
+  try {
+    if (existsSync(instancesFile))
+      registry = JSON.parse(readFileSync(instancesFile, 'utf8'));
+  } catch (error) {
+    say(`[WARN] Thunder registry could not be read: ${scrub(error.message)}`);
+  }
+  const secrets = () => [];
+  const setupState = async () => {
+    const value = await setup.state();
+    liveTokenState = value.token?.state ?? 'missing';
+    return value;
+  };
+  function defaultDriveRemote(setupValue) {
+    return `${setupValue?.drive?.remote ?? 'gdrive'}:`;
+  }
+  function saveConfig() {
+    atomic(configFile, config);
+  }
+  function publicConfig() {
+    return { ...config };
+  }
+  function saveRegistry() {
+    atomic(instancesFile, registry);
+  }
+  function addRecent(what, by, ok = true) {
+    recent.push({
+      at: new Date().toISOString(),
+      what: short(what, 120),
+      by: short(by, 40),
+      ok,
+    });
+    if (recent.length > 12) recent.splice(0, recent.length - 12);
+  }
+  async function api(path, { method = 'GET', body, auth = true } = {}) {
+    const headers = { 'content-type': 'application/json' };
+    try {
+      const requestHeaders = { ...headers };
+      if (!auth) delete requestHeaders.authorization;
+      const response = await setup.thunderCall(path, {
+        method,
+        headers: requestHeaders,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        timeoutMs: 20000,
+        auth,
+      });
+      let data = {};
+      try {
+        data = JSON.parse(response.text);
+      } catch {
+        data = {};
+      }
+      if (response.status >= 200 && response.status < 300) return data;
+      if (response.status === 409 || data.error === 'quota_exceeded')
+        throw new Refusal('QUOTA_EXCEEDED', scrub(data.message ?? 'Thunder quota exceeded'), { quota: data.quota }, 409);
+      if (response.status === 503)
+        throw new Refusal('THUNDER_BUSY', scrub(data.message ?? 'Thunder is temporarily unavailable'), {}, 503);
+      if (response.status === 401 || response.status === 403)
+        throw new Refusal('TOKEN_INVALID', 'Thunder API token is invalid', {}, 401);
+      throw new Refusal('THUNDER_REFUSED', scrub(data.message ?? data.error ?? `Thunder API ${response.status}`), { code: data.code }, response.status);
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
+      throw new Refusal(
+        'THUNDER_BUSY',
+        scrub(error.message, secrets()),
+        {},
+        503,
+      );
+    }
+  }
+  async function loadCatalog(force = false) {
+    if (!force && pricing && Date.now() - catalogAt < 600000) return;
+    [pricing, specs, status, templates] = await Promise.all([
+      api('/v2/pricing', { auth: false }),
+      api('/v2/specs', { auth: false }),
+      api('/v2/status', { auth: false }),
+      api('/v1/thunder-templates', { auth: false }),
+    ]);
+    catalogAt = Date.now();
+  }
+  async function listInstances(force = false) {
+    if (!force && Date.now() - listedAt < 15000) return listed;
+    const raw = await api('/v1/instances/list');
+    listed = Object.fromEntries(
+      Object.entries(raw ?? {}).map(([id, item]) => [
+        id,
+        { ...item, id: item.id ?? id },
+      ]),
+    );
+    listedAt = Date.now();
+    return listed;
+  }
+  async function checkSetup() {
+    return setupState();
+  }
+  function validateSettings(next) {
+    const allowed = new Set([
+      'limits',
+      'idle',
+      'ssh_user',
+      'defaults',
+    ]);
+    for (const key of Object.keys(next))
+      if (!allowed.has(key))
+        throw new Refusal('INVALID_ARGUMENT', `unknown setting ${key}`);
+    const groups = {
+      limits: DEFAULT_LIMITS,
+      idle: DEFAULT_IDLE,
+      defaults: DEFAULTS,
+    };
+    const ranges = {
+      max_instances: [0, 16],
+      max_gpus: [0, 64],
+      max_per_hour_usd: [0, 500],
+      remind_after_hours: [0.25, 72],
+      auto_delete_after_hours: [0.25, 168],
+      idle_minutes: [10, 720],
+      disk_gb: [10, 4000],
+      hours: [0.1, 168],
+    };
+    for (const [group, values] of Object.entries(groups)) {
+      const given = next[group];
+      if (given === undefined) continue;
+      if (!given || typeof given !== 'object' || Array.isArray(given))
+        throw new Refusal('INVALID_ARGUMENT', `${group} must be an object`);
+      for (const [key, value] of Object.entries(given)) {
+        if (!(key in values))
+          throw new Refusal(
+            'INVALID_ARGUMENT',
+            `unknown setting ${group}.${key}`,
+          );
+        if (key === 'template') {
+          if (
+            typeof value !== 'string' ||
+            value.length === 0 ||
+            value.length > 64
+          )
+            throw new Refusal(
+              'INVALID_ARGUMENT',
+              'template must be non-empty and <=64 characters',
+            );
+          continue;
+        }
+        if (
+          value === null &&
+          (key === 'auto_delete_after_hours' || key === 'hours' || key === 'max_instances' || key === 'max_gpus')
+        )
+          continue;
+        const range = ranges[key];
+        if (
+          range &&
+          (!Number.isFinite(Number(value)) ||
+            Number(value) < range[0] ||
+            Number(value) > range[1])
+        )
+          throw new Refusal(
+            'INVALID_ARGUMENT',
+            `${key} is outside its allowed range`,
+          );
+      }
+    }
+    if (
+      next.idle?.idle_action !== undefined &&
+      !['remind', 'delete', 'off'].includes(next.idle.idle_action)
+    )
+      throw new Refusal(
+        'INVALID_ARGUMENT',
+        'idle_action must be remind, delete or off',
+      );
+    if (
+      next.ssh_user !== undefined &&
+      (typeof next.ssh_user !== 'string' ||
+        !/^[a-z_][a-z0-9_-]{0,31}$/.test(next.ssh_user))
+    )
+      throw new Refusal('INVALID_ARGUMENT', 'ssh_user is invalid');
+  }
+  function stateView(shortForm = false) {
+    const values = Object.values(registry).filter((x) => !x.ended_at);
+    const gpus = values.reduce(
+      (n, x) => n + Number(x.gpus ?? x.spec?.match(/_x(\d+)/)?.[1] ?? 1),
+      0,
+    );
+    const per = round(
+      values.reduce((n, x) => n + Number(x.per_hour ?? 0), 0),
+      4,
+    );
+    const spent = spent24h(registry);
+    const room = {
+      instances: config.limits.max_instances == null ? null : Math.max(0, config.limits.max_instances - values.length),
+      gpus: config.limits.max_gpus == null ? null : Math.max(0, config.limits.max_gpus - gpus),
+      per_hour_usd: round(Math.max(0, config.limits.max_per_hour_usd - per), 4),
+    };
+    const result = {
+      ready: liveTokenState === 'ok',
+      instances: values.length,
+      gpus,
+      per_hour: per,
+      limits: config.limits,
+      room,
+      spent_24h_usd: spent,
+      read_at: new Date().toISOString(),
+      note: 'thunder_status lists instances; thunder_call creates, runs on and deletes them within the operator limits.',
+    };
+    if (!shortForm)
+      result.by_instance = values.map((x) => ({
+        name: x.name,
+        spec: x.spec,
+        status: x.status ?? 'UNKNOWN',
+        by: x.by?.label ?? x.by ?? 'elsewhere',
+        delete_at: x.delete_at ?? null,
+      }));
+    return result;
+  }
+  async function tell(instance, message, urgent = false) {
+    const owner = instance.by;
+    const operatorMessage = (value) => {
+      const text = String(value).replace(/^\[Thunder\]\s*/, '');
+      let match = /^(\S+) \(([^)]+)\) has run ([\d.]+) h at ~\$([\d.]+)\/h \(~\$([\d.]+) total\)\./.exec(text);
+      if (match) return `Thunder 实例 ${match[1]} 已运行 ${Number(match[3]).toFixed(1)} 小时（约 $${match[5]}）。用完请在控制台删除，或延长保留。`;
+      match = /^(\S+) will be deleted in 10 minutes\.$/.exec(text);
+      if (match) return `Thunder 实例 ${match[1]} 将于 10 分钟后自动删除。`;
+      match = /^could not delete (\S+) after 12 retries: (.*)$/.exec(text);
+      if (match) return `Thunder 实例 ${match[1]} 自动删除失败：${match[2]}`;
+      match = /^(\S+) was deleted\.$/.exec(text);
+      if (match) return `Thunder 实例 ${match[1]} 已自动删除。`;
+      match = /^(\S+) has been idle for (\d+) minutes\.$/.exec(text);
+      if (match) return `Thunder 实例 ${match[1]} 已空闲 ${match[2]} 分钟。`;
+      match = /^(\S+) is no longer listed and was marked gone\.$/.exec(text);
+      if (match) return `Thunder 实例 ${match[1]} 已不再出现在列表中，已标记为消失。`;
+      return `Thunder：${text}`;
+    };
+    try {
+      if (
+        owner?.conversation_id &&
+        owner.session_id &&
+        typeof adminToken === 'function'
+      ) {
+        const url = `${coreUrl}/api/v1/conversations/${encodeURIComponent(owner.conversation_id)}/messages`;
+        const send = (extra) =>
+          fetchImpl(url, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-acm-admin-token': adminToken(),
+            },
+            body: JSON.stringify({
+              body: `${String(message).startsWith('[Thunder]') ? '' : '[Thunder] '}${message}`.slice(
+                0,
+                1800,
+              ),
+              recipient_session_ids: [owner.session_id],
+              urgent,
+              idempotency_key: `thunder-${instance.uuid}-${short(message, 60)}`,
+              ...extra,
+            }),
+          })
+            .then((response) => response.json())
+            .catch(() => ({ ok: false }));
+        const first = owner.window
+          ? await send({ to_windows: [owner.window] })
+          : { ok: false };
+        if (!first.ok) await send({});
+      } else if (owner === 'operator' || owner === 'elsewhere' || !owner) {
+        notifyUser({
+          title: 'AGORA · Thunder',
+          text: operatorMessage(message).slice(0, 300),
+        });
+      }
+      say(`[Thunder] ${message}`);
+    } catch (error) {
+      say(
+        `[WARN] Thunder notification failed: ${scrub(error.message, secrets())}`,
+      );
+    }
+  }
+  async function postState() {
+    if (stopped || typeof adminToken !== 'function') return;
+    const ready = liveTokenState === 'ok';
+    if (!ready && postedNotReady) return;
+    const body = ready ? stateView(false) : { ready: false, instances: 0 };
+    try {
+      await fetchImpl(`${coreUrl}/api/v1/running/thunder`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-acm-admin-token': adminToken(),
+        },
+        body: JSON.stringify(body),
+      });
+      postedNotReady = !ready;
+    } catch (error) {
+      say(
+        `[WARN] Thunder state sync failed: ${scrub(error.message, secrets())}`,
+      );
+    }
+  }
+  function resolveInstance(key) {
+    const found = Object.values(registry).find(
+      (x) =>
+        !x.ended_at &&
+        (x.uuid === key || x.id === String(key) || x.name === key),
+    );
+    if (!found)
+      throw new Refusal(
+        'UNKNOWN_INSTANCE',
+        `unknown Thunder instance ${short(key, 80)}`,
+        {},
+        404,
+      );
+    return found;
+  }
+  function ensureMine(instance, who) {
+    if (who === 'operator' || instance.by === 'operator') return;
+    if (instance.by?.session_id !== who.session_id)
+      throw new Refusal(
+        'NOT_YOURS',
+        'that Thunder instance belongs to another session',
+        {},
+        403,
+      );
+  }
+  // AGORA's own key pair, made once. Instances already made trust the one in <dataDir>/thunder,
+  // so that one stays in use where it exists; a new setup keeps it in <dataDir>/thunder/ssh.
+  function keyFile() {
+    const older = join(dir, 'id_ed25519');
+    return existsSync(older) ? older : join(dir, 'ssh', 'id_ed25519');
+  }
+  // Each instance's host key on its own: Thunder hands the same address and port to later
+  // instances, whose keys differ, so one shared file would refuse them. Within one instance's
+  // life a changed key is still refused.
+  function hostsFile(instance) {
+    const folder = join(dirname(keyFile()), 'known_hosts.d');
+    mkdirSync(folder, { recursive: true });
+    return join(folder, String(instance.uuid ?? instance.id).replace(/[^A-Za-z0-9._-]/g, '_'));
+  }
+  function forgetHost(instance) {
+    try {
+      rmSync(hostsFile(instance), { force: true });
+    } catch {
+      // nothing to forget
+    }
+  }
+  async function ensureKey() {
+    const key = keyFile();
+    const pub = `${key}.pub`;
+    mkdirSync(dirname(key), { recursive: true });
+    if (!existsSync(key)) {
+      const sshKeygen = env.ACM_SSH_KEYGEN || 'ssh-keygen';
+      const result = await run(
+        sshKeygen,
+        ['-t', 'ed25519', '-N', '', '-C', 'agora-thunder', '-f', key],
+        { timeoutMs: 20000 },
+      );
+      if (result.code !== 0) return null;
+    }
+    return existsSync(pub) ? readFileSync(pub, 'utf8').trim() : null;
+  }
+  async function ssh(
+    instance,
+    script,
+    inputPrefix = '',
+    timeoutMs = 15 * 60_000,
+    remoteArgs = [],
+  ) {
+    if (!instance.ip || !instance.port)
+      throw new Refusal(
+        'SSH_UNAVAILABLE',
+        'instance has no SSH address yet',
+        {},
+        503,
+      );
+    const key = instance.key_file ?? keyFile();
+    const executable = env.ACM_THUNDER_SSH || 'ssh';
+    const args = [
+      '-i',
+      key,
+      '-p',
+      String(instance.port),
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ConnectTimeout=15',
+      '-o',
+      'StrictHostKeyChecking=accept-new',
+      '-o',
+      `UserKnownHostsFile=${hostsFile(instance)}`,
+      `${config.ssh_user || 'ubuntu'}@${instance.ip}`,
+      'bash',
+      '-l',
+      '-s',
+      '--',
+      ...remoteArgs,
+    ];
+    const command = executable.toLowerCase().endsWith('.mjs')
+      ? process.execPath
+      : executable;
+    const commandArgs = executable.toLowerCase().endsWith('.mjs')
+      ? [executable, ...args]
+      : args;
+    return run(command, commandArgs, {
+      input: `${inputPrefix}${script}`,
+      timeoutMs,
+    });
+  }
+  // Drive on an instance, where Colab has it (/content/drive/MyDrive), so Colab code runs as it is.
+  // The credential goes over stdin (umask 077) and leaves with a drained unmount.
+  async function driveAction(i, action, { remote: wanted, path: wantedPath } = {}) {
+    const setupValue = await setupState();
+    if (setupValue.drive?.state !== 'ok')
+      throw new Refusal('SETUP_INCOMPLETE', 'Drive is not set up at the console');
+    const remote = wanted ?? i.drive?.remote ?? defaultDriveRemote(setupValue);
+    const path = wantedPath ?? i.drive?.path ?? DRIVE_PATH;
+    if (action === 'mount' && i.drive?.state === 'fuse' && (i.drive.remote !== remote || i.drive.path !== path))
+      throw new Refusal('DRIVE_MOUNTED', `Drive is mounted there from ${i.drive.remote} at ${i.drive.path}: unmount it first`, {}, 409);
+    const script = readFileSync(join(SCRIPTS, action === 'mount' ? 'drive-mount.sh' : 'drive-unmount.sh'), 'utf8');
+    let input = '';
+    if (action === 'mount') {
+      const confPath = join(dir, 'rclone.conf');
+      if (!existsSync(confPath))
+        throw new Refusal('SETUP_INCOMPLETE', 'Drive is not set up at the console');
+      const conf = readFileSync(confPath, 'utf8');
+      const marker = `AGORA_${randomBytes(6).toString('hex')}`;
+      input += `(umask 077; mkdir -p ~/.config/rclone; cat > ~/.config/rclone/rclone.conf <<'${marker}'\n${conf}\n${marker}\n)\n`;
+    }
+    const remoteArgs = action === 'mount' ? [remote, path] : action === 'status' ? ['--status', path] : [path];
+    const result = await ssh(i, `${script}\n`, input, 15 * 60_000, remoteArgs);
+    if (action === 'mount' && result.code === 43)
+      throw new Refusal('DRIVE_MOUNTED', `another remote is mounted at ${path}: unmount it first (${short(result.stdout, 120)})`, {}, 409);
+    if (action === 'mount' && result.code === 42)
+      throw new Refusal('DRIVE_NO_FUSE', 'This instance has no /dev/fuse, so Drive cannot be mounted. Jobs with results still copy them to Drive (compute_exec job).', {}, 409);
+    if (action === 'mount' && result.code === 0)
+      i.drive = { state: 'fuse', remote, path, at: new Date().toISOString() };
+    else if (action === 'unmount' && result.code === 0) i.drive = { state: 'none' };
+    saveRegistry();
+    const out = scrub(result.stdout, secrets());
+    return {
+      state: i.drive?.state ?? 'none',
+      path,
+      ...(i.drive?.state === 'fuse' ? { remote } : {}),
+      exit: result.code,
+      ...(/upload_cap=reached/.test(out) ? { upload_cap: 'reached: Google takes no more uploads today (750 GB a day)' } : {}),
+      output: out,
+    };
+  }
+  async function create(args, who, operator = false) {
+    const name = String(args.name ?? '').trim();
+    if (!NAME_RE.test(name) || /^(unknown|unnamed|untitled)$/i.test(name))
+      throw new Refusal(
+        'NAME_REQUIRED',
+        'name is required and must describe the instance',
+      );
+    if (
+      Object.values(registry).some((x) => !x.ended_at && x.name === name) ||
+      Object.values(listed).some((x) => x.name === name)
+    )
+      throw new Refusal(
+        'NAME_TAKEN',
+        `an instance named ${name} already exists`,
+      );
+    await loadCatalog();
+    const gpu = String(args.gpu ?? args.spec ?? '');
+    const spec = gpu.includes('_x')
+      ? gpu.toLowerCase()
+      : `${gpu.toLowerCase()}_x${Number(args.gpus ?? 1)}`;
+    const item = (specs?.specs ?? {})[spec];
+    if (!item)
+      throw new Refusal('INVALID_ARGUMENT', `unknown GPU spec ${spec}`, {
+        choices: Object.keys(specs?.specs ?? {}),
+      });
+    if ((status?.specs ?? {})[spec] === 'unavailable')
+      throw new Refusal('UNAVAILABLE', `${spec} is unavailable`);
+    let snapshot = null;
+    if (args.snapshot !== undefined) {
+      const snapshots = await api('/v1/snapshots/list');
+      snapshot = snapshots.find(
+        (entry) => entry.id === args.snapshot || entry.name === args.snapshot,
+      );
+      if (!snapshot || snapshot.status !== 'READY')
+        throw new Refusal('INVALID_ARGUMENT', 'snapshot must be READY');
+    }
+    const vcpus = Number(args.vcpus ?? item.vcpuOptions[0]);
+    const disk = Math.max(
+      Number(args.disk_gb ?? config.defaults.disk_gb),
+      Number(snapshot?.minimumDiskSizeGb ?? item.storageGB.min),
+    );
+    if (!item.vcpuOptions.includes(vcpus) || disk > item.storageGB.max)
+      throw new Refusal(
+        'INVALID_ARGUMENT',
+        'vcpus or disk_gb is outside the specification',
+        {
+          choices: {
+            vcpus: item.vcpuOptions,
+            disk_gb: [item.storageGB.min, item.storageGB.max],
+          },
+        },
+      );
+    if (
+      args.hours !== undefined &&
+      args.hours !== null &&
+      (!Number.isFinite(Number(args.hours)) ||
+        Number(args.hours) < 0.1 ||
+        Number(args.hours) > 168)
+    )
+      throw new Refusal(
+        'INVALID_ARGUMENT',
+        'hours must be between 0.1 and 168',
+      );
+    const per = estimatePerHour(
+      { pricing, specs },
+      { spec, vcpus, disk_gb: disk },
+    );
+    const used = stateView(true);
+    const warnings = [];
+    if (config.limits.max_instances != null && used.instances + 1 > config.limits.max_instances)
+      warnings.push('max_instances');
+    if (config.limits.max_gpus != null && used.gpus + item.gpuCount > config.limits.max_gpus)
+      warnings.push('max_gpus');
+    if (used.per_hour + per > config.limits.max_per_hour_usd)
+      warnings.push('max_per_hour_usd');
+    if (!operator && warnings.length)
+      throw new Refusal(
+        'OVER_LIMIT',
+        'the instance exceeds the operator limits',
+        {
+          limit: config.limits,
+          used,
+          asked: { instances: 1, gpus: item.gpuCount, per_hour: per },
+        },
+      );
+    const preview = {
+      spec,
+      per_hour: per,
+      room_after: {
+        instances: config.limits.max_instances == null ? null : Math.max(
+          0,
+          config.limits.max_instances - used.instances - 1,
+        ),
+        gpus: config.limits.max_gpus == null ? null : Math.max(0, config.limits.max_gpus - used.gpus - item.gpuCount),
+        per_hour_usd: round(
+          Math.max(0, config.limits.max_per_hour_usd - used.per_hour - per),
+          4,
+        ),
+      },
+      warnings,
+    };
+    if (args.yes !== true) return preview;
+    const pub = await ensureKey();
+    const body = {
+      cpu_cores: vcpus,
+      disk_size_gb: disk,
+      gpu_type: spec.replace(/_x\d+$/, ''),
+      num_gpus: item.gpuCount,
+      template: snapshot?.name ?? args.template ?? config.defaults.template,
+      ...(pub ? { public_key: pub } : {}),
+    };
+    const created = await api('/v1/instances/create', { method: 'POST', body });
+    const uuid = String(created.uuid);
+    const entry = {
+      uuid,
+      id: String(created.identifier),
+      name,
+      spec,
+      gpus: item.gpuCount,
+      vcpus,
+      disk_gb: disk,
+      per_hour: per,
+      by: operator
+        ? 'operator'
+        : {
+            session_id: who.session_id,
+            label: who.label,
+            window: who.window,
+            conversation_id: who.conversation_id,
+          },
+      created_at: new Date().toISOString(),
+      remind_at: new Date(
+        Date.now() + config.idle.remind_after_hours * 3600_000,
+      ).toISOString(),
+      delete_at: args.hours
+        ? new Date(Date.now() + Number(args.hours) * 3600_000).toISOString()
+        : config.idle.auto_delete_after_hours
+          ? new Date(
+              Date.now() + config.idle.auto_delete_after_hours * 3600_000,
+            ).toISOString()
+          : null,
+      drive: { state: 'none' },
+    };
+    if (!pub && typeof created.key === 'string' && created.key !== '') {
+      const keyDir = join(dir, 'keys');
+      mkdirSync(keyDir, { recursive: true });
+      const keyFile = join(keyDir, uuid);
+      atomicText(keyFile, created.key, 0o600);
+      entry.key_file = keyFile;
+    }
+    try {
+      const refreshed = await listInstances(true);
+      Object.assign(entry, refreshed[entry.id] ?? {});
+      entry.name = name;
+      entry.spec = spec;
+      entry.per_hour = per;
+      entry.by = operator ? 'operator' : entry.by;
+    } catch (error) {
+      say(
+        `[WARN] Thunder instance refresh failed: ${scrub(error.message, secrets())}`,
+      );
+    }
+    registry[uuid] = entry;
+    saveRegistry();
+    addRecent(`create ${name} ${spec}`, operator ? 'operator' : who.label);
+    await postState();
+    return {
+      instance: {
+        id: entry.id,
+        uuid,
+        name,
+        status: entry.status ?? 'CREATING',
+      },
+      per_hour: per,
+      note: 'Run code and long jobs with compute_exec (target thunder:<name>); Drive mounts at /content/drive/MyDrive as on Colab.',
+    };
+  }
+  // Jobs that compute_exec still runs on an instance (set by the exec layer).
+  let jobsOn = () => [];
+  async function remove(args, who, operator = false) {
+    const instance = resolveInstance(args.instance);
+    if (!operator) ensureMine(instance, who);
+    const running = jobsOn(instance);
+    if (args.yes !== true)
+      return {
+        name: instance.name,
+        per_hour: instance.per_hour,
+        drive: instance.drive?.state ?? 'none',
+        will_drain: instance.drive?.state === 'fuse',
+        ...(running.length > 0 ? { running_jobs: running } : {}),
+      };
+    if (running.length > 0 && args.force !== true)
+      throw new Refusal('JOB_RUNNING', `jobs still run there (${running.join(', ')}): stop them (compute_exec stop) or pass force true`, { run_ids: running }, 409);
+    if (
+      instance.drive?.state &&
+      instance.drive.state !== 'none' &&
+      args.force !== true
+    ) {
+      const script = readFileSync(
+        join(SCRIPTS, 'drive-unmount.sh'),
+        'utf8',
+      );
+      const result = await ssh(
+        instance,
+        `${script}\n`,
+        '',
+        15 * 60_000,
+        instance.drive.path ? [instance.drive.path] : [],
+      );
+      if (result.code !== 0)
+        throw new Refusal(
+          'DRIVE_BUSY',
+          'Drive uploads are still pending. Retry later or pass force true to lose pending uploads.',
+        );
+      instance.drive = { state: 'none' };
+    }
+    try {
+      await api(`/v1/instances/${encodeURIComponent(instance.id)}/delete`, {
+        method: 'POST',
+      });
+    } catch (error) {
+      if (error.status !== 404 || instance.uuid === instance.id) throw error;
+      await api(`/v1/instances/${encodeURIComponent(instance.uuid)}/delete`, {
+        method: 'POST',
+      });
+    }
+    instance.ended_at = new Date().toISOString();
+    forgetHost(instance);
+    saveRegistry();
+    addRecent(`delete ${instance.name}`, operator ? 'operator' : who.label);
+    await postState();
+    await tell(instance, `${instance.name} was deleted.`);
+    return { deleted: true, name: instance.name };
+  }
+  async function callOp(args, who, operator = false) {
+    const requestedOp = args?.op;
+    if (requestedOp !== 'catalog' && liveTokenState !== 'ok')
+      throw new Refusal(
+        'SETUP_INCOMPLETE',
+        'the operator has not finished Thunder setup at the console',
+      );
+    const op = args?.op;
+    const a = args?.args && typeof args.args === 'object' ? args.args : args;
+    if (op === 'create') return create(a, who, operator);
+    if (op === 'delete') return remove(a, who, operator);
+    if (op === 'keep') {
+      const i = resolveInstance(a.instance);
+      if (!operator) ensureMine(i, who);
+      i.delete_at =
+        a.hours == null
+          ? null
+          : new Date(Date.now() + Number(a.hours) * 3600_000).toISOString();
+      i.remind_at = new Date(
+        Date.now() + config.idle.remind_after_hours * 3600_000,
+      ).toISOString();
+      saveRegistry();
+      await postState();
+      return { instance: i };
+    }
+    if (op === 'run') {
+      const i = resolveInstance(a.instance);
+      if (!operator) ensureMine(i, who);
+      const timeoutSec = Math.min(
+        900,
+        Math.max(1, Number(a.timeout_sec ?? 120)),
+      );
+      const result = await ssh(
+        i,
+        String(a.command ?? ''),
+        '',
+        timeoutSec * 1000,
+      );
+      return {
+        exit: result.code,
+        stdout: scrub(result.stdout, secrets()).slice(-8000),
+        stderr: scrub(result.stderr, secrets()).slice(-8000),
+        note: 'For long jobs use compute_exec job: it keeps running, is followed, and its results are checked on Drive.',
+      };
+    }
+    if (op === 'drive') {
+      const i = resolveInstance(a.instance);
+      if (!operator) ensureMine(i, who);
+      if (!['mount', 'status', 'unmount'].includes(a.action))
+        throw new Refusal('INVALID_ARGUMENT', 'drive action is mount, status or unmount');
+      return driveAction(i, a.action, { remote: a.remote, path: a.path });
+    }
+    if (op === 'ports') {
+      const i = resolveInstance(a.instance);
+      if (!operator) ensureMine(i, who);
+      return api(`/v1/instances/${encodeURIComponent(i.id)}/ports`, {
+        method: 'PATCH',
+        body: { add_ports: a.add ?? [], remove_ports: a.remove ?? [] },
+      });
+    }
+    if (op === 'snapshot') {
+      const i = resolveInstance(a.instance);
+      if (!operator) ensureMine(i, who);
+      // A snapshot would keep the Drive credential that a mount needs: unmount first.
+      if (i.drive?.state === 'fuse')
+        throw new Refusal('DRIVE_MOUNTED', 'unmount Drive first (op drive, action unmount): a snapshot must not keep its credential', {}, 409);
+      if (a.yes === true && a.force !== true) {
+        const left = await ssh(i, '[ -e ~/.config/rclone/rclone.conf ] && echo CONF=PRESENT || echo CONF=NONE\n', '', 60_000);
+        if (/CONF=PRESENT/.test(left.stdout))
+          throw new Refusal('DRIVE_MOUNTED', 'a Drive credential is still on the instance: unmount Drive first, so the snapshot does not keep it', {}, 409);
+        if (!/CONF=NONE/.test(left.stdout))
+          throw new Refusal('SNAPSHOT_UNCHECKED', 'could not check over SSH that no Drive credential is on the instance; pass force true to take the snapshot anyway', {}, 409);
+      }
+      if (a.yes !== true) return { instance: i.name, name: a.name };
+      return api('/v1/snapshots/create', {
+        method: 'POST',
+        body: { instanceId: i.id, name: a.name },
+      });
+    }
+    if (op === 'delete_snapshot') {
+      if (a.yes !== true) return { id: a.snapshot };
+      return api(`/v1/snapshots/${encodeURIComponent(a.snapshot)}`, {
+        method: 'DELETE',
+      });
+    }
+    if (op === 'catalog') {
+      await loadCatalog();
+      return shapeCatalog(pricing, specs, status, templates);
+    }
+    if (op === 'sandboxes') return api('/v1/sandboxes?limit=100');
+    if (op === 'stop_sandbox') {
+      if (a.yes !== true) return { id: a.id };
+      return api(`/v1/sandboxes/${encodeURIComponent(a.id)}/stop`, {
+        method: 'POST',
+      });
+    }
+    throw new Refusal(
+      'UNKNOWN_OP',
+      `unknown Thunder operation ${short(op, 40)}`,
+      {},
+      400,
+    );
+  }
+  function useOf(tool, args) {
+    const op = tool === 'thunder_call' ? String(args?.op ?? '') : 'status';
+    const values = args?.args ?? args ?? {};
+    const subject = values.instance ?? values.name ?? values.spec ?? '';
+    return {
+      tool: tool === 'thunder_call' ? `thunder_call:${op}` : tool,
+      changes:
+        tool === 'thunder_call' &&
+        (values.yes === true || ['keep', 'run', 'drive'].includes(op)),
+      detail: short(`${op} ${subject}`, 80),
+    };
+  }
+  async function handle(tokenArg, tool, args = {}, origin = {}) {
+    let use;
+    try {
+      use = useOf(tool, args);
+      const who = await callCore(tokenArg, 'thunder_use', use, origin);
+      if (!who.ok) return who;
+      // A session may change instances: the console reads them anew next time.
+      if (tool === 'thunder_call') consoleStale = true;
+      if (tool === 'thunder_status') {
+        const setup = await checkSetup();
+        if (liveTokenState !== 'missing') {
+          try {
+            await listInstances();
+          } catch (error) {
+            say(
+              `[WARN] Thunder status refresh failed: ${scrub(error.message, secrets())}`,
+            );
+          }
+        }
+        return {
+          status: 200,
+          ok: true,
+          result: setup.ready
+            ? {
+                setup,
+                limits: config.limits,
+                used: stateView(true),
+                room: stateView(true).room,
+                instances: Object.values(listed).map((x) =>
+                  shapeInstance(x, who.result.session_id),
+                ),
+                note: 'Thunder setup is completed at the console.',
+              }
+            : {
+                setup,
+                note: 'the operator has not finished Thunder setup at the console',
+              },
+        };
+      }
+      if (
+        tool === 'thunder_call' &&
+        args?.op !== 'catalog' &&
+        liveTokenState !== 'ok'
+      )
+        await checkSetup();
+      const result = await callOp(args, who.result);
+      if (use.changes)
+        addRecent(
+          use.tool,
+          who.result.label ?? who.result.window ?? 'session',
+          true,
+        );
+      await postState();
+      return { status: 200, ok: true, result };
+    } catch (error) {
+      if (use?.changes)
+        addRecent(use.tool, 'session', false, error.code ?? 'THUNDER_REFUSED');
+      const err =
+        error instanceof Refusal
+          ? error
+          : new Refusal(
+              'THUNDER_REFUSED',
+              scrub(error.message, [tokenArg, ...secrets()]),
+              {},
+              502,
+            );
+      return {
+        status: err.status,
+        ok: false,
+        error: {
+          code: err.code,
+          message: scrub(err.message, [tokenArg, ...secrets()]),
+          details: err.details,
+        },
+      };
+    }
+  }
+  async function sync() {
+    if (syncBusy || stopped || liveTokenState !== 'ok') return;
+    syncBusy = true;
+    try {
+      await loadCatalog();
+      await listInstances(true);
+      liveTokenState = 'ok';
+      const present = new Set();
+      for (const [id, item] of Object.entries(listed)) {
+      const spec = `${String(item.gpuType ?? '').toLowerCase()}_x${Number(item.numGpus ?? 1)}`;
+        const existing = registry[item.uuid];
+        const entry = existing ?? {
+          uuid: item.uuid,
+          by: 'elsewhere',
+          created_at: item.createdAt || new Date().toISOString(),
+          drive: { state: 'none' },
+        };
+        Object.assign(entry, {
+          id,
+          name: (existing?.name ?? item.name) || `tnr-${id}`,
+          status: item.status,
+          ip: item.ip,
+          port: item.port,
+          httpPorts: item.httpPorts,
+          cpuCores: Number(item.cpuCores),
+          vcpus: Number(item.cpuCores),
+          storage: Number(item.storage),
+          disk_gb: Number(item.storage),
+          template: item.template,
+          gpuType: item.gpuType,
+          numGpus: Number(item.numGpus),
+          gpus: Number(item.numGpus),
+          spec,
+          per_hour:
+            existing?.per_hour ||
+            estimatePerHour(
+              { pricing, specs },
+              {
+                spec,
+                vcpus: Number(item.cpuCores),
+                disk_gb: Number(item.storage),
+              },
+            ),
+        });
+        if (!entry.remind_at)
+          entry.remind_at = new Date(
+            new Date(entry.created_at).getTime() +
+              Number(config.idle.remind_after_hours) * 3600_000,
+          ).toISOString();
+        registry[item.uuid] = entry;
+        present.add(item.uuid);
+      }
+      for (const entry of Object.values(registry)) {
+        if (!entry.ended_at && !present.has(entry.uuid)) {
+          entry.missing_lists = Number(entry.missing_lists || 0) + 1;
+          if (entry.missing_lists >= 2) {
+            entry.ended_at = new Date().toISOString();
+            forgetHost(entry);
+            await tell(
+              entry,
+              `${entry.name} is no longer listed and was marked gone.`,
+              true,
+            );
+          }
+        } else if (present.has(entry.uuid)) delete entry.missing_lists;
+      }
+      saveRegistry();
+      await postState();
+    } catch (error) {
+      say(`[WARN] Thunder sync failed: ${scrub(error.message, secrets())}`);
+    } finally {
+      syncBusy = false;
+    }
+  }
+  async function tick() {
+    if (tickBusy || stopped) return;
+    tickBusy = true;
+    const now = Date.now();
+    try {
+      for (const item of Object.values(registry)) {
+        if (item.ended_at) continue;
+        if (
+          item.remind_at &&
+          now >= new Date(item.remind_at).getTime() &&
+          item.reminded_at !== item.remind_at
+        ) {
+          const hours = Math.max(
+            0,
+            (now - new Date(item.created_at).getTime()) / 3600_000,
+          );
+          await tell(
+            item,
+            `[Thunder] ${item.name} (${item.spec}) has run ${round(hours, 1)} h at ~$${item.per_hour}/h (~$${round(hours * Number(item.per_hour), 2)} total). Delete it with thunder_call delete when done, or keep it with thunder_call keep.`,
+          );
+          item.reminded_at = item.remind_at;
+          item.remind_at = new Date(
+            now + Number(config.idle.remind_after_hours) * 3600_000,
+          ).toISOString();
+          saveRegistry();
+        }
+        if (
+          item.delete_at &&
+          !item.warned_at &&
+          now >= new Date(item.delete_at).getTime() - 600000
+        ) {
+          item.warned_at = new Date().toISOString();
+          await tell(item, `${item.name} will be deleted in 10 minutes.`, true);
+        }
+        if (item.delete_at && now >= new Date(item.delete_at).getTime()) {
+          try {
+            await remove({ instance: item.uuid, yes: true }, 'operator', true);
+          } catch (error) {
+            item.delete_failures = Number(item.delete_failures || 0) + 1;
+            if (item.delete_failures <= 12)
+              item.delete_at = new Date(now + 5 * 60_000).toISOString();
+            else
+              await tell(
+                item,
+                `could not delete ${item.name} after 12 retries: ${scrub(error.message, secrets())}`,
+                true,
+              );
+            saveRegistry();
+          }
+        }
+        const idleCheckMs = Math.min(
+          10 * 60_000,
+          Math.max(1000, Number(config.idle.idle_minutes) * 60_000),
+        );
+        if (
+          item.status === 'RUNNING' &&
+          existsSync(keyFile()) &&
+          (!item.idle?.checked_at ||
+            now - new Date(item.idle.checked_at).getTime() >= idleCheckMs)
+        ) {
+          item.idle ??= {};
+          item.idle.checked_at = new Date(now).toISOString();
+          try {
+            const result = await ssh(
+              item,
+              'nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits',
+            );
+            const values = result.stdout
+              .split(/\s+/)
+              .filter(Boolean)
+              .map(Number);
+            const idle =
+              values.length > 0 &&
+              values.every((v) => Number.isFinite(v) && v === 0);
+            if (idle) item.idle.since ??= new Date(now).toISOString();
+            else delete item.idle.since;
+            if (
+              idle &&
+              item.idle.since &&
+              now - new Date(item.idle.since).getTime() >=
+                Number(config.idle.idle_minutes) * 60_000
+            ) {
+              if (config.idle.idle_action === 'delete')
+                await remove(
+                  { instance: item.uuid, yes: true },
+                  'operator',
+                  true,
+                );
+              else if (
+                config.idle.idle_action === 'remind' &&
+                !item.idle.reminded
+              ) {
+                item.idle.reminded = true;
+                await tell(
+                  item,
+                  `[Thunder] ${item.name} has been idle for ${config.idle.idle_minutes} minutes.`,
+                );
+              }
+            } else if (!idle) item.idle.reminded = false;
+            saveRegistry();
+          } catch (error) {
+            say(
+              `[WARN] Thunder idle check failed for ${item.name}: ${scrub(error.message, secrets())}`,
+            );
+          }
+        }
+      }
+    } finally {
+      tickBusy = false;
+    }
+  }
+  async function sessionsMayUse() {
+    try {
+      const response = await fetchImpl(`${coreUrl}/api/v1/settings`, {
+        headers: { 'x-acm-admin-token': adminToken() },
+        signal: AbortSignal.timeout(5000),
+      });
+      const envelope = await response.json();
+      const value =
+        envelope.result?.settings?.thunder_sessions ??
+        envelope.settings?.thunder_sessions ??
+        true;
+      return value !== false && value !== '0';
+    } catch {
+      return true;
+    }
+  }
+  // The console view (full) adds what its rows act on and show; sessions get the short form.
+  function shapeInstance(item, ownerSessionId, full = false) {
+    const entry = registry[item.uuid];
+    const createdAt =
+      entry?.created_at ?? item.createdAt ?? new Date().toISOString();
+    const hours = Math.max(
+      0,
+      (Date.now() - new Date(createdAt).getTime()) / 3600000,
+    );
+    const gpuCount = Number(item.numGpus ?? entry?.gpus ?? 1);
+    const spec =
+      entry?.spec ?? `${String(item.gpuType ?? '').toLowerCase()}_x${gpuCount}`;
+    return {
+      id: item.id,
+      name: entry?.name ?? item.name ?? `tnr-${item.id}`,
+      spec,
+      vcpus: Number(item.cpuCores ?? entry?.vcpus ?? 0),
+      disk_gb: Number(item.storage ?? entry?.disk_gb ?? 0),
+      status: item.status,
+      per_hour: Number(
+        entry?.per_hour ??
+          estimatePerHour(
+            { pricing, specs },
+            {
+              spec,
+              vcpus: Number(item.cpuCores ?? entry?.vcpus ?? 0),
+              disk_gb: Number(item.storage ?? entry?.disk_gb ?? 0),
+            },
+          ),
+      ),
+      up_hours: round(hours, 3),
+      mine: entry?.by?.session_id === ownerSessionId,
+      by: entry?.by?.label ?? entry?.by ?? 'elsewhere',
+      delete_at: entry?.delete_at ?? null,
+      remind_at: entry?.remind_at ?? null,
+      drive: full ? (entry?.drive ?? { state: 'none' }) : (entry?.drive?.state ?? 'none'),
+      display: specs?.specs?.[spec]?.displayName ?? spec,
+      gpus: gpuCount,
+      http_ports: item.httpPorts ?? entry?.httpPorts ?? [],
+      spent_usd: round(hours * Number(entry?.per_hour ?? 0), 2),
+      idle_since: entry?.idle?.since ?? null,
+      tnr: `tnr connect ${item.id}`,
+      ssh:
+        item.ip && item.port
+          ? `ssh -i ${entry?.key_file ?? keyFile()} -p ${item.port} ${config.ssh_user} @${item.ip}`.replace(
+              ' @',
+              '@',
+            )
+          : null,
+      ...(full
+        ? {
+            key: item.uuid ?? item.id,
+            uuid: item.uuid ?? null,
+            template: item.template ?? entry?.template ?? null,
+            ip: item.ip ?? null,
+            port: item.port == null ? null : Number(item.port),
+            created_at: createdAt,
+          }
+        : {}),
+    };
+  }
+  // The console's view of Thunder. Several API calls go into it, so it is kept: a read answers
+  // with the last one at once and builds a new one behind it once that is 30 s old. After any
+  // change (a console action, a session's thunder_call) the next read waits for a fresh one.
+  let consoleView = null;
+  let consoleAt = 0;
+  let consoleStale = true;
+  let consoleBuilding = null;
+  async function buildConsoleView() {
+    await loadCatalog();
+    const setupValue = await setupState();
+    const finder = process.platform === 'win32' ? 'where.exe' : 'which';
+    const sshProbe = await run(finder, ['ssh'], { timeoutMs: 5000 });
+    const setup = {
+      ...setupValue,
+      ssh: {
+        found: sshProbe.code === 0,
+        key: existsSync(keyFile()),
+      },
+    };
+    const used = stateView(true);
+    if (setup.ready) await listInstances(true);
+    const snapshots = setup.ready ? await api('/v1/snapshots/list') : [];
+    let sandboxes = null;
+    let creditAlert = null;
+    if (setup.ready) {
+      try {
+        sandboxes = (await api('/v1/sandboxes?limit=100')).sandboxes ?? [];
+      } catch {
+        sandboxes = null;
+      }
+      try {
+        creditAlert = (await api('/v1/credit-alert')).alert ?? null;
+      } catch {
+        creditAlert = null;
+      }
+    }
+    return {
+        setup,
+        settings: {
+          ...publicConfig(),
+          sessions_may_use: await sessionsMayUse(),
+        },
+        used,
+        room: used.room,
+        instances: Object.values(listed).map((item) => shapeInstance(item, undefined, true)),
+        snapshots: snapshots.map((snapshot) => ({
+          id: snapshot.id,
+          name: snapshot.name,
+          status: snapshot.status,
+          gb: snapshot.minimumDiskSizeGb,
+          created_at: snapshot.createdAt,
+          per_hour:
+            Number(snapshot.minimumDiskSizeGb) *
+            Number(pricing?.pricing?.snapshot_gb ?? 0),
+        })),
+        templates: templates
+          ? Object.keys(templates.templates ?? templates)
+          : [],
+        recent,
+        catalog: pricing
+          ? shapeCatalog(pricing, specs, status, templates)
+          : null,
+        sandboxes,
+        credit_alert: creditAlert,
+        balance: balanceView(config.balance, registry, used.per_hour),
+        read_at: new Date().toISOString(),
+    };
+  }
+  function rebuildConsoleView() {
+    consoleBuilding ??= buildConsoleView().then((view) => {
+      consoleView = view;
+      consoleAt = Date.now();
+      return view;
+    }).finally(() => {
+      consoleBuilding = null;
+    });
+    return consoleBuilding;
+  }
+  async function consoleViewNow() {
+    if (consoleView === null || consoleStale) {
+      consoleStale = false;
+      return rebuildConsoleView();
+    }
+    if (Date.now() - consoleAt >= 30000) {
+      void rebuildConsoleView().catch(() => undefined);
+    }
+    return consoleView;
+  }
+
+  async function consoleCall({ method, path, body } = {}) {
+    const parts = path.split('/').filter(Boolean);
+    if (method !== 'GET') consoleStale = true;
+    try {
+      if (method === 'GET' && path === '/connectors/thunder') {
+        return { status: 200, body: await consoleViewNow() };
+      }
+      if (path === '/connectors/thunder/settings' && method === 'POST') {
+        validateSettings(body ?? {});
+        config = {
+          ...config,
+          ...body,
+          limits: { ...config.limits, ...(body?.limits ?? {}) },
+          idle: { ...config.idle, ...(body?.idle ?? {}) },
+          defaults: { ...config.defaults, ...(body?.defaults ?? {}) },
+        };
+        saveConfig();
+        return { status: 200, body: { settings: publicConfig() } };
+      }
+      if (path === '/connectors/thunder/instances' && method === 'POST')
+        return {
+          status: 200,
+          body: await create(
+            body ?? {},
+            { session_id: 'operator', label: 'operator' },
+            true,
+          ),
+        };
+      if (path === '/connectors/thunder/balance' && method === 'PUT') {
+        const usd = body?.usd;
+        if (usd !== null && (!Number.isFinite(Number(usd)) || Number(usd) < 0 || Number(usd) > 1_000_000))
+          throw new Refusal('INVALID_ARGUMENT', 'usd is the account balance in dollars, or null to clear it');
+        config = { ...config, balance: usd === null ? null : { usd: round(Number(usd), 2), at: new Date().toISOString() } };
+        saveConfig();
+        return { status: 200, body: { balance: balanceView(config.balance, registry, stateView(true).per_hour) } };
+      }
+      if (path === '/connectors/thunder/credit-alert' && method === 'PUT')
+        return {
+          status: 200,
+          body:
+            body?.amount_cents == null
+              ? await api('/v1/credit-alert', { method: 'DELETE' })
+              : await api('/v1/credit-alert', {
+                  method: 'PUT',
+                  body: { amount_cents: body.amount_cents },
+                }),
+        };
+      const key = decodeURIComponent(parts[3] ?? '');
+      if (
+        parts[2] === 'instances' &&
+        parts[4] === 'delete' &&
+        method === 'POST'
+      )
+        return {
+          status: 200,
+          body: await remove(
+            { instance: key, ...(body ?? {}), yes: true },
+            'operator',
+            true,
+          ),
+        };
+      if (parts[2] === 'instances' && parts[4] === 'keep' && method === 'POST')
+        return {
+          status: 200,
+          body: await callOp(
+            { op: 'keep', args: { instance: key, ...(body ?? {}) } },
+            { session_id: 'operator' },
+            true,
+          ),
+        };
+      if (parts[2] === 'instances' && parts[4] === 'ports' && method === 'POST')
+        return {
+          status: 200,
+          body: await callOp(
+            {
+              op: 'ports',
+              args: { instance: key, ...(body ?? {}), yes: true },
+            },
+            { session_id: 'operator' },
+            true,
+          ),
+        };
+      if (parts[2] === 'instances' && parts[4] === 'drive' && method === 'POST')
+        return {
+          status: 200,
+          body: await callOp(
+            { op: 'drive', args: { instance: key, ...(body ?? {}) } },
+            { session_id: 'operator' },
+            true,
+          ),
+        };
+      if (
+        parts[2] === 'snapshots' &&
+        parts[3] === undefined &&
+        method === 'POST'
+      )
+        return {
+          status: 200,
+          body: await callOp(
+            { op: 'snapshot', args: { ...(body ?? {}), yes: true } },
+            { session_id: 'operator' },
+            true,
+          ),
+        };
+      if (
+        parts[2] === 'snapshots' &&
+        parts[4] === 'delete' &&
+        method === 'POST'
+      )
+        return {
+          status: 200,
+          body: await callOp(
+            { op: 'delete_snapshot', args: { snapshot: parts[3], yes: true } },
+            { session_id: 'operator' },
+            true,
+          ),
+        };
+      if (parts[2] === 'sandboxes' && parts[4] === 'stop' && method === 'POST')
+        return {
+          status: 200,
+          body: await callOp(
+            { op: 'stop_sandbox', args: { id: parts[3], yes: true } },
+            { session_id: 'operator' },
+            true,
+          ),
+        };
+      throw new Refusal(
+        'NOT_FOUND',
+        'no such Thunder connector endpoint',
+        {},
+        404,
+      );
+    } catch (error) {
+      const e =
+        error instanceof Refusal
+          ? error
+          : new Refusal(
+              'THUNDER_REFUSED',
+              scrub(error.message, secrets()),
+              {},
+              502,
+            );
+      return {
+        status: e.status,
+        body: {
+          ok: false,
+          error: { code: e.code, message: scrub(e.message, secrets()) },
+        },
+      };
+    }
+  }
+  const first = setTimeout(() => void sync(), Math.min(3000, intervalMs));
+  const timer = setInterval(() => void sync(), intervalMs);
+  const ticker = setInterval(() => void tick(), tickMs);
+  first.unref();
+  timer.unref();
+  ticker.unref();
+  return {
+    handle,
+    console: consoleCall,
+    told: () => postState(),
+    // What compute_exec needs: an instance of the caller, a shell on it, Drive where Colab has it.
+    exec: {
+      instance(key, who) {
+        const i = resolveInstance(key);
+        if (who !== 'operator') ensureMine(i, who);
+        if (!i.ip || !i.port) throw new Refusal('SSH_UNAVAILABLE', `${i.name} has no SSH address yet`, {}, 503);
+        return i;
+      },
+      sh: (i, script, { input = '', timeoutMs = 15 * 60_000, args: remoteArgs = [] } = {}) => ssh(i, `${script}\n`, input, timeoutMs, remoteArgs),
+      async ensureDrive(i) {
+        if (i.drive?.state === 'fuse') return { state: 'fuse', path: i.drive.path, remote: i.drive.remote };
+        const setupValue = await setupState();
+        if (setupValue.drive?.state !== 'ok') return { state: 'none', why: 'Drive is not set up at the console' };
+        try {
+          return await driveAction(i, 'mount');
+        } catch (error) {
+          return { state: 'none', why: error.message };
+        }
+      },
+      secrets: () => secrets(),
+      jobsOn(fn) {
+        jobsOn = fn;
+      },
+    },
+    async stop() {
+      stopped = true;
+      clearTimeout(first);
+      clearInterval(timer);
+      clearInterval(ticker);
+      saveRegistry();
+    },
+  };
+}

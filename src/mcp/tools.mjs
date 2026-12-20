@@ -36,7 +36,7 @@ const instant = z
 // removed or the parameters of one change, together with kToolContract in
 // src/core/control_service.hpp. A client keeps the bridge it started with, so
 // this is how the console recognises one that has to be restarted.
-export const TOOL_CONTRACT = 15;
+export const TOOL_CONTRACT = 21;
 
 const toWindows = z
   .array(z.string().min(1))
@@ -288,10 +288,14 @@ export const TOOLS = [
   },
   {
     name: 'bot_requests',
-    title: 'List bot requests',
-    description: 'Your recent bot requests with their state and results.',
+    title: 'Bot requests',
+    description: 'List requests or withdraw.',
     readOnly: false,
-    input: { limit: z.number().int().min(1).max(100).optional() },
+    input: {
+      limit: z.number().int().min(1).max(100).optional(),
+      withdraw: z.string().min(1).optional(),
+      reason: z.string().max(2000).optional(),
+    },
   },
   {
     name: 'bot_pull',
@@ -414,6 +418,37 @@ export const TOOLS = [
     },
   },
   {
+    name: 'thunder_status',
+    title: 'Thunder Compute status',
+    description: 'Inspect Thunder Compute setup, operator limits, remaining room, instances, catalog, snapshots, and templates. Complete setup in the console before use; billing stops only when an instance is deleted.',
+    readOnly: true,
+    gateway: true,
+    input: {},
+  },
+  {
+    name: 'thunder_call',
+    title: 'Thunder Compute operation',
+    description: 'Thunder operations. Previews until args.yes: create {name, gpu, gpus?, vcpus?, disk_gb?, template?, snapshot?, hours?}, delete {instance, force?}, snapshot {instance, name}, delete_snapshot {snapshot}, ports {instance, add?, remove?}, stop_sandbox {id}. Other ops: keep {instance, hours|null}, run {instance, command, timeout_sec?}, drive {instance, action: mount|status|unmount, remote?} (mounts at /content/drive/MyDrive, as on Colab), catalog {}, sandboxes {}. Instance accepts a name, id or uuid from thunder_status. Only your instances may change. Limits belong to the operator. Code, files and long jobs: compute_exec. Refusals include OVER_LIMIT (ask the operator), THUNDER_LOCKED, SETUP_INCOMPLETE, DRIVE_BUSY, DRIVE_NO_FUSE, DRIVE_MOUNTED (unmount before a snapshot), JOB_RUNNING.',
+    readOnly: false,
+    gateway: true,
+    input: {
+      op: z.enum(['create', 'delete', 'keep', 'run', 'drive', 'snapshot', 'delete_snapshot', 'ports', 'catalog', 'sandboxes', 'stop_sandbox']),
+      args: z.record(z.string(), z.any()).optional().describe('Operation arguments; set yes true to execute a preview'),
+    },
+  },
+  {
+    name: 'compute_exec',
+    title: 'Run code on Colab or Thunder',
+    description: 'Work on a Colab runtime or Thunder instance, with Colab paths on both (/content/work/<run_id>, Drive at /content/drive/MyDrive). Previews until args.yes. exec {command, python?, cwd?, timeout_sec?} waits, answers output tail and exit. job {command, results?, name?} runs in the background, results a MyDrive folder; AGORA writes to you when it ends. poll|stop {run_id}. upload {from, to?} (8 MB Colab, 32 MB Thunder; more via Drive), download {from, to}. scope (source?, ref?, commit?) on exec/job: checks out the resolved commit (CODE_DIR) and records the run; for jobs, Drive results are verified before removing work folders over clean_over_gb (recorded).',
+    readOnly: false,
+    gateway: true,
+    input: {
+      target: z.string().min(1).max(130).describe('colab:<runtime> or thunder:<instance>'),
+      op: z.enum(['exec', 'upload', 'download', 'job', 'poll', 'stop']),
+      args: z.record(z.string(), z.any()).optional(),
+    },
+  },
+  {
     name: 'switch_acm',
     title: 'Toggle AGORA for this conversation',
     description: 'Turn AGORA off or on for this conversation only, and only when the user asks. Off: no hook text, no wakes, others cannot address it (WINDOW_OFF), unread messages wait. Call check_in after turning it on. WINDOW_UNKNOWN: the client does not say which conversation is calling.',
@@ -434,12 +469,42 @@ export const TOOLS = [
   {
     name: 'bot_respond',
     title: 'Answer a bot request',
-    description: 'Bot host only: report the outcome of a request you took; the requester gets it at its next check_in.',
+    description: 'Bot host only: report a final result or an interim progress update (final false keeps the request open). Results deliver on check_in; ordinary messages do not close requests.',
     readOnly: false,
     input: {
       request_id: z.string().min(1).describe('Request id (brq_...) from bot_pull'),
       result: z.string().min(1).max(65536).describe('The bot\'s reply, the list of bots, or why it could not be done'),
       ok: z.boolean().optional().describe('false when it could not be done; default true'),
+      final: z.boolean().optional().describe('false: progress only'),
+    },
+  },
+  {
+    name: 'code_version',
+    title: 'Code sources and versions',
+    description: 'Manage named git code sources and record commits published, pinned, run, or removed. Call resolve before runs, record every publish/pin/run, and delete remote data only above clean_over_gb (kind remove).',
+    readOnly: false,
+    gateway: true,
+    input: {
+      action: z.enum(['sources', 'add_source', 'configure', 'remove_source', 'resolve', 'record', 'list', 'get', 'summary', 'cleanup']).optional().describe('Default: record with kind, else list'),
+      source: z.string().min(1).max(40).optional().describe('Omit when only one is connected'),
+      kind: z.enum(['publish', 'pin', 'run', 'remove']).optional(),
+      commit: z.string().min(7).max(40).optional().describe('record: full hash'),
+      scope: z.string().min(1).max(60).optional().describe('Project or paper (pin, run)'),
+      run_id: z.string().min(1).max(100).optional(),
+      target: z.string().min(1).max(80).optional().describe('e.g. colab:<runtime>, thunder:<id>'),
+      size_gb: z.number().min(0).optional(),
+      receipt: z.string().min(1).max(300).optional().describe('Receipt path'),
+      note: z.string().min(1).max(300).optional(),
+      happened_at: z.string().min(10).max(40).optional(),
+      name: z.string().min(1).max(40).optional(),
+      url: z.string().min(1).max(300).optional().describe('https'),
+      ref: z.string().min(1).max(100).optional().describe('Branch'),
+      required: z.boolean().optional().describe('Only source for scopes'),
+      scopes: z.array(z.string().min(1).max(60)).max(50).optional().describe('[]: all'),
+      stale_days: z.number().int().min(1).max(365).optional(),
+      clean_over_gb: z.number().min(0.1).optional(),
+      since: z.string().min(10).max(40).optional().describe('list: ISO'),
+      limit: z.number().int().min(1).max(50).optional(),
     },
   },
   {

@@ -887,10 +887,10 @@ TEST_CASE("a session that owes results is not done by saying that it got the req
     // Withdrawn by the one who asked: nobody is asked for it any more.
     const json third = write(f.claude, &lead, direct, {{"body", "the MX 13 list too"}});
     REQUIRE(open_for(grok).size() == 1);
-    const json withdrawn = f.messages.acknowledge(f.claude, {{"message_id", third.at("message_id")}});
+    const json withdrawn = f.messages.acknowledge(f.claude, {{"message_id", third.at("message_id")}}, &lead);
     REQUIRE(withdrawn.at("status") == "withdrawn");
     REQUIRE(withdrawn.at("already_withdrawn") == false);
-    REQUIRE(f.messages.acknowledge(f.claude, {{"message_id", third.at("message_id")}}).at("already_withdrawn") == true);
+    REQUIRE(f.messages.acknowledge(f.claude, {{"message_id", third.at("message_id")}}, &lead).at("already_withdrawn") == true);
     REQUIRE(open_for(grok).empty());
     REQUIRE(f.messages.owed_to(f.claude, &lead).at("requests").empty());
 

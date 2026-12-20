@@ -568,6 +568,27 @@ TEST_CASE("one watcher per window delivers urgent messages", "[delivery][watch]"
     REQUIRE(f.delivery.list().at(0).at("watch_seen_at").is_string());
 }
 
+TEST_CASE("what is urgent for a session wakes a window at rest, not one deep in a turn", "[delivery][watch]") {
+    Fixture f;
+    // conv-a ended its turn and watches; conv-b was used after it and is in a long turn.
+    f.hook(f.claude, "stop", {{"client_session", "conv-a"}});
+    f.hook(f.claude, "watch", {{"watch_id", "wa"}, {"fresh", true}, {"client_session", "conv-a"}});
+    f.pass(1);
+    f.hook(f.claude, "prompt", {{"client_session", "conv-b"}});
+    f.say(f.codex, "act now", true);
+    const json woken = f.hook(f.claude, "watch", {{"watch_id", "wa"}, {"client_session", "conv-a"}});
+    REQUIRE(woken.at("count") == 1);
+    REQUIRE(woken.at("text").get<std::string>().contains("act now"));
+    // conv-b is not interrupted with it too at the end of its turn: one window deals with it.
+    REQUIRE(f.hook(f.claude, "stop", {{"client_session", "conv-b"}}).at("count") == 0);
+
+    // A watcher that went quiet does not count: the last used window is told instead.
+    f.pass(acm::Delivery::kWatchAliveSeconds + 1);
+    f.hook(f.claude, "prompt", {{"client_session", "conv-b"}});
+    f.say(f.codex, "second", true);
+    REQUIRE(f.hook(f.claude, "stop", {{"client_session", "conv-b"}}).at("count") == 1);
+}
+
 TEST_CASE("an idle session without a watcher is handed to the gateway", "[delivery][command]") {
     Fixture f;
     f.say(f.claude, "are you there", true);

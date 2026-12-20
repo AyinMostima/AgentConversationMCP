@@ -103,9 +103,9 @@ describe('MCP transport contract', { concurrency: false }, () => {
     const names = tools.map((tool) => tool.name).sort();
     assert.equal(info.name, 'agent-conversation-mcp');
     assert.deepEqual(names, [
-      'acknowledge_message', 'bot_pull', 'bot_request', 'bot_requests', 'bot_respond', 'check_in', 'colab_auth', 'colab_call', 'colab_grab', 'colab_keep_alive', 'colab_status', 'compact_conversation', 'create_task', 'direct_message', 'forward_message', 'get_artifact', 'get_conversation', 'get_inbox', 'get_session',
+      'acknowledge_message', 'bot_pull', 'bot_request', 'bot_requests', 'bot_respond', 'check_in', 'code_version', 'colab_auth', 'colab_call', 'colab_grab', 'colab_keep_alive', 'colab_status', 'compact_conversation', 'compute_exec', 'create_task', 'direct_message', 'forward_message', 'get_artifact', 'get_conversation', 'get_inbox', 'get_session',
       'list_conversations', 'list_tasks', 'name_window', 'propose_conversation', 'publish_artifact', 'read_messages', 'report_progress', 'request_pairing',
-      'running_load', 'send_message', 'set_account_pool', 'switch_acm', 'update_task',
+      'running_load', 'send_message', 'set_account_pool', 'switch_acm', 'thunder_call', 'thunder_status', 'update_task',
     ]);
     const send = tools.find((tool) => tool.name === 'send_message');
     assert.deepEqual(send.inputSchema.required.sort(), ['body', 'conversation_id', 'idempotency_key']);

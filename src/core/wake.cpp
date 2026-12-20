@@ -1,5 +1,7 @@
 #include "wake.hpp"
 
+#include "bot_control.hpp"
+
 #include <algorithm>
 #include <format>
 
@@ -195,6 +197,8 @@ json WakeHooks::claim() {
         // urgent ones, the message after which they came.
         std::int64_t seen_message_rowid;
         std::optional<std::int64_t> urgent_from;
+        // Of owed: requests it took long ago and neither answered nor reported progress on.
+        std::int64_t overdue = 0;
     };
     // Messages that do not wait for the budget: urgent ones and the kinds that have to be acted
     // on at once, unread, not withdrawn, meant for this session (its window, a direct
@@ -274,10 +278,17 @@ json WakeHooks::claim() {
                 "                 AND (a.session_id = h.session_id OR a.kind = 'withdrawn'))), "
                 "s.host_seen_at, h.seen_message_rowid, "
                 "(SELECT a.urgent_from_rowid FROM wake_attempts a WHERE a.session_id = h.session_id "
-                " ORDER BY a.created_at DESC, a.attempt_id DESC LIMIT 1) "
+                " ORDER BY a.created_at DESC, a.attempt_id DESC LIMIT 1), "
+                // Requests it took long ago and has not answered: owed like a result, since they were taken.
+                "(SELECT COUNT(*) FROM bot_requests r WHERE r.host_session_id = h.session_id AND r.status = 'taken' "
+                " AND COALESCE(r.progress_at, r.taken_at) <= ? AND r.taken_at >= ?), "
+                "(SELECT MIN(COALESCE(r.progress_at, r.taken_at)) FROM bot_requests r WHERE r.host_session_id = h.session_id "
+                " AND r.status = 'taken' AND COALESCE(r.progress_at, r.taken_at) <= ? AND r.taken_at >= ?) "
                 "FROM wake_hooks h JOIN agent_sessions s ON s.session_id = h.session_id "
                 "WHERE h.enabled = 1 AND s.status = 'active' ORDER BY h.session_id",
-                ago(kOwedWindowSeconds), ago(kOwedAfterSeconds), ago(kOwedWindowSeconds), ago(kOwedAfterSeconds));
+                ago(kOwedWindowSeconds), ago(kOwedAfterSeconds), ago(kOwedWindowSeconds), ago(kOwedAfterSeconds),
+                ago(BotControl::kOverdueSeconds), ago(kOwedWindowSeconds), ago(BotControl::kOverdueSeconds),
+                ago(kOwedWindowSeconds));
             while (rows.step()) {
                 candidates.push_back(Candidate{rows.text(0),           rows.text(1),           rows.text(2),
                                                rows.text(3),           rows.integer(4),        rows.integer(5) != 0,
@@ -285,6 +296,15 @@ json WakeHooks::claim() {
                                                rows.optional_text(9),  rows.optional_text(10), rows.optional_text(11),
                                                rows.integer(12),       rows.integer(13),       rows.optional_text(14),
                                                rows.optional_text(15), rows.integer(16),       rows.optional_integer(17)});
+                Candidate& added = candidates.back();
+                added.overdue = rows.integer(18);
+                if (added.overdue > 0) {
+                    added.owed += added.overdue;
+                    const auto since = rows.optional_text(19);
+                    if (since && (!added.owed_since || *since < *added.owed_since)) {
+                        added.owed_since = since;
+                    }
+                }
             }
         }
         json signals = json::array();
@@ -362,8 +382,11 @@ json WakeHooks::claim() {
             json body = {{"source", "acm"},
                          {"pending_requests", candidate.requests},
                          {"unread_direct_messages", candidate.direct_messages}};
-            if (candidate.owed > 0) {
-                body["owed_replies"] = candidate.owed;
+            if (candidate.owed > candidate.overdue) {
+                body["owed_replies"] = candidate.owed - candidate.overdue;
+            }
+            if (candidate.overdue > 0) {
+                body["overdue_requests"] = candidate.overdue;
             }
             if (urgent.count > 0) {
                 body["urgent_messages"] = urgent.count;

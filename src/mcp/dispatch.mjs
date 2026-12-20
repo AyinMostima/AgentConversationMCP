@@ -332,7 +332,7 @@ export function codexQuota(home = homedir(), now = new Date()) {
     return undefined;
   }
   const until = retryTime(latest.message, new Date(latest.at));
-  return until > now ? { until: until.toISOString(), detail: latest.message.slice(0, 300) } : undefined;
+  return until > now ? { until: until.toISOString(), detail: latest.message.slice(0, 300), at: new Date(latest.at).toISOString() } : undefined;
 }
 
 /**
@@ -641,7 +641,7 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
     if (reportedLimits.get(key) === until) {
       return;
     }
-    await local('/api/v1/delivery/limit', until === undefined ? { client, pool } : { client, pool, until, detail: limit.detail });
+    await local('/api/v1/delivery/limit', until === undefined ? { client, pool } : { client, pool, until, detail: limit.detail, ...(limit.at ? { at: limit.at } : {}) });
     if (until === undefined) {
       reportedLimits.delete(key);
       say(`${key} has quota again`);

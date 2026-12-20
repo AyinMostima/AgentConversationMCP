@@ -723,15 +723,21 @@ json Messages::inbox(const Session& session, const json& args) {
     });
 }
 
-json Messages::acknowledge(const Session& session, const json& args) {
+json Messages::acknowledge(const Session& session, const json& args, const Window* window) {
     const auto message_id = require_string(args, "message_id", 96);
     const auto now = to_rfc3339(clock_());
     return database_.transaction([&] {
         // The one who asked takes its own request back: it waits for nobody any more.
         Statement own = database_.query(
-            "SELECT conversation_id FROM messages WHERE message_id = ? AND sender_session_id = ?", message_id,
-            session.session_id);
-        if (own.step()) {
+            "SELECT conversation_id, author_window_id FROM messages WHERE message_id = ? AND sender_session_id = ?",
+            message_id, session.session_id);
+        // A sibling window may be the addressed reader of a message authored by this session.
+        // It acknowledges that receipt instead of withdrawing the message for its author.
+        // Withdrawn only by the window that wrote it; when either side has no window, the session
+        // is all there is to go by, as before windows were told apart.
+        const bool own_window = own.step() && (window == nullptr || !own.optional_text(1).has_value() ||
+                                               own.optional_text(1).value() == window->window_id);
+        if (own_window) {
             const auto conversation_id = own.text(0);
             const Access access = conversations_.require_reader(session, conversation_id);
             Statement before = database_.query(
@@ -751,6 +757,35 @@ json Messages::acknowledge(const Session& session, const json& args) {
                         {"session_id", session.session_id},
                         {"status", "withdrawn"},
                         {"already_withdrawn", already}};
+        }
+        if (window != nullptr) {
+            // A message sent to a sibling window has no session receipt because its author is
+            // already that session, and that session cannot answer it with a message either. The
+            // acknowledgement is kept as its answer, so it stops being listed as waiting.
+            Statement sibling = database_.query(
+                "SELECT m.conversation_id FROM messages m JOIN message_windows t ON t.message_id = m.message_id "
+                "WHERE m.message_id = ? AND t.window_id = ? AND m.sender_session_id = ? "
+                "AND COALESCE(m.author_window_id, '') <> ?",
+                message_id, window->window_id, session.session_id, window->window_id);
+            if (sibling.step()) {
+                const auto conversation_id = sibling.text(0);
+                conversations_.require_reader(session, conversation_id);
+                Statement before = database_.query(
+                    "SELECT 1 FROM message_answers WHERE message_id = ? AND session_id = ? AND kind = 'answered'",
+                    message_id, session.session_id);
+                const bool already = before.step();
+                if (!already) {
+                    database_.execute(
+                        "INSERT INTO message_answers (message_id, session_id, kind, created_at) VALUES (?, ?, 'answered', ?)",
+                        message_id, session.session_id, now);
+                }
+                return json{{"message_id", message_id},
+                            {"conversation_id", conversation_id},
+                            {"session_id", session.session_id},
+                            {"status", "acknowledged"},
+                            {"already_acknowledged", already},
+                            {"sibling_window", true}};
+            }
         }
         Statement row = database_.query(
             "SELECT m.conversation_id, r.status FROM message_recipients r JOIN messages m ON m.message_id = "

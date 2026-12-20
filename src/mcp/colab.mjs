@@ -1039,8 +1039,31 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
   timer.unref();
   ticker.unref();
 
+  // A shell on a runtime for compute_exec: bash through run_code, followed to its end.
+  async function sh(runtime, script, { timeoutMs = 15 * 60_000, account } = {}) {
+    const target = await theApp();
+    const begun = await target.call('run_code', { runtime, ...(account ? { account } : {}), language: 'bash', code: script, yes: true });
+    if (!begun.ok) {
+      throw new Refusal('COLAB_REFUSED', `${begun.error?.message ?? 'run_code was refused'}${begun.hint ? ` ${reworded(begun.hint)}` : ''}`, { code: begun.error?.code }, ['unknown_runtime', 'no_such_runtime'].includes(begun.error?.code) ? 404 : 409);
+    }
+    const id = begun.data?.operation?.id;
+    const job = { state: 'running' };
+    const operation = await follow(target, id, job, timeoutMs);
+    const outcome = operation.outcome ?? operation.result ?? operation;
+    const out = String(outcome.output ?? '');
+    const exit = Number.isInteger(outcome.exit_code) ? outcome.exit_code : operation.state === 'succeeded' ? 0 : 1;
+    if (operation.state === 'timeout' || operation.state === 'cancelled') {
+      return { code: 124, out: `${out}\n(${operation.state})` };
+    }
+    if (operation.state === 'failed' && outcome.exit_code === undefined) {
+      return { code: 1, out: `${out}${operation.error?.message ? `\n${operation.error.message}` : ''}` };
+    }
+    return { code: exit, out, ...(outcome.output_skipped_bytes ? { skipped: outcome.output_skipped_bytes } : {}) };
+  }
+
   return {
     handle,
+    sh,
     jobs: listJobs,
     stopJob: (id) => stopJob(id, 'the operator'),
     // Tells the control service how things stand now, rather than at the next round.

@@ -655,6 +655,12 @@ json AccountPools::link(const json& args) {
             linked.resets_at = normal_time(resets);
         }
         linked.current = entry.contains("current") && entry.at("current").is_boolean() && entry.at("current").get<bool>();
+        if (const std::string problem = text(entry, "problem", 24); problem == "failed" || problem == "stale" || problem == "old") {
+            linked.problem = problem;
+        }
+        if (const std::string read_at = text(entry, "read_at", 30); looks_like_time(read_at)) {
+            linked.read_at = normal_time(read_at);
+        }
         return linked;
     };
     std::map<std::string, Linked> directory;

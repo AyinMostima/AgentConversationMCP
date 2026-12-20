@@ -3,8 +3,10 @@
 import { useContext, useEffect, useRef, useState } from 'react';
 import type { ClientHook, ColabPlaygroundStatus, Companions as CompanionsState, RoleEntry } from './api';
 import { ConfirmDialog, useConsole } from './App';
+import { CodeSources } from './CodeSources';
 import { ActionButton, AvatarContext, CLIENT_OF_PROVIDER, CopyButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, avatarSlot, formatTime, useBusy } from './format';
 import { useI18n, type LanguagePref, type Messages } from './i18n';
+import { ThunderSetup } from './ThunderSetup';
 
 /** Console language selector: Auto (browser locale), English, or Simplified Chinese. */
 function LanguageSetting() {
@@ -1031,6 +1033,8 @@ export function SettingsView() {
           <Tidying />
           <GrokBot />
           <ColabPlayground />
+          <ThunderSetup />
+          <CodeSources />
           <Companions />
           <Traffic />
           <RemoteAccess />

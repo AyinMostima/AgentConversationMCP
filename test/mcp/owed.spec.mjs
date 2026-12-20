@@ -18,6 +18,9 @@ import { findProblems } from '../../src/mcp/alerts.mjs';
 import { TOOL_CONTRACT } from '../../src/mcp/tools.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
+// The grok bridges here stand for the Grok Bot host: say so, so that the run does not depend on
+// which application started the tests (inside another AI client they are refused as hosts).
+process.env.ACM_TEST_PROCESS_ANCESTRY ??= JSON.stringify(['node.exe', 'Grok Bot.exe']);
 const runId = randomBytes(4).toString('hex');
 const base = mkdtempSync(join(tmpdir(), `acm-owed-${runId}-`));
 const dataDir = join(base, 'data');

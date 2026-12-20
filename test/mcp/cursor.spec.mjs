@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
-import { hostClient } from '../../src/mcp/bridge.mjs';
+import { hostClient, hostCommandRefusal } from '../../src/mcp/bridge.mjs';
 import { hostOf } from '../../src/mcp/hook.mjs';
 import { dispatchRoutes } from '../../src/mcp/dispatch.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
@@ -170,6 +170,22 @@ describe('Cursor as a client of its own', { concurrency: false }, () => {
     assert.equal(hostClient('claude', {}, () => ''), undefined);
     // A conversation that was named outright is nobody's to reassign.
     assert.equal(hostClient('claude', { ACM_CLIENT_SESSION: 'conv-1' }, () => 'Cursor.exe'), undefined);
+  });
+
+  it('protects Grok host commands from other AI client ancestry', () => {
+    for (const ancestor of ['claude.exe', 'Claude Desktop.exe', 'codex.exe', 'codex-code-mode-host.exe', 'antigravity.exe', 'cursor.exe', 'ChatGPT.exe', 'grok.exe']) {
+      for (const operation of ['listen', 'respond', 'bot_pull', 'bot_respond']) {
+        const refusal = hostCommandRefusal('grok', operation, { ACM_TEST_PROCESS_ANCESTRY: JSON.stringify([ancestor]) });
+        assert.equal(refusal.code, 'NOT_THE_HOST');
+      }
+    }
+    for (const ancestor of ['node.exe', 'Grok Bot.exe']) {
+      assert.equal(hostCommandRefusal('grok', 'listen', { ACM_TEST_PROCESS_ANCESTRY: JSON.stringify([ancestor]) }), undefined);
+    }
+    assert.equal(hostCommandRefusal('grok', 'listen', { ACM_TEST_PROCESS_ANCESTRY: JSON.stringify(['unknown-parent.exe']) }), undefined);
+    assert.equal(hostCommandRefusal('claude', 'listen', { ACM_TEST_PROCESS_ANCESTRY: JSON.stringify(['claude.exe']) }), undefined);
+    assert.equal(hostCommandRefusal('grok', 'listen', {}, () => undefined), undefined);
+    assert.equal(hostCommandRefusal('grok', 'listen', {}, () => { throw new Error('ancestry unavailable'); }), undefined);
   });
 
   it('serves the application that runs a hook, when its entry was copied from Cursor', async () => {

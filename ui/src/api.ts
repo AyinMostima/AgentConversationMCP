@@ -252,7 +252,7 @@ export interface Proposal {
   proposer: { label: string; display_name: string; provider: string };
 }
 
-export type BotRequestStatus = 'held' | 'queued' | 'taken' | 'done' | 'failed' | 'rejected';
+export type BotRequestStatus = 'held' | 'queued' | 'taken' | 'done' | 'failed' | 'rejected' | 'withdrawn';
 
 /** Something one session asked of the session that hosts bots. */
 export interface BotRequest {
@@ -476,6 +476,13 @@ export interface ColabRuntime {
 }
 
 /** Standing work of the service on Colab: asking for hardware until it is got, or keeping a runtime alive. */
+/** How each account came out of a fresh reading of the multi-account tool. */
+export interface AccountsChecked {
+  checked: { app: string; account: string; ok: boolean; problem?: 'failed' | 'stale' | 'old'; refreshed?: boolean; untested?: boolean }[];
+  folders: number;
+  problem?: string;
+}
+
 export interface ColabJob {
   id: string;
   kind: 'grab' | 'keep_alive' | 'auth';
@@ -510,6 +517,104 @@ export interface ColabAccount {
   /** A few of the app's readings of the balance, oldest first: [unix seconds, units]. */
   trend?: [number, number][];
   stale?: boolean;
+}
+
+/** One project or paper in a code source: the commit it is pinned to, and its runs. */
+export interface CodeScopeRow {
+  scope: string;
+  pinned?: string;
+  pinned_at?: string;
+  behind_head?: number;
+  runs: number;
+  last_run?: { commit: string; run_id?: string; at: string };
+  last_run_not_on_pin?: boolean;
+}
+
+/** A connected repository and what the ledger holds for it. */
+/** The shared GitHub token as the console sees it: its state, never the token. */
+export interface GithubTokenState {
+  state: 'missing' | 'unchecked' | 'ok' | 'invalid' | 'unreachable';
+  saved_at?: string | null;
+  checked_at?: string;
+  /** The account, shortened (abc...). */
+  account?: string;
+  kind?: 'fine-grained' | 'classic' | 'other';
+  /** A classic token's scopes, as GitHub reports them. */
+  scopes?: string[];
+  expires_at?: string;
+  expiring?: boolean;
+  /** Which connected github.com sources it can read. */
+  repos?: { source: string; readable: boolean; private?: boolean; writable?: boolean }[];
+  detail?: string;
+}
+
+export interface CodeSourceSummary {
+  source: string;
+  url: string;
+  ref: string;
+  head?: { commit: string; committed_at?: string; subject?: string };
+  unreachable?: string;
+  last_publish?: { commit: string; at: string; by: string };
+  records: number;
+  scopes: CodeScopeRow[];
+  /** Projects the rule below covers (empty: all). */
+  required_scopes?: string[];
+  /** Compute code for these projects (all when empty) comes from this source only. */
+  required?: boolean;
+  stale_days: number;
+  /** Machines delete only what is at least this large (GB). */
+  clean_over_gb: number;
+  note?: string;
+  /** The latest changes to the source itself, newest first. */
+  changes: { at: string; by: string; note: string }[];
+}
+
+/** What has gathered in a source, for the record: branches (all kept), idle ones, unused pins, recorded removals. */
+export interface CodeCleanup {
+  source: string;
+  ref: string;
+  stale_days: number;
+  branches: number;
+  merged_total: number;
+  idle_total: number;
+  idle: { name: string; last_commit_at: string }[];
+  unused_pins: { scope: string; pinned: string; pinned_at: string; last_run_at?: string }[];
+  clean_over_gb: number;
+  /** Recorded commits kept readable in the mirror even if their branch goes. */
+  commits_kept: number;
+  removals: number;
+  removed_gb: number;
+}
+
+/** What is entered once for Thunder Compute, as the gateway keeps it in <dataDir>/thunder. No secrets. */
+export interface ThunderSetupState {
+  dir: string;
+  ready: boolean;
+  missing: string[];
+  token: { state: 'missing' | 'unchecked' | 'ok' | 'invalid' | 'unreachable'; saved_at: string | null; checked_at?: string; instances?: number | null; detail?: string };
+  drive: {
+    state: 'none' | 'client' | 'ok' | 'unchecked' | 'reauthorise' | 'unreachable';
+    remote: string | null;
+    remotes: string[];
+    client: boolean;
+    client_kind: 'installed' | 'web' | null;
+    elsewhere: boolean;
+    saved_at: string | null;
+    checked_at?: string | null;
+    folders?: number | null;
+    work_folder?: boolean | null;
+    detail?: string;
+  };
+  work_folder: string | null;
+  authorising: { state: 'waiting' | 'done' | 'failed' | 'cancelled'; started_at: string; url: string | null; detail: string | null; mode?: 'auto' | 'manual'; step?: 'starting' | 'clicking' | 'consented' | 'needs_user' | 'browser'; result?: string | null } | null;
+  /** Whether the browser automation can give the consent by itself (one click). */
+  auto_consent: boolean;
+  tools: Record<'rclone' | 'tnr', { found: boolean; path: string | null; version: string | null }>;
+}
+
+/** Thunder connector state adds local SSH discovery to the accepted setup layer state. */
+export interface ThunderConnectorSetupState extends ThunderSetupState {
+  ssh: { found: boolean; key: boolean };
 }
 
 /** The desktop programs beside the service, as the gateway finds them on its machine. */
@@ -580,6 +685,10 @@ export interface RunningPool {
   out_of_balance?: boolean;
   // Deleted in the multi-account tool while its folder is still there: no new task is started in it.
   dropped?: boolean;
+  // The tool has no usable reading of its quota: why, and when it last read it.
+  quota_problem?: { reason: 'failed' | 'stale' | 'old'; read_at: string | null };
+  // Little left or no reading: used only when no other account has room.
+  last_resort?: boolean;
   /** Other folders that run under the same account, and the tasks of all of them together. */
   shares_account_with?: string[];
   account_tasks?: number;
@@ -643,6 +752,173 @@ export interface ColabPlaygroundStatus {
   changes: 'on' | 'off' | null;
   version: string | null;
   opened?: boolean;
+}
+
+export interface ThunderBalance {
+  entered_usd: number;
+  entered_at: string;
+  estimate_usd: number;
+  hours_left: number | null;
+  /** One point per hour over the last day, the newest last. */
+  trend: number[];
+}
+
+export interface ThunderLimits {
+  // null: not counted (the default); money caps still apply.
+  max_instances: number | null;
+  max_gpus: number | null;
+  max_per_hour_usd: number;
+}
+
+export interface ThunderIdle {
+  remind_after_hours: number;
+  auto_delete_after_hours: number | null;
+  idle_minutes: number;
+  idle_action: 'remind' | 'delete' | 'off';
+}
+
+export interface ThunderDefaults {
+  template: string;
+  disk_gb: number;
+  hours: number | null;
+}
+
+export interface ThunderSettings {
+  limits: ThunderLimits;
+  idle: ThunderIdle;
+  ssh_user: string;
+  defaults: ThunderDefaults;
+  sessions_may_use: boolean;
+}
+
+export interface ThunderUsage {
+  instances: number;
+  gpus: number;
+  per_hour_usd?: number;
+  per_hour?: number;
+  spent_24h_usd: number;
+}
+
+export interface ThunderRoom {
+  instances: number;
+  gpus: number;
+  per_hour_usd: number;
+}
+
+export interface ThunderDrive {
+  state: 'none' | 'fuse' | string;
+  remote?: string;
+  path?: string;
+  at?: string;
+}
+
+export interface ThunderInstance {
+  key: string;
+  id: string;
+  uuid: string;
+  name: string;
+  spec: string;
+  display: string;
+  gpus: number;
+  vcpus: number;
+  disk_gb: number;
+  template: string;
+  status: string;
+  ip: string | null;
+  port: number | null;
+  http_ports: number[];
+  per_hour: number;
+  created_at: string;
+  up_hours: number;
+  spent_usd: number;
+  by: string;
+  delete_at: string | null;
+  remind_at: string | null;
+  idle_since: string | null;
+  drive: ThunderDrive;
+  ssh: string | null;
+  tnr: string | null;
+  [key: string]: unknown;
+}
+
+export interface ThunderCatalogSpec {
+  spec: string;
+  gpu: string;
+  gpus: number;
+  display: string;
+  vram_gb: number;
+  vcpus: number[];
+  ram_per_vcpu_gb: number;
+  disk_gb: [number, number] | number[];
+  available: boolean;
+  per_hour: number;
+}
+
+export interface ThunderCatalog {
+  specs: ThunderCatalogSpec[];
+  templates: { name: string; display: string; ports?: number[] }[];
+  prices: { additional_vcpus: number; disk_gb: number; snapshot_gb: number };
+  read_at: string;
+}
+
+export interface ThunderSnapshot {
+  id: string;
+  name: string;
+  status: string;
+  gb: number;
+  created_at: string;
+  per_hour: number;
+  [key: string]: unknown;
+}
+
+export interface ThunderSandbox {
+  id: string;
+  name: string;
+  status: string;
+  expires_at: string | null;
+  [key: string]: unknown;
+}
+
+export interface ThunderCreditAlert {
+  amount_cents: number;
+  armed: boolean;
+}
+
+export interface ThunderRecent {
+  at: string;
+  what: string;
+  by: string;
+  ok: boolean;
+  code?: string;
+}
+
+export interface ThunderState {
+  setup: ThunderConnectorSetupState;
+  settings: ThunderSettings;
+  used: ThunderUsage;
+  room: ThunderRoom;
+  instances: ThunderInstance[];
+  snapshots: ThunderSnapshot[];
+  catalog: ThunderCatalog;
+  sandboxes: ThunderSandbox[] | null;
+  credit_alert: ThunderCreditAlert | null;
+  /** Entered at the console (the API tells none), less what AGORA saw spent since. */
+  balance?: ThunderBalance | null;
+  recent: ThunderRecent[];
+  read_at: string;
+}
+
+export interface ThunderCreateArgs {
+  name: string;
+  gpu?: string;
+  gpus?: number;
+  vcpus?: number;
+  disk_gb?: number;
+  template?: string;
+  snapshot?: string;
+  hours?: number | null;
+  public_key?: string;
+  yes?: boolean;
 }
 
 /** What one session owes: requests addressed to it that have no result yet, oldest first. */
@@ -802,6 +1078,7 @@ export interface Api {
   updateTask(taskId: string, body: { status?: TaskStatus; note?: string; assignee_session_id?: string | null; expected_version?: number }): Promise<Task>;
   decideProposal(proposalId: string, approve: boolean): Promise<Proposal>;
   decideBotRequest(requestId: string, approve: boolean): Promise<BotRequest>;
+  withdrawBotRequest(requestId: string): Promise<BotRequest>;
   setWakeHook(sessionId: string, body: { url: string; key?: string; enabled?: boolean; include_text?: boolean; max_per_hour?: number; max_per_day?: number }): Promise<WakeHook>;
   setGrokBotId(botId: string): Promise<Bootstrap['settings']>;
   removeWakeHook(sessionId: string): Promise<unknown>;
@@ -829,8 +1106,18 @@ export interface Api {
   setResultRequired(id: string, required: boolean): Promise<Session>;
   /** Which programs beside the service are installed and run. Asked of the gateway: only from its own machine. */
   companions(mcpUrl: string): Promise<Companions>;
+  /** The Thunder setup: GET with no action, else POST to /connectors/thunder/setup/<action>. */
+  thunderSetup(mcpUrl: string, action?: string, body?: object): Promise<ThunderSetupState>;
+  /** Code sources and their version ledger: GET /code/versions, or POST to /code/sources[/remove]. */
+  codeSources(mcpUrl: string, action?: 'add' | 'remove' | 'configure', body?: object): Promise<{ sources: CodeSourceSummary[]; github_token?: GithubTokenState }>;
+  /** The shared GitHub token: save one, check it again, or remove it. Answers with its state only. */
+  githubToken(mcpUrl: string, action: 'save' | 'check' | 'remove', token?: string): Promise<GithubTokenState>;
+  /** The cleanup report of one source (fetched just now). */
+  codeCleanup(mcpUrl: string, source: string): Promise<CodeCleanup>;
   /** Ends a grab or a keep-alive. Asked of the gateway, so only from the machine the service runs on. */
   stopColabJob(mcpUrl: string, id: string): Promise<ColabJob>;
+  /** Has the multi-account tool read every account's quota anew now (which also tests each), and tells how each came out. */
+  refreshAccounts(mcpUrl: string): Promise<AccountsChecked>;
   /** Ends a command-line task or terminal, with what it started; only the process listed with this start time. */
   stopProcess(mcpUrl: string, pid: number, startedAt: string | null): Promise<{ pid: number; ended: boolean }>;
   /** One account: its own limit, a rest, and what is written down about how it is started. */
@@ -839,11 +1126,38 @@ export interface Api {
   restoreAccountPools(): Promise<RunningLoad>;
   /** Asks the gateway how Colab Playground stands, or to open it. Only from the machine the service runs on. */
   colabPlayground(mcpUrl: string, open?: boolean): Promise<ColabPlaygroundStatus>;
+  /** Reads the Thunder connector state from the gateway origin. */
+  thunderState(mcpUrl: string): Promise<ThunderState>;
+  thunderSettings(mcpUrl: string, body: Partial<Omit<ThunderSettings, 'sessions_may_use'>>): Promise<{ settings: ThunderSettings }>;
+  thunderCreate(mcpUrl: string, body: ThunderCreateArgs): Promise<{ instance?: ThunderInstance; preview?: Record<string, unknown> }>;
+  thunderDelete(mcpUrl: string, key: string, force?: boolean): Promise<{ deleted: boolean }>;
+  thunderKeep(mcpUrl: string, key: string, hours: number | null): Promise<{ instance: ThunderInstance }>;
+  thunderPorts(mcpUrl: string, key: string, body: { add?: number[]; remove?: number[] }): Promise<{ instance: ThunderInstance }>;
+  thunderDrive(mcpUrl: string, key: string, body: { action: 'mount' | 'unmount' | 'status'; remote?: string; path?: string }): Promise<{ drive: ThunderDrive }>;
+  thunderSnapshot(mcpUrl: string, instance: string, name: string): Promise<{ snapshot: ThunderSnapshot }>;
+  thunderDeleteSnapshot(mcpUrl: string, id: string): Promise<{ deleted: boolean }>;
+  thunderStopSandbox(mcpUrl: string, id: string): Promise<{ stopped: boolean }>;
+  thunderCreditAlert(mcpUrl: string, amountCents: number | null): Promise<{ alert: ThunderCreditAlert | null }>;
+  thunderBalance(mcpUrl: string, usd: number | null): Promise<{ balance: ThunderBalance | null }>;
+  /** Whether sessions may operate Thunder through the service. */
+  setThunderSessions(allowed: boolean): Promise<Bootstrap['settings']>;
 }
 
 export function createApi(token: string): Api {
   async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const response = await fetch(path, {
+      method,
+      headers: { 'content-type': 'application/json', 'x-acm-admin-token': token },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const envelope = await response.json();
+    if (!envelope.ok) {
+      throw new ApiError(envelope.error.code, envelope.error.message, response.status, envelope.error.details ?? {});
+    }
+    return envelope.result as T;
+  }
+  async function thunderRequest<T>(mcpUrl: string, method: string, path: string, body?: unknown): Promise<T> {
+    const response = await fetch(`${new URL(mcpUrl).origin}${path}`, {
       method,
       headers: { 'content-type': 'application/json', 'x-acm-admin-token': token },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -880,6 +1194,7 @@ export function createApi(token: string): Api {
     setQuotaReserve: (percent, amount) => request('PUT', '/api/v1/settings', { quota_reserve_percent: percent, quota_reserve_amount: amount }),
     setAgentOrder: (order) => request('PUT', '/api/v1/settings', { agent_order: order }),
     setColabSessions: (allowed) => request('PUT', '/api/v1/settings', { colab_sessions: allowed }),
+    setThunderSessions: (allowed) => request('PUT', '/api/v1/settings', { thunder_sessions: allowed }),
     setAutostart: (program, on) => request('PUT', '/api/v1/settings', { [`autostart_${program}`]: on }),
     setTraffic: (key, on) => request('PUT', '/api/v1/settings', { [key]: on }),
     setResultRequired: (id, required) => request('PUT', `/api/v1/sessions/${id}`, { result_required: required }),
@@ -891,6 +1206,60 @@ export function createApi(token: string): Api {
       }
       return envelope.result as Companions;
     },
+    thunderSetup: async (mcpUrl, action, body) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/connectors/thunder/setup${action === undefined ? '' : `/${action}`}`, {
+        method: action === undefined ? 'GET' : 'POST',
+        headers: { 'x-acm-admin-token': token, ...(body !== undefined && { 'content-type': 'application/json' }) },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+      });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result as ThunderSetupState;
+    },
+    codeSources: async (mcpUrl, action, body) => {
+      const origin = new URL(mcpUrl).origin;
+      const response = await fetch(action === undefined ? `${origin}/code/versions` : `${origin}/code/sources${action === 'add' ? '' : `/${action}`}`, {
+        method: action === undefined ? 'GET' : 'POST',
+        headers: { 'x-acm-admin-token': token, ...(body !== undefined && { 'content-type': 'application/json' }) },
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+      });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      if (action !== undefined) {
+        // After a change, the summary as it stands now.
+        const again = await fetch(`${origin}/code/versions`, { headers: { 'x-acm-admin-token': token } });
+        const next = await again.json();
+        if (!next.ok) {
+          throw new ApiError(next.error.code, next.error.message, again.status, {});
+        }
+        return next.result as { sources: CodeSourceSummary[]; github_token?: GithubTokenState };
+      }
+      return envelope.result as { sources: CodeSourceSummary[]; github_token?: GithubTokenState };
+    },
+    githubToken: async (mcpUrl, action, value) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/code/token${action === 'save' ? '' : `/${action}`}`, {
+        method: 'POST',
+        headers: { 'x-acm-admin-token': token, 'content-type': 'application/json' },
+        body: JSON.stringify(action === 'save' ? { token: value } : {}),
+      });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result as GithubTokenState;
+    },
+    codeCleanup: async (mcpUrl, source) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/code/versions?action=cleanup&source=${encodeURIComponent(source)}`, { headers: { 'x-acm-admin-token': token } });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result as CodeCleanup;
+    },
     stopColabJob: async (mcpUrl, id) => {
       const response = await fetch(`${new URL(mcpUrl).origin}/connectors/colab-playground/jobs/${encodeURIComponent(id)}/stop`, { method: 'POST', headers: { 'x-acm-admin-token': token } });
       const envelope = await response.json();
@@ -898,6 +1267,14 @@ export function createApi(token: string): Api {
         throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
       }
       return envelope.result as ColabJob;
+    },
+    refreshAccounts: async (mcpUrl) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/connectors/accounts/refresh`, { method: 'POST', headers: { 'x-acm-admin-token': token } });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result as AccountsChecked;
     },
     stopProcess: async (mcpUrl, pid, startedAt) => {
       const response = await fetch(`${new URL(mcpUrl).origin}/connectors/processes/${pid}/stop`, { method: 'POST', headers: { 'x-acm-admin-token': token, 'content-type': 'application/json' }, body: JSON.stringify({ started_at: startedAt }) });
@@ -940,6 +1317,7 @@ export function createApi(token: string): Api {
     updateTask: (id, body) => request('PUT', `/api/v1/tasks/${id}`, body),
     decideProposal: (id, approve) => request('POST', `/api/v1/proposals/${id}/${approve ? 'approve' : 'reject'}`),
     decideBotRequest: (id, approve) => request('POST', `/api/v1/bot-requests/${id}/${approve ? 'approve' : 'reject'}`),
+    withdrawBotRequest: (id) => request('POST', `/api/v1/bot-requests/${id}/withdraw`),
     setWakeHook: (id, body) => request('PUT', `/api/v1/sessions/${id}/wake-hook`, body),
     removeWakeHook: (id) => request('POST', `/api/v1/sessions/${id}/wake-hook/remove`),
     setGrokBotId: (botId) => request('PUT', '/api/v1/settings', { grok_bot_id: botId }),
@@ -957,6 +1335,18 @@ export function createApi(token: string): Api {
       }
       return envelope.result as ColabPlaygroundStatus;
     },
+    thunderState: (mcpUrl) => thunderRequest<ThunderState>(mcpUrl, 'GET', '/connectors/thunder'),
+    thunderSettings: (mcpUrl, body) => thunderRequest<{ settings: ThunderSettings }>(mcpUrl, 'POST', '/connectors/thunder/settings', body),
+    thunderCreate: (mcpUrl, body) => thunderRequest<{ instance?: ThunderInstance; preview?: Record<string, unknown> }>(mcpUrl, 'POST', '/connectors/thunder/instances', body),
+    thunderDelete: (mcpUrl, key, force = false) => thunderRequest<{ deleted: boolean }>(mcpUrl, 'POST', `/connectors/thunder/instances/${encodeURIComponent(key)}/delete`, force ? { force } : {}),
+    thunderKeep: (mcpUrl, key, hours) => thunderRequest<{ instance: ThunderInstance }>(mcpUrl, 'POST', `/connectors/thunder/instances/${encodeURIComponent(key)}/keep`, { hours }),
+    thunderPorts: (mcpUrl, key, body) => thunderRequest<{ instance: ThunderInstance }>(mcpUrl, 'POST', `/connectors/thunder/instances/${encodeURIComponent(key)}/ports`, body),
+    thunderDrive: (mcpUrl, key, body) => thunderRequest<{ drive: ThunderDrive }>(mcpUrl, 'POST', `/connectors/thunder/instances/${encodeURIComponent(key)}/drive`, body),
+    thunderSnapshot: (mcpUrl, instance, name) => thunderRequest<{ snapshot: ThunderSnapshot }>(mcpUrl, 'POST', '/connectors/thunder/snapshots', { instance, name }),
+    thunderDeleteSnapshot: (mcpUrl, id) => thunderRequest<{ deleted: boolean }>(mcpUrl, 'POST', `/connectors/thunder/snapshots/${encodeURIComponent(id)}/delete`),
+    thunderStopSandbox: (mcpUrl, id) => thunderRequest<{ stopped: boolean }>(mcpUrl, 'POST', `/connectors/thunder/sandboxes/${encodeURIComponent(id)}/stop`),
+    thunderCreditAlert: (mcpUrl, amountCents) => thunderRequest<{ alert: ThunderCreditAlert | null }>(mcpUrl, 'PUT', '/connectors/thunder/credit-alert', { amount_cents: amountCents }),
+    thunderBalance: (mcpUrl, usd) => thunderRequest<{ balance: ThunderBalance | null }>(mcpUrl, 'PUT', '/connectors/thunder/balance', { usd }),
     restartService: async (mcpUrl) => {
       // Opened through the tunnel, the page cannot reach the gateway port of the
       // machine the service runs on; the tunnel's proxy restarts it instead.

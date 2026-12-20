@@ -930,9 +930,15 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     entry.state = seen.phase === 'ended' ? 'done' : seen.phase;
     entry.phase = entry.check?.verified ? 'verified' : entry.state;
     const outcome = `${entry.name} (${entry.run_id}) on ${entry.target} ${seen.phase === 'ended' ? `ended with exit ${entry.exit}` : seen.phase}.`;
-    const checked = entry.check ? (entry.check.verified ? ` Results on Drive: ${entry.check.on_drive} (${entry.check.files} files, ${Math.round(entry.check.bytes / 1048576)} MB).` : ` Results not found on Drive at ${entry.results}.`) : '';
+    const checked = entry.check
+      ? entry.check.verified
+        ? ` Results on Drive: ${entry.check.on_drive} (${entry.check.files} files, ${Math.round(entry.check.bytes / 1048576)} MB).`
+        : entry.check.files > 0 && entry.check.new_files === 0
+          ? ` The job wrote no results of its own to ${entry.results} (run.log only), so nothing is confirmed.`
+          : ` Results not found on Drive at ${entry.results}.`
+      : '';
     const cleaned = entry.cleanup ? (entry.cleanup.removed ? ` Removed ${entry.run_dir} (${entry.cleanup.size_gb} GB), recorded.` : ` ${entry.cleanup.why}.`) : '';
-    await tell(entry, `${outcome}${checked}${cleaned}${target.kind === 'thunder' ? ' The instance still bills until it is deleted (thunder_call delete).' : ''}`);
+    await tell(entry, `${outcome}${checked}${cleaned}${target.kind === 'thunder' ? ' The instance still bills until it is deleted: delete it now (thunder_call delete) unless more work is waiting; AGORA deletes it after 30 idle minutes.' : ''}`);
   }
 
   async function tick() {

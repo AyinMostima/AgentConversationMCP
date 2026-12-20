@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, after, before } from 'node:test';
 import { startFakeThunderApi } from '../support/fake-thunder-api.mjs';
-import { balanceView, estimatePerHour, shapeCatalog, scrub, spentBetween } from '../../src/mcp/thunder.mjs';
+import { balanceView, cpuOnlyReading, estimatePerHour, idleReading, shapeCatalog, scrub, spentBetween } from '../../src/mcp/thunder.mjs';
 import { callTool, connectClient, freePort, repoRoot, startService } from '../support/service.mjs';
 
 const runFile = promisify(execFile);
@@ -50,6 +50,21 @@ describe('Thunder test support and pure gateway helpers', () => {
     assert.equal(catalog.specs[0].spec, 'h100_x1');
     assert.equal(catalog.specs[0].per_hour, 3.2);
     assert.equal(scrub('token=private-marker', ['private-marker']), 'token=***');
+  });
+
+  it('calls an instance idle only when GPUs, CPUs and jobs all rest', () => {
+    assert.equal(idleReading('0\n0\nLOAD 0.05 0.10\n'), true);
+    // A CPU-bound job leaves the GPUs at 0 % but not the load.
+    assert.equal(idleReading('0\nLOAD 22.00 21.80\n'), false);
+    assert.equal(idleReading('37\nLOAD 0.20 0.30\n'), false);
+    assert.equal(idleReading('0\nLOAD 0.10 0.10\n', 1), false, 'a compute_exec job runs');
+    // Nothing to go by is not idle.
+    assert.equal(idleReading('0\n'), false);
+    assert.equal(idleReading(''), false);
+    // GPUs resting while CPUs work: a cheaper machine would do.
+    assert.equal(cpuOnlyReading('0\n0\nLOAD 22.00 21.80\n'), true);
+    assert.equal(cpuOnlyReading('40\nLOAD 22.00 21.80\n'), false);
+    assert.equal(cpuOnlyReading('0\nLOAD 0.10 0.10\n'), false);
   });
 
   it('estimates the balance from what was entered and what was spent since', () => {
@@ -208,12 +223,20 @@ describe('Thunder gateway service contract', { concurrency: false }, () => {
     assert.deepEqual([preview.result.room_after.instances, preview.result.room_after.gpus], [null, null]);
     const status = await callTool(client, 'thunder_status', {});
     assert.deepEqual([status.result.limits.max_instances, status.result.limits.max_gpus], [null, null]);
+    assert.match(status.result.reminder, /Delete once results are on Drive/);
+    // A spec Thunder has no free GPU of is refused with free ones to choose from.
+    const busy = await callTool(client, 'thunder_call', { op: 'create', args: { name: 'train-x', spec: 'l40_x1', vcpus: 8 } });
+    assert.equal(busy.code, 'UNAVAILABLE');
+    assert.ok(busy.error.details.alternatives.length > 0);
+    assert.ok(busy.error.details.alternatives.every((entry) => !entry.spec.startsWith('l40')));
+    assert.ok(busy.error.details.alternatives[0].per_hour <= busy.error.details.alternatives.at(-1).per_hour);
     assert.equal(api.calls.some((entry) => entry.path === '/v1/instances/create'), false);
     const created = await callTool(client, 'thunder_call', {
       op: 'create',
       args: { name: 'train-a', spec: 'h100_x1', vcpus: 8, disk_gb: 100, yes: true },
     });
     assert.equal(created.ok, true, JSON.stringify(created));
+    assert.match(created.result.reminder, /Yours: train-a \$3\.39\/h/);
     const request = api.calls.findLast((entry) => entry.path === '/v1/instances/create');
     assert.equal(request.body.mode, undefined);
     assert.equal(request.body.gpu_type, 'h100');
@@ -232,6 +255,20 @@ describe('Thunder gateway service contract', { concurrency: false }, () => {
       args: { instance: 'train-a', yes: true },
     });
     assert.equal(denied.code, 'NOT_YOURS');
+    assert.match(denied.error.message, /once AGORA has found it idle/);
+    // Keeping another session's instance longer is allowed: its own session may have ended.
+    const kept = await callTool(secondClient, 'thunder_call', {
+      op: 'keep',
+      args: { instance: 'train-a', hours: 2 },
+    });
+    assert.equal(kept.ok, true, JSON.stringify(kept));
+    assert.ok(Date.parse(kept.result.instance.delete_at) > Date.now() + 3600_000);
+    // Running code there is not.
+    const ran = await callTool(secondClient, 'thunder_call', {
+      op: 'run',
+      args: { instance: 'train-a', command: 'true' },
+    });
+    assert.equal(ran.code, 'NOT_YOURS');
   });
 
   it('keeps delete preview side-effect free and drains Drive before deletion', async () => {

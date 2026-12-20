@@ -19,9 +19,9 @@ export function CloudMeter({ value, max, tone, label }: { value: number; max: nu
 }
 
 /** One figure of a provider: what it is, the number, what it is measured against, and a small visual under it. */
-export function CloudTile({ label, value, of, sub, alert = false, children }: { label: string; value: ReactNode; of?: ReactNode; sub?: ReactNode; alert?: boolean; children?: ReactNode }) {
+export function CloudTile({ label, value, of, sub, alert = false, warn = false, children }: { label: string; value: ReactNode; of?: ReactNode; sub?: ReactNode; alert?: boolean; /** Not yet an alert: the line under the figure turns amber. */ warn?: boolean; children?: ReactNode }) {
   return (
-    <div className={`cloud-tile ${alert ? 'is-alert' : ''}`}>
+    <div className={`cloud-tile ${alert ? 'is-alert' : warn ? 'is-warn' : ''}`}>
       <span className="cloud-tile-label">{label}</span>
       <strong className="cloud-tile-value">
         {value}

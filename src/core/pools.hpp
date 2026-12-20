@@ -144,6 +144,7 @@ public:
         bool current = false;              // the one the tool itself has selected for the application
         std::string problem;               // why there is no reading of its quota: "failed", "stale" or "old"
         std::string read_at;               // when the tool last read its quota, where it says so
+        bool no_tools = false;             // its folder lacks AGORA's MCP entry: tasks there cannot use AGORA's tools
     };
     // Gateway: {source, accounts: [{app, pool, home?, key?, ...}], known: [{app, key, account?,
     // plan?, left?, resets_at?, balance?, current?}], problem?}. `known` is every account the

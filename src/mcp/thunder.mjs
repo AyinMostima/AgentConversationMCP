@@ -33,8 +33,8 @@ const DEFAULT_LIMITS = {
 const DEFAULT_IDLE = {
   remind_after_hours: 3,
   auto_delete_after_hours: null,
-  idle_minutes: 60,
-  idle_action: 'remind',
+  idle_minutes: 30,
+  idle_action: 'delete',
 };
 const DEFAULTS = { template: 'base', disk_gb: 100, hours: null };
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
@@ -128,6 +128,37 @@ export function spentBetween(registry, since, now = Date.now()) {
       return sum + Number(item.per_hour ?? 0) * hours;
     }, 0),
     4,
+  );
+}
+
+// Idle means nothing at work: every GPU at 0 %, the load of the last 1 and 5 minutes under
+// one CPU's worth (a CPU-bound job leaves the GPUs at 0), and no compute_exec job running.
+export function readUse(stdout) {
+  const lines = String(stdout ?? '').split('\n');
+  const gpus = lines.filter((line) => !line.startsWith('LOAD')).join(' ').split(/\s+/).filter(Boolean).map(Number);
+  const load = (lines.find((line) => line.startsWith('LOAD')) ?? '').split(/\s+/).slice(1).map(Number);
+  return { gpus, load };
+}
+
+export function idleReading(stdout, jobs = 0) {
+  const { gpus, load } = readUse(stdout);
+  return (
+    jobs === 0 &&
+    gpus.length > 0 &&
+    gpus.every((v) => Number.isFinite(v) && v === 0) &&
+    load.length === 2 &&
+    load.every((v) => Number.isFinite(v) && v < 1)
+  );
+}
+
+// GPUs that rest while the CPUs work: the work would run as well on a cheaper machine.
+export function cpuOnlyReading(stdout) {
+  const { gpus, load } = readUse(stdout);
+  return (
+    gpus.length > 0 &&
+    gpus.every((v) => Number.isFinite(v) && v === 0) &&
+    load.length === 2 &&
+    load.every((v) => Number.isFinite(v) && v >= 1)
   );
 }
 
@@ -566,15 +597,59 @@ export function startThunder({
       );
     return found;
   }
-  function ensureMine(instance, who) {
-    if (who === 'operator' || instance.by === 'operator') return;
-    if (instance.by?.session_id !== who.session_id)
-      throw new Refusal(
-        'NOT_YOURS',
-        'that Thunder instance belongs to another session',
-        {},
-        403,
-      );
+  // Specs Thunder has free now, cheapest first, priced for the given vCPUs (or the nearest offered) and disk.
+  function availableSpecs(vcpus, disk_gb) {
+    return Object.entries(specs?.specs ?? {})
+      .filter(([key]) => (status?.specs ?? {})[key] !== 'unavailable')
+      .map(([key, item]) => {
+        const options = item.vcpuOptions ?? [];
+        const v = options.includes(Number(vcpus)) ? Number(vcpus) : options.find((option) => option >= Number(vcpus)) ?? options[options.length - 1];
+        return { spec: key, vcpus: v, per_hour: round(estimatePerHour({ pricing, specs }, { spec: key, vcpus: v, disk_gb: Math.max(Number(disk_gb ?? 100), Number(item.storageGB?.min ?? 0)) }), 2) };
+      })
+      .filter((entry) => Number.isFinite(entry.per_hour) && entry.per_hour > 0)
+      .sort((a, b) => a.per_hour - b.per_hour);
+  }
+  // The cheapest free spec that gives an instance at least its vCPUs, when it is cheaper.
+  function cheaperFor(instance) {
+    const best = availableSpecs(instance.vcpus ?? 8, instance.disk_gb).find((entry) => entry.vcpus >= Number(instance.vcpus ?? 0));
+    return best && best.per_hour < Number(instance.per_hour) ? best : undefined;
+  }
+  // Said with every answer to a session: what its own instances cost and that they go when idle.
+  function costNote(sessionId, now = Date.now()) {
+    const mine = Object.values(registry).filter((x) => !x.ended_at && x.by?.session_id === sessionId);
+    const used = stateView(true);
+    const parts = mine.slice(0, 6).map((x) => {
+      const hours = (now - new Date(x.created_at ?? now).getTime()) / 3600_000;
+      const idle = x.idle?.since ? Math.round((now - new Date(x.idle.since).getTime()) / 60_000) : 0;
+      return `${x.name} $${x.per_hour}/h ${hours.toFixed(1)} h${idle > 0 ? ` idle ${idle} min` : ''}`;
+    });
+    return `${parts.length > 0 ? `Yours: ${parts.join('; ')}. ` : ''}All: $${used.per_hour}/h of $${config.limits.max_per_hour_usd ?? '-'}. Delete once results are on Drive and checked; AGORA deletes after ${config.idle.idle_minutes} idle minutes.`;
+  }
+  // Whether AGORA's own check found an instance idle for at least idle_minutes.
+  function idleLong(instance, now = Date.now()) {
+    return Boolean(instance.idle?.since) &&
+      now - new Date(instance.idle.since).getTime() >= Number(config.idle.idle_minutes) * 60_000;
+  }
+  // Instances change only by their own session, with two exceptions, since the session that
+  // made one (often a worker that has ended) may no longer be there to act: any session may
+  // keep one longer, and delete one AGORA has found idle. Its own session is told then.
+  function ensureMine(instance, who, op = 'change') {
+    if (who === 'operator' || instance.by === 'operator') return false;
+    if (instance.by?.session_id === who.session_id) return false;
+    if (op === 'keep' || (op === 'delete' && idleLong(instance))) return true;
+    throw new Refusal(
+      'NOT_YOURS',
+      op === 'delete'
+        ? `that Thunder instance belongs to another session; another session may delete it once AGORA has found it idle for ${config.idle.idle_minutes} minutes`
+        : 'that Thunder instance belongs to another session',
+      {},
+      403,
+    );
+  }
+  // Tells an instance's own session what another session did to it.
+  async function tellOwner(instance, who, what) {
+    if (!instance.by?.session_id) return;
+    await tell(instance, `[Thunder] ${instance.name} was ${what} by ${who.window ?? who.label ?? 'another session'}.`).catch(() => undefined);
   }
   // AGORA's own key pair, made once. Instances already made trust the one in <dataDir>/thunder,
   // so that one stays in use where it exists; a new setup keeps it in <dataDir>/thunder/ssh.
@@ -725,7 +800,9 @@ export function startThunder({
         choices: Object.keys(specs?.specs ?? {}),
       });
     if ((status?.specs ?? {})[spec] === 'unavailable')
-      throw new Refusal('UNAVAILABLE', `${spec} is unavailable`);
+      throw new Refusal('UNAVAILABLE', `${spec} is unavailable now; alternatives lists specs that are free`, {
+        alternatives: availableSpecs(args.vcpus ?? item.vcpuOptions?.[0], args.disk_gb).slice(0, 5),
+      });
     let snapshot = null;
     if (args.snapshot !== undefined) {
       const snapshots = await api('/v1/snapshots/list');
@@ -810,7 +887,19 @@ export function startThunder({
       template: snapshot?.name ?? args.template ?? config.defaults.template,
       ...(pub ? { public_key: pub } : {}),
     };
-    const created = await api('/v1/instances/create', { method: 'POST', body });
+    let created;
+    try {
+      created = await api('/v1/instances/create', { method: 'POST', body });
+    } catch (error) {
+      // Thunder had no free GPU of the kind after all: say which ones it has.
+      if (error instanceof Refusal && /capacity|no (?:available|free)|unavailable|out of stock|insufficient/i.test(error.message)) {
+        await loadCatalog(true).catch(() => undefined);
+        throw new Refusal('UNAVAILABLE', `${spec} could not be had now (${short(error.message, 120)}); alternatives lists specs that are free`, {
+          alternatives: availableSpecs(vcpus, disk).filter((entry) => entry.spec !== spec).slice(0, 5),
+        }, 409);
+      }
+      throw error;
+    }
     const uuid = String(created.uuid);
     const entry = {
       uuid,
@@ -880,7 +969,7 @@ export function startThunder({
   let jobsOn = () => [];
   async function remove(args, who, operator = false) {
     const instance = resolveInstance(args.instance);
-    if (!operator) ensureMine(instance, who);
+    const forOther = !operator && ensureMine(instance, who, 'delete');
     const running = jobsOn(instance);
     if (args.yes !== true)
       return {
@@ -929,6 +1018,7 @@ export function startThunder({
     forgetHost(instance);
     saveRegistry();
     addRecent(`delete ${instance.name}`, operator ? 'operator' : who.label);
+    if (forOther) await tellOwner(instance, who, `deleted after AGORA found it idle for ${config.idle.idle_minutes} minutes`);
     await postState();
     await tell(instance, `${instance.name} was deleted.`);
     return { deleted: true, name: instance.name };
@@ -946,7 +1036,12 @@ export function startThunder({
     if (op === 'delete') return remove(a, who, operator);
     if (op === 'keep') {
       const i = resolveInstance(a.instance);
-      if (!operator) ensureMine(i, who);
+      const forOther = !operator && ensureMine(i, who, 'keep');
+      // Kept on purpose: the idle clock starts again.
+      if (i.idle) {
+        delete i.idle.since;
+        i.idle.warned = false;
+      }
       i.delete_at =
         a.hours == null
           ? null
@@ -956,6 +1051,7 @@ export function startThunder({
       ).toISOString();
       saveRegistry();
       await postState();
+      if (forOther) await tellOwner(i, who, a.hours == null ? 'kept without an end' : `kept for ${a.hours} more hours`);
       return { instance: i };
     }
     if (op === 'run') {
@@ -1080,6 +1176,7 @@ export function startThunder({
                   shapeInstance(x, who.result.session_id),
                 ),
                 note: 'Thunder setup is completed at the console.',
+                reminder: costNote(who.result.session_id),
               }
             : {
                 setup,
@@ -1093,7 +1190,10 @@ export function startThunder({
         liveTokenState !== 'ok'
       )
         await checkSetup();
-      const result = await callOp(args, who.result);
+      const answer = await callOp(args, who.result);
+      const result = answer && typeof answer === 'object' && !Array.isArray(answer) && args?.op !== 'catalog'
+        ? { ...answer, reminder: costNote(who.result.session_id) }
+        : answer;
       if (use.changes)
         addRecent(
           use.tool,
@@ -1260,21 +1360,41 @@ export function startThunder({
             now - new Date(item.idle.checked_at).getTime() >= idleCheckMs)
         ) {
           item.idle ??= {};
+          // Idle is judged by GPUs, load and jobs (rule 2) since 2026-12-20: a time counted under
+          // the GPU-only rule before does not count towards deleting.
+          if (item.idle.rule !== 2) {
+            delete item.idle.since;
+            item.idle.rule = 2;
+          }
           item.idle.checked_at = new Date(now).toISOString();
           try {
             const result = await ssh(
               item,
-              'nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits',
+              'nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits; echo LOAD $(cut -d" " -f1,2 /proc/loadavg)',
             );
-            const values = result.stdout
-              .split(/\s+/)
-              .filter(Boolean)
-              .map(Number);
-            const idle =
-              values.length > 0 &&
-              values.every((v) => Number.isFinite(v) && v === 0);
+            const idle = idleReading(result.stdout, jobsOn(item).length);
             if (idle) item.idle.since ??= new Date(now).toISOString();
-            else delete item.idle.since;
+            else {
+              delete item.idle.since;
+              item.idle.warned = false;
+            }
+            // Ten minutes before it is deleted for being idle, its session hears so once.
+            const idleFor = item.idle.since ? (now - new Date(item.idle.since).getTime()) / 60_000 : 0;
+            const limitMinutes = Number(config.idle.idle_minutes);
+            if (idle && config.idle.idle_action === 'delete' && !item.idle.warned && idleFor >= Math.max(5, limitMinutes - 10) && idleFor < limitMinutes) {
+              item.idle.warned = true;
+              await tell(item, `${item.name} has been idle for ${Math.round(idleFor)} minutes and will be deleted in about ${Math.round(limitMinutes - idleFor)} minutes. Delete it now if its results are on Drive; thunder_call keep resets the idle clock if it must stay.`);
+            }
+            // A GPU machine running CPU work only, for half an hour: said once, with a cheaper choice.
+            item.use ??= {};
+            if (cpuOnlyReading(result.stdout)) {
+              item.use.cpu_only_since ??= new Date(now).toISOString();
+              if (!item.use.hinted && now - new Date(item.use.cpu_only_since).getTime() >= 30 * 60_000) {
+                item.use.hinted = true;
+                const cheaper = cheaperFor(item);
+                await tell(item, `${item.name} has used no GPU for 30 minutes while its CPUs work. For CPU-only work a cheaper machine does${cheaper ? `: ${cheaper.spec} with ${cheaper.vcpus} vCPUs costs about $${cheaper.per_hour}/h against $${item.per_hour}/h` : ''}. Next time size it so.`);
+              }
+            } else delete item.use.cpu_only_since;
             if (
               idle &&
               item.idle.since &&

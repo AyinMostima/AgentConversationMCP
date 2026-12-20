@@ -36,7 +36,7 @@ const instant = z
 // removed or the parameters of one change, together with kToolContract in
 // src/core/control_service.hpp. A client keeps the bridge it started with, so
 // this is how the console recognises one that has to be restarted.
-export const TOOL_CONTRACT = 21;
+export const TOOL_CONTRACT = 22;
 
 const toWindows = z
   .array(z.string().min(1))
@@ -428,7 +428,7 @@ export const TOOLS = [
   {
     name: 'thunder_call',
     title: 'Thunder Compute operation',
-    description: 'Thunder operations. Previews until args.yes: create {name, gpu, gpus?, vcpus?, disk_gb?, template?, snapshot?, hours?}, delete {instance, force?}, snapshot {instance, name}, delete_snapshot {snapshot}, ports {instance, add?, remove?}, stop_sandbox {id}. Other ops: keep {instance, hours|null}, run {instance, command, timeout_sec?}, drive {instance, action: mount|status|unmount, remote?} (mounts at /content/drive/MyDrive, as on Colab), catalog {}, sandboxes {}. Instance accepts a name, id or uuid from thunder_status. Only your instances may change. Limits belong to the operator. Code, files and long jobs: compute_exec. Refusals include OVER_LIMIT (ask the operator), THUNDER_LOCKED, SETUP_INCOMPLETE, DRIVE_BUSY, DRIVE_NO_FUSE, DRIVE_MOUNTED (unmount before a snapshot), JOB_RUNNING.',
+    description: 'Thunder operations. Previews until args.yes: create {name, gpu, gpus?, vcpus?, disk_gb?, template?, snapshot?, hours?}, delete {instance, force?}, snapshot {instance, name}, delete_snapshot {snapshot}, ports {instance, add?, remove?}, stop_sandbox {id}. Other ops: keep {instance, hours|null}, run {instance, command, timeout_sec?}, drive {instance, action: mount|status|unmount, remote?} (mounts at /content/drive/MyDrive, as on Colab), catalog {}, sandboxes {}. Instance accepts a name, id or uuid from thunder_status. Only your instances may change, except any session may keep one or delete one AGORA flagged idle (owner notified). Limits belong to the operator. Code, files and long jobs: compute_exec. Refusals include OVER_LIMIT (ask the operator), THUNDER_LOCKED, SETUP_INCOMPLETE, DRIVE_BUSY, DRIVE_NO_FUSE, DRIVE_MOUNTED (unmount before a snapshot), JOB_RUNNING.',
     readOnly: false,
     gateway: true,
     input: {

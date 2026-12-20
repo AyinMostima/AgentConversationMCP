@@ -7,7 +7,7 @@ import {
   useMemo,
   useState,
   type ChangeEvent,
-  type FormEvent,
+  type KeyboardEvent,
 } from 'react';
 import { ConfirmDialog, Dialog, explain, useConsole } from './App';
 import {
@@ -151,29 +151,129 @@ function SetupCard({
 }
 const STATUS_WARN = ['RESTORING', 'CREATING', 'DELETING', 'PENDING', 'STOPPED', 'ERROR', 'FAILED'];
 
-// The four figures every provider shows: spend rate, balance, machines, spend over a day.
-function Tiles({ state, onRefresh }: { state: ThunderState; onRefresh: () => Promise<void> }) {
+// Under a day of balance left at the current rate: the tile says so in amber.
+const LOW_HOURS = 24;
+const AMOUNT_RULE = /^\d+(\.\d{0,2})?$/;
+
+// The balance tile. Thunder's API tells no balance: the operator enters it once, in the
+// tile itself, and AGORA takes off what it records being spent.
+function BalanceTile({ state, onRefresh }: { state: ThunderState; onRefresh: () => Promise<void> }) {
   const { t } = useI18n();
   const { api, data, run } = useConsole();
   const balance = state.balance ?? null;
-  // The balance is entered here: Thunder's API does not tell it.
   const [entering, setEntering] = useState(false);
   const [amount, setAmount] = useState('');
-  const saveBalance = (event: FormEvent) => {
-    event.preventDefault();
-    const usd = Number(amount);
-    if (amount.trim() === '' || !Number.isFinite(usd) || usd < 0) return;
-    void run(() => api.thunderBalance(data.service.mcp_url!, usd), t.cloud.balanceSaved).then((next) => {
-      if (next !== undefined) {
-        setEntering(false);
-        setAmount('');
-        void onRefresh();
-      }
-    });
+  const [saving, setSaving] = useState(false);
+  const text = amount.trim();
+  const valid = AMOUNT_RULE.test(text);
+  const open = () => {
+    setAmount('');
+    setEntering(true);
   };
+  const close = () => {
+    setEntering(false);
+    setAmount('');
+  };
+  const save = () => {
+    if (!valid || saving) return;
+    setSaving(true);
+    void run(() => api.thunderBalance(data.service.mcp_url!, Number(text)), t.cloud.balanceSaved)
+      .then((next) => {
+        if (next !== undefined) {
+          close();
+          return onRefresh().catch(() => undefined);
+        }
+        return undefined;
+      })
+      .finally(() => setSaving(false));
+  };
+  const onKey = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      save();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      close();
+    }
+  };
+
+  if (entering) {
+    return (
+      <CloudTile
+        label={t.cloud.tileBalance}
+        value={
+          <label className={`cloud-balance-field ${text !== '' && !valid ? 'is-invalid' : ''}`}>
+            <span aria-hidden="true">$</span>
+            <input
+              type="text"
+              inputMode="decimal"
+              autoComplete="off"
+              autoFocus
+              value={amount}
+              placeholder={balance !== null ? Math.max(0, balance.estimate_usd).toFixed(2) : '0.00'}
+              aria-label={t.cloud.balanceField}
+              aria-invalid={text !== '' && !valid}
+              disabled={saving}
+              onChange={(event) => setAmount(event.target.value)}
+              onKeyDown={onKey}
+            />
+          </label>
+        }
+        sub={t.cloud.balanceKeys}
+      >
+        <div className="cloud-balance-actions">
+          <button type="button" className={`btn btn-primary btn-sm ${saving ? 'is-busy' : ''}`} disabled={!valid || saving} onClick={save}>{t.cloud.balanceSave}</button>
+          <button type="button" className="btn btn-quiet btn-sm" disabled={saving} onClick={close}>{t.common.cancel}</button>
+        </div>
+      </CloudTile>
+    );
+  }
+
+  if (balance === null) {
+    return (
+      <CloudTile label={t.cloud.tileBalance} value={<span className="cloud-quiet">{'\u2014'}</span>} sub={t.cloud.balanceUnknown}>
+        <button type="button" className="cloud-fold-chip cloud-balance-add" title={t.cloud.balanceWhy} onClick={open}>
+          <Icon name="plus" size={12} />
+          {t.cloud.balanceEnter}
+        </button>
+      </CloudTile>
+    );
+  }
+
+  const perHour = state.used.per_hour_usd ?? state.used.per_hour ?? 0;
+  const gone = balance.estimate_usd <= 0;
+  const alertAt = state.credit_alert !== null ? state.credit_alert.amount_cents / 100 : null;
+  const low = !gone && ((balance.hours_left !== null && balance.hours_left < LOW_HOURS) || (alertAt !== null && balance.estimate_usd <= alertAt));
+  const lasts = balance.hours_left === null ? null : balance.hours_left < 1 ? t.running.duration(Math.max(60, Math.round(balance.hours_left * 60) * 60)) : t.running.colabHours(balance.hours_left);
+  return (
+    <CloudTile
+      label={t.cloud.tileBalance}
+      value={money(Math.max(0, balance.estimate_usd))}
+      sub={gone ? t.cloud.balanceGone : lasts !== null ? <span title={t.cloud.lastsShortTitle(lasts, `${money(perHour)}${t.cloud.perHourUnit}`)}>{t.cloud.lastsShort(lasts)}</span> : t.cloud.notSpending}
+      alert={gone}
+      warn={low}
+    >
+      <div className="cloud-balance-foot">
+        {balance.trend.length >= 3 && <CloudSpark points={balance.trend.map((value, index) => [index * 3600, value] as [number, number])} label={t.cloud.balanceTrend(money(balance.trend[0]), money(balance.estimate_usd))} />}
+        <button type="button" className="btn btn-quiet btn-sm cloud-balance-edit" title={t.cloud.balanceEnteredAt(money(balance.entered_usd), formatTime(balance.entered_at, t.dateLocale))} onClick={open}>
+          <Icon name="edit" size={12} />
+          {t.cloud.balanceUpdate}
+        </button>
+      </div>
+    </CloudTile>
+  );
+}
+
+// The four figures every provider shows: spend rate, balance, machines, spend over a day.
+function Tiles({ state, onRefresh }: { state: ThunderState; onRefresh: () => Promise<void> }) {
+  const { t } = useI18n();
+  const balance = state.balance ?? null;
   const limits = state.settings.limits;
   const perHour = state.used.per_hour_usd ?? state.used.per_hour ?? 0;
   const spent = state.used.spent_24h_usd;
+  // What went over the day, of what was there before it went.
+  const before = balance !== null ? spent + Math.max(0, balance.estimate_usd) : 0;
+  const share = before > 0 && spent > 0 ? t.cloud.shareOfBalance(Math.round((spent / before) * 100)) : undefined;
 
   return (
     <div className="cloud-tiles">
@@ -186,25 +286,7 @@ function Tiles({ state, onRefresh }: { state: ThunderState; onRefresh: () => Pro
       >
         <CloudMeter value={perHour} max={limits.max_per_hour_usd} label={t.cloud.meterOf(money(perHour), money(limits.max_per_hour_usd))} />
       </CloudTile>
-      <CloudTile
-        label={t.cloud.tileBalance}
-        value={balance !== null && !entering ? money(balance.estimate_usd) : '-'}
-        sub={entering || balance === null ? undefined : balance.hours_left !== null ? t.cloud.lastsFor(t.running.colabHours(balance.hours_left)) : t.cloud.notSpending}
-        alert={balance !== null && balance.estimate_usd <= 0}
-      >
-        {entering || balance === null ? (
-          <form className="cloud-balance-form" onSubmit={saveBalance}>
-            <input type="number" min={0} step={0.01} inputMode="decimal" placeholder={t.cloud.balancePlaceholder} value={amount} onChange={(event) => setAmount(event.target.value)} aria-label={t.cloud.tileBalance} />
-            <button type="submit" className="btn btn-sm" disabled={amount.trim() === ''}>{t.cloud.balanceSave}</button>
-            {balance !== null && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setEntering(false)}>{t.common.cancel}</button>}
-          </form>
-        ) : (
-          <>
-            {balance.trend.length >= 3 && <CloudSpark points={balance.trend.map((value, index) => [index * 3600, value] as [number, number])} label={t.cloud.balanceTrend(money(balance.trend[0]), money(balance.estimate_usd))} />}
-            <button type="button" className="cloud-balance-edit" title={t.cloud.balanceEnteredAt(money(balance.entered_usd), formatTime(balance.entered_at, t.dateLocale))} onClick={() => { setAmount(''); setEntering(true); }}>{t.cloud.balanceUpdate}</button>
-          </>
-        )}
-      </CloudTile>
+      <BalanceTile state={state} onRefresh={onRefresh} />
       <CloudTile
         label={t.cloud.tileMachines}
         value={state.used.instances}
@@ -218,8 +300,10 @@ function Tiles({ state, onRefresh }: { state: ThunderState; onRefresh: () => Pro
       <CloudTile
         label={t.cloud.tileSpent24}
         value={money(spent)}
-        sub={state.credit_alert !== null ? t.cloud.creditAlertAt(money(state.credit_alert.amount_cents / 100)) : undefined}
-      />
+        sub={state.credit_alert !== null ? t.cloud.creditAlertAt(money(state.credit_alert.amount_cents / 100)) : share}
+      >
+        {share !== undefined && <CloudMeter value={spent} max={before} tone="ink" label={share} />}
+      </CloudTile>
     </div>
   );
 }
@@ -299,9 +383,14 @@ function InstanceRow({
       : instance.by === 'elsewhere'
         ? t.thunder.ownerElsewhere
         : instance.by;
+  // Idle and still charged: amber, with how long it has been so.
+  const idleAt = instance.idle_since === null ? NaN : Date.parse(instance.idle_since);
+  const idle = instance.idle_since !== null;
+  const idleText = Number.isFinite(idleAt) ? t.cloud.idleFor(t.running.duration(Math.max(0, Math.round((Date.now() - idleAt) / 1000)))) : t.cloud.idle;
+  const mounted = instance.drive.state !== 'none';
   const tone: CloudTone =
     instance.status === 'RUNNING'
-      ? 'ok'
+      ? idle ? 'warn' : 'ok'
       : STATUS_WARN.includes(instance.status)
         ? 'warn'
         : 'muted';
@@ -311,7 +400,15 @@ function InstanceRow({
       status={instance.status || t.thunder.statusUnknown}
       name={instance.name}
       hardware={t.thunder.gpuCount(instance.display || instance.spec, instance.gpus)}
-      note={instance.drive.state !== 'none' ? t.thunder.driveMounted : undefined}
+      note={
+        mounted || idle ? (
+          <>
+            {mounted && t.thunder.driveMounted}
+            {mounted && idle && ' \u00b7 '}
+            {idle && <span className="cloud-left is-warn" title={t.cloud.idleSince(shortTime(instance.idle_since))}>{idleText}</span>}
+          </>
+        ) : undefined
+      }
       cost={`~${money(instance.per_hour)}${t.cloud.perHourUnit}`}
       costNote={t.cloud.soFar(money(instance.spent_usd))}
       time={
@@ -323,7 +420,6 @@ function InstanceRow({
         />
       }
       owner={owner}
-      ownerNote={instance.idle_since !== null ? t.cloud.idleSince(shortTime(instance.idle_since)) : undefined}
       moreLabel={t.thunder.details}
       after={
         <>

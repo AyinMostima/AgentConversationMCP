@@ -1915,7 +1915,16 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
 }
 
 /* Thunder balance: entered in its tile, since the API tells none. */
-.cloud-balance-form { display: flex; gap: 6px; align-items: center; }
-.cloud-balance-form input { width: 100%; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); color: inherit; font: inherit; font-size: 13px; }
-.cloud-balance-edit { align-self: flex-start; padding: 0; border: 0; background: none; color: var(--muted); font-size: 12px; cursor: pointer; }
-.cloud-balance-edit:hover { color: var(--ink); text-decoration: underline; }
+.cloud-tile.is-warn .cloud-tile-sub { color: var(--stale); font-weight: 500; }
+.cloud-balance-add { align-self: flex-start; }
+.cloud-balance-field { display: flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid var(--rule-strong); border-radius: 8px; background: var(--surface); font-size: 15px; font-weight: 600; letter-spacing: 0; cursor: text; transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease); animation: reveal 240ms var(--spring) both; }
+.cloud-balance-field:focus-within { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.cloud-balance-field.is-invalid { border-color: var(--invalid); box-shadow: inset 0 0 0 1px var(--invalid); }
+.cloud-balance-field > span { color: var(--muted); font-weight: 500; }
+.cloud-balance-field input, .cloud-balance-field input:hover, .cloud-balance-field input:focus-visible { flex: 1; width: auto; min-width: 0; min-height: 0; height: 100%; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; outline: none; color: var(--ink); font: inherit; font-variant-numeric: tabular-nums; }
+.cloud-balance-field input::placeholder { font-weight: 500; }
+.cloud-balance-actions { display: flex; align-items: center; gap: 6px; }
+.cloud-balance-foot { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; min-width: 0; min-height: 26px; }
+.cloud-balance-foot .cloud-spark { flex: 0 1 auto; min-width: 0; }
+.cloud-balance-edit { flex: none; gap: 4px; margin: 0 -8px -4px auto; color: var(--muted); font-size: 12px; }
+.cloud-balance-foot > .cloud-balance-edit:first-child { margin-left: -8px; margin-right: auto; }

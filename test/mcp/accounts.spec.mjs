@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { instancesOf, poolOf, quotaOf, quotaProblem, readAccounts, shortName, wantsRefresh } from '../../src/mcp/cockpit.mjs';
+import { instancesOf, lacksAgora, poolOf, quotaOf, quotaProblem, readAccounts, shortName, wantsRefresh } from '../../src/mcp/cockpit.mjs';
 import { accountOf } from '../../src/mcp/hook.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
@@ -44,6 +44,12 @@ const INSTANCES = [
 const resetAt = Math.floor(Date.now() / 1000) + 2 * 86400;
 const state = join(base, 'cockpit-state');
 mkdirSync(state, { recursive: true });
+// Each Codex folder carries AGORA's MCP entry, as the installed ones do.
+const withAgora = "[mcp_servers.acm]\ncommand = 'node'\nargs = ['stdio.mjs', '--client', 'codex']\n";
+for (const name of ['cli-aaa', 'cli-bbb', 'inst-ccc', 'cli-key']) {
+  mkdirSync(folder(name), { recursive: true });
+  writeFileSync(join(folder(name), 'config.toml'), withAgora);
+}
 mkdirSync(cockpit, { recursive: true });
 // Stands in for cockpit-cli: answers "account list" and "account quota" as the real one does, and writes down what it was asked.
 const fakeCli = join(base, 'cockpit-cli.mjs');
@@ -286,7 +292,8 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     const out = (await rosterOf(claude, 'Codex')).out_of_quota;
     assert.deepEqual([out.until, out.account, out.client], [until, 'default', 'codex']);
     // (Accounts of tasks that really run on this computer may be named as well.)
-    assert.ok(out.accounts_with_room.includes('cli-key') && !['default', 'cli-aaa', 'cli-bbb', 'inst-ccc'].some((name) => out.accounts_with_room.includes(name)), JSON.stringify(out.accounts_with_room));
+    // At most four are named, so real ones may leave no place for cli-key; those out never are.
+    assert.ok((out.accounts_with_room.includes('cli-key') || out.accounts_with_room.length === 4) && !['default', 'cli-aaa', 'cli-bbb', 'inst-ccc'].some((name) => out.accounts_with_room.includes(name)), JSON.stringify(out.accounts_with_room));
     assert.equal((await say('beta: one more', { to_windows: ['beta'] })).error.code, 'CLIENT_OUT_OF_QUOTA');
     assert.equal((await service.admin('GET', '/api/v1/running')).sessions.find((session) => session.display_name === 'Codex').out_of_quota.until, until);
 
@@ -354,6 +361,21 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.equal((await pool('by-hand')).note, 'started by hand, outside the tool');
     await sleep(1600);
     assert.equal((await pool('by-hand')).note, 'started by hand, outside the tool', 'the tool telling its accounts again does not take it away');
+  });
+
+  it('starts nothing under a Codex folder that lacks AGORA\'s MCP entry', async () => {
+    assert.equal(lacksAgora(folder('cli-aaa')), false);
+    assert.equal(lacksAgora(join(base, 'nowhere')), true);
+    writeFileSync(join(folder('cli-key'), 'config.toml'), 'service_tier = "fast"\n');
+    await waitFor(async () => (await pool('cli-key'))?.no_agora_tools === true, 15000, 'the folder without AGORA to be flagged');
+    const flagged = await pool('cli-key');
+    assert.equal(flagged.room, 0);
+    const load = (await call(claude, 'running_load')).result;
+    const codex = load.applications.find((application) => application.app === 'codex');
+    assert.notEqual(codex.start_under, 'cli-key');
+    assert.ok(!(codex.start_order ?? []).includes('cli-key'), JSON.stringify(codex.start_order));
+    writeFileSync(join(folder('cli-key'), 'config.toml'), withAgora);
+    await waitFor(async () => (await pool('cli-key'))?.no_agora_tools === undefined, 15000, 'the flag to go once the entry is there');
   });
 
   it('lets a later reading of quota left outweigh what a client said before it', async () => {

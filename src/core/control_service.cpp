@@ -2347,6 +2347,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             const bool drained = !is_out && line.told && *line.left <= 0;
             // Deleted in the multi-account tool: tasks still running there count, none is started there.
             const bool dropped = line.record != nullptr && pools_.dropped(*line.record);
+            // Its folder lacks AGORA's MCP entry: a task started there could not use AGORA's tools.
+            const bool toolless = line.link && line.link->no_tools;
             if (line.limit != 0 && counted > line.limit) {
                 over = true;
                 const std::string key = app + "/" + (line.link && !line.link->key.empty() ? "key:" + line.link->key : line.pool);
@@ -2358,9 +2360,12 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                           {"tasks", line.count},
                           {"limit", line.limit == 0 ? json(nullptr) : json(line.limit)},
                           // An account that rests, is out of quota or is down to what is kept takes no task, whatever its limit.
-                          {"room", resting || is_out || kept || empty || drained || dropped ? json(0) : room(line.limit, counted)}};
+                          {"room", resting || is_out || kept || empty || drained || dropped || toolless ? json(0) : room(line.limit, counted)}};
             if (dropped) {
                 entry["dropped"] = true;
+            }
+            if (toolless) {
+                entry["no_agora_tools"] = true;
             }
             if (empty) {
                 entry["out_of_balance"] = true;
@@ -2396,7 +2401,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 }
                 entry["reserve"] = std::move(reserve);
             }
-            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && !empty && !drained && !dropped && (line.limit == 0 || counted < line.limit),
+            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && !empty && !drained && !dropped && !toolless && (line.limit == 0 || counted < line.limit),
                                   line.left, counted, line.record != nullptr ? line.record->weight.value_or(1) : 1, percent, line.limit,
                                   line.link ? line.link->key : std::string()});
             candidate_pools.push_back(line.pool);

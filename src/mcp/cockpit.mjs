@@ -337,9 +337,20 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
       const { app, current, ...known } = told.get(`${entry.platform}/${entry.account_id}`) ?? { key: keyOf(entry.platform, entry.account_id) };
       Object.assign(folder, known);
     }
+    // A Codex folder without AGORA's MCP entry: tasks started there cannot use AGORA's tools.
+    if (folder.app === 'codex' && lacksAgora(entry.folder)) folder.no_tools = true;
     accounts.push(folder);
   }
   return { accounts, known: [...told.values()], problem, checked, complete: listed.complete === true && instances.length <= MAX_ACCOUNTS };
+}
+
+/** Whether a Codex folder's config.toml has no [mcp_servers.acm] table (a missing file counts as none). */
+export function lacksAgora(folder) {
+  try {
+    return !/^\s*\[mcp_servers\.acm\]\s*$/m.test(readFileSync(join(folder, 'config.toml'), 'utf8'));
+  } catch {
+    return true;
+  }
 }
 
 /**

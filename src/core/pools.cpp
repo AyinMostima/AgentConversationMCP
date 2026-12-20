@@ -693,6 +693,8 @@ json AccountPools::link(const json& args) {
         if (const auto listed = directory.find(std::format("{}/{}", app, linked.key)); !linked.key.empty() && listed != directory.end()) {
             linked = listed->second;
         }
+        // Said of the folder, not of the account.
+        linked.no_tools = entry.contains("no_tools") && entry.at("no_tools").is_boolean() && entry.at("no_tools").get<bool>();
         spoken.insert(app);
         const std::string key = key_of(app, pool);
         folders[key] = std::move(linked);

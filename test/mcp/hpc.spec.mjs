@@ -1,0 +1,1223 @@
+// The supercomputer (hpc_call, and compute_exec on hpc:<cluster>) against a stand-in: a shell in
+// WSL Ubuntu with a small Slurm and a small rclone, a certificate really signed, and a folder that
+// stands in for Drive. The way through this computer is tried with the real rclone against a real
+// SFTP server. Neither the platform nor Google is ever asked.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { after, before, test } from 'node:test';
+import { startExec } from '../../src/mcp/exec.mjs';
+import { monthStart, readCertificate, remoteLines, startHpc } from '../../src/mcp/hpc.mjs';
+import { choicesFor, CLUSTERS, homeOfQueue, judgeState, parseArray, parseAssoc, parseQuota, parseSinfo, parseWaiting, PRESETS, roomNow, arrayHoursLeft, planHours, planJob, planTotals, slurmHours, slurmOptions, slurmTime, usageBetween } from '../../src/mcp/hpc-plan.mjs';
+import { classify, shellPool } from '../../src/mcp/hpc-shell.mjs';
+import { passwordKeeper } from '../../src/mcp/hpc-secrets.mjs';
+import { createRequire } from 'node:module';
+import { freePort } from '../support/service.mjs';
+import { parsePortal, portalPrice, portalReader, renewAfter } from '../../src/mcp/hpc-portal.mjs';
+import { createServer } from 'node:http';
+import { miniSshd } from '../support/mini-sshd.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const wslOk = process.platform === 'win32' && spawnSync('wsl', ['-d', 'Ubuntu', '-e', 'true'], { timeout: 30000 }).status === 0;
+const skip = wslOk ? false : 'needs WSL Ubuntu as the stand-in cluster';
+const rclone = [process.env.ACM_RCLONE, join(homedir(), '.acm', 'thunder', 'bin', 'rclone.exe')].find((path) => path && existsSync(path));
+const skipCopies = skip || (rclone ? false : 'needs rclone');
+const id = randomBytes(3).toString('hex');
+const base = resolve(here, '..', '..', '..', 'tmp', `hpc-spec-${id}`);
+const root = `/tmp/acm-hpc-${id}`;
+const unc = `\\\\wsl.localhost\\Ubuntu${root.replaceAll('/', '\\')}`;
+const toWsl = (path) => `/mnt/${path[0].toLowerCase()}${path.slice(2).replaceAll('\\', '/')}`;
+const wsl = (script) => execFileSync('wsl', ['-d', 'Ubuntu', '-e', 'bash', '-c', script], { encoding: 'utf8' });
+const dataDir = join(base, 'data');
+const key = join(base, 'keys', 'id_hpc');
+const driveDir = join(base, 'drive');
+const repo = join(base, 'repo');
+const notices = [];
+const told = [];
+const records = [];
+let session = 'ses_a';
+let allowed = true;
+let hpc;
+let exec;
+let sftp;
+let commit;
+const env = { ...process.env };
+
+const callCore = async (token, tool, args) => (allowed ? { ok: true, result: { session_id: session, label: 'tester', window: `w-${session}`, conversation_id: 'cnv_1', asked: { tool, args } } } : { status: 403, ok: false, error: { code: 'HPC_LOCKED', message: 'locked', details: {} } });
+const setup = { state: async () => ({ drive: { state: 'ok', remote: 'gdrive' }, tools: { rclone: { path: rclone } } }) };
+const fetchImpl = async (url, options = {}) => {
+  if (options.method === 'POST') told.push(JSON.parse(options.body));
+  return { json: async () => ({ ok: true, result: { settings: { hpc_sessions: true } } }) };
+};
+const code = {
+  resolveRun: async () => ({ source: 'core', url: `file:///${repo.replaceAll('\\', '/')}`, commit, chosen_by: 'ref', cache: `core/${commit.slice(0, 12)}`, clean_over_gb: 1 }),
+  record: async (by, entry) => {
+    records.push(entry);
+    return { recorded: `ver_${records.length}` };
+  },
+};
+const call = (op, args) => hpc.handle('t', 'hpc_call', { op, args });
+const run = (op, args, target = 'hpc:pi') => exec.handle('t', 'compute_exec', { target, op, args });
+const ui = (method, path, body) => hpc.console({ method, path: `/connectors/hpc${path}`, body });
+const ok = (answer) => {
+  assert.ok(answer.ok ?? answer.body?.ok !== false, JSON.stringify(answer.error ?? answer.body));
+  return answer.result ?? answer.body;
+};
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+const logins = () => (existsSync(join(base, 'logins.log')) ? readFileSync(join(base, 'logins.log'), 'utf8').trim().split('\n').length : 0);
+async function settled(runId) {
+  let seen;
+  for (let n = 0; n < 100; n += 1) {
+    seen = ok(await run('poll', { run_id: runId }));
+    if (seen.state !== 'running') return seen;
+    await pause(400);
+  }
+  throw new Error(`${runId} did not end: ${JSON.stringify(seen)}`);
+}
+function start(tickMs = 3600_000, more = {}) {
+  const say = (line) => { if (process.env.HPC_SPEC_LOG) console.log(line); };
+  hpc = startHpc({ coreUrl: 'http://core', adminToken: () => 'x', dataDir, setup, callCore, env, fetchImpl, tickMs, copyPollMs: 400, ...more, say, notifyUser: (notice) => notices.push(notice.text) });
+  exec = startExec({ dataDir, callCore, coreUrl: 'http://core', adminToken: () => 'x', hpc: hpc.exec, code, github: { state: () => ({ state: 'ok' }), value: () => 'ghp_SECRET', gitEnv: () => ({}) }, setup, env, fetchImpl, say, tickMs: 300, pollMs: 300 });
+}
+
+before(async () => {
+  if (!wslOk) return;
+  for (const path of [dataDir, dirname(key), driveDir, repo, join(dataDir, 'thunder')]) mkdirSync(path, { recursive: true });
+  const fake = toWsl(join(here, '..', 'support', 'fake-hpc', 'slurm.py'));
+  wsl(`mkdir -p ${root}/bin ${root}/home; sed 's/\\r$//' ${fake} > ${root}/bin/slurm.py; chmod +x ${root}/bin/slurm.py; cd ${root}/bin; for t in sbatch squeue sacct sstat scancel scontrol sinfo srun sacctmgr sshare; do ln -s slurm.py $t; done; printf '[safe]\\n\\tdirectory = *\\n' > ${root}/home/.gitconfig`);
+  // rclone there copies to the same folder; curl says whether Google answers.
+  writeFileSync(join(base, 'rclone'), `#!/bin/bash
+[ "$1" = copy ] || exit 3
+CONF=$5; cp "$CONF" ${root}/seen.conf; stat -c %a "$CONF" > ${root}/seen.mode
+A=\${2/#gdrive:/${toWsl(driveDir)}/}; B=\${3/#gdrive:/${toWsl(driveDir)}/}
+[ ! -e ${root}/slow ] || exec sleep 30
+if [ -e ${root}/textonly ] && find "$A" -name '*.bin' | grep -q .; then printf '2026/12/20 10:00:00 ERROR : x.bin: Failed to copy: googleapi: got HTTP response code 403 with body: <!doctype html>\\n</html>\\n' >&2; exit 1; fi
+mkdir -p "$B" && cp -r "$A/." "$B/"
+`);
+  writeFileSync(join(base, 'curl'), `#!/bin/bash
+case "$*" in
+  *quota_type=account*) echo '{"acct-test":{"instorage":{"space_limit":10485760,"space_usage":0},"lustre":{"space_limit":5368709120,"space_usage":2342838116,"files_limit":0,"files_usage":1968858,"update_time":"2026-12-20T17:13:32+08:00"},"gpfs":{"space_limit":5368709120,"space_usage":30910720,"files_limit":4000000,"files_usage":186016,"update_time":"2026-12-20T17:11:46+08:00"}}}'; exit ;;
+  *quota_type=user*) echo '{"tester":{"lustre":{"space_limit":0,"space_usage":1048576,"files_usage":7,"update_time":"0001-01-01T00:00:00Z"}}}'; exit ;;
+esac
+if [ -e ${root}/opened ] && [ -n "$SSL_CERT_FILE" ]; then
+  case "$*" in *www.googleapis.com*) grep -q PLATFORM "$SSL_CERT_FILE"; exit ;; *) exit 28 ;; esac
+fi
+[ -z "$SSL_CERT_FILE" ] || exit 77
+# A node that trusts the platform's certificate by itself: all looks well but for who issued it.
+if [ -e ${root}/trusting ]; then
+  case "$*" in *www.googleapis.com*) echo '*  issuer: O=Platform; CN=proxy' >&2; exit ;; *) exit 28 ;; esac
+fi
+echo '*  issuer: C=US; O=Google Trust Services; CN=WR2' >&2
+[ ! -e ${root}/opened ] || exit 60
+[ ! -e ${root}/nonet ]
+`);
+  wsl(`for t in rclone curl; do cp ${toWsl(base)}/$t ${root}/bin/$t; chmod +x ${root}/bin/$t; done`);
+  execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', join(base, 'keys', 'ca')]);
+  execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key]);
+  execFileSync('ssh-keygen', ['-q', '-s', join(base, 'keys', 'ca'), '-I', 'test', '-n', 'tester', '-V', '+2d', `${key}.pub`]);
+  writeFileSync(join(dataDir, 'thunder', 'rclone.conf'), `[other]\ntype = local\n\n[gdrive]\ntype = alias\nremote = ${driveDir}\n`);
+  Object.assign(env, { ACM_HPC_SSH: join(here, '..', 'support', 'fake-hpc', 'ssh.mjs') });
+  process.env.FAKE_HPC_DIR = base;
+  process.env.FAKE_HPC_ROOT = root;
+  if (rclone) {
+    // What the cluster's data host would serve, under the same paths.
+    mkdirSync(join(base, 'srv', root, 'home', 'agora', 'data', 'in'), { recursive: true });
+    writeFileSync(join(base, 'srv', root, 'home', 'agora', 'data', 'in', 'b.txt'), 'x\n');
+    const port = await freePort();
+    copyFileSync(`${key}-cert.pub`, join(base, 'keys', 'authorized'));
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', join(base, 'keys', 'host')]);
+    sftp = spawn(rclone, ['serve', 'sftp', join(base, 'srv'), '--addr', `127.0.0.1:${port}`, '--authorized-keys', join(base, 'keys', 'authorized'), '--key', join(base, 'keys', 'host'), '--dir-cache-time', '0s'], { windowsHide: true, stdio: process.env.HPC_SPEC_LOG ? 'inherit' : 'ignore' });
+    env.ACM_HPC_SFTP = `127.0.0.1:${port}`;
+    mkdirSync(join(dataDir, 'hpc'), { recursive: true });
+    writeFileSync(join(dataDir, 'hpc', 'known_hosts'), `[127.0.0.1]:${port} ${readFileSync(join(base, 'keys', 'host.pub'), 'utf8')}`);
+  }
+  execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+  writeFileSync(join(repo, 'hello.txt'), 'hello from the commit\n');
+  execFileSync('git', ['-c', 'core.autocrlf=false', 'add', '.'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'one'], { cwd: repo });
+  commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  start();
+});
+
+after(async () => {
+  await exec?.stop();
+  await hpc?.stop();
+  sftp?.kill();
+  if (wslOk) {
+    wsl(`pkill -f ${root}/bin/slurm.p[y]; rm -rf ${root}; true`);
+    await pause(300);
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('what Slurm prints is read, and a job is completed to what its queue gives', () => {
+  assert.equal(slurmHours('7-00:00:00'), 168);
+  assert.equal(slurmTime(36.5), '1-12:30:00');
+  // Slurm counts minutes: what is asked for and what is counted are the same.
+  assert.equal(planJob('pi', { hours: 1.001 }).hours, 1.017);
+  const queues = parseSinfo('dgx2|up|3-00:00:00|8|mixed|96|1474560|gpu:tesla:16(S:0-1)|300/468/0/768\n', 'dgx2 gpu:tesla:16 gpu:tesla:5(IDX:0-4)\n');
+  assert.deepEqual([queues.dgx2.idle_cpus, queues.dgx2.idle_gpus, queues.dgx2.total_gpus], [468, 11, 16]);
+  // Nodes that take no work have no free cards; of unlike nodes the fullest says what a job may ask.
+  const worn = parseSinfo('a100|up|3-00:00:00|1|mixed-|64|512000|gpu:NVlink_A100_40GB:2(S:0-1)|40/24/0/64\na100|up|3-00:00:00|2|drained*|64|512000|gpu:NVlink_A100_40GB:4|0/0/128/128\n', 'a100 gpu:NVlink_A100_40GB:2(S:0-1) gpu:NVlink_A100_40GB:1(IDX:0) mix\na100 gpu:NVlink_A100_40GB:4 gpu:NVlink_A100_40GB:0 drain*\n').a100;
+  assert.deepEqual([worn.gpus, worn.idle_gpus, worn.total_gpus, worn.states], [4, 1, 6, { mixed: 1, out: 2 }]);
+  // One Slurm for both platforms: each queue is at home on one.
+  assert.deepEqual(['cpu', 'a100', 'small', '64c512g*', 'someday'].map(homeOfQueue), ['pi', 'siyuan', 'siyuan', 'siyuan', 'pi']);
+  assert.throws(() => planJob('pi', { queue: 'a100', gpus: 1 }), { code: 'OTHER_PLATFORM' });
+  // Slurm gives a core 8000 MB there: the documented 8 GB must not make it two cores.
+  const share = planJob('siyuan', { mem_gb: 8 });
+  assert.equal(share.cpus, 1);
+  assert.ok(slurmOptions(share).includes('--mem=8000M'));
+  // What Slurm says of the running time goes before the documents.
+  assert.equal(planJob('pi', { queue: 'debug', hours: 1 }, { debug: { hours: 1.5 } }).hours, 1);
+  assert.deepEqual([planJob('pi', { cpus: 64 }).queue, planJob('pi', { cpus: 100 }).queue], ['huge', '192c6t']);
+  // Where cost is no criterion: a whole node unless a size is named, never of the test queues or the few large machines.
+  const best = (cluster, given) => planJob(cluster, given, {}, { best: true }).cpus;
+  assert.deepEqual([best('pi', {}), best('siyuan', {}), best('pi', { cpus: 2 }), best('pi', { array: '1-9' }), best('pi', { queue: 'debug' }), best('pi', { mem_gb: 500 }), best('siyuan', { gpus: 1 })], [40, 64, 2, 1, 1, 15, 16]);
+  const choices = (cluster, given, lives) => choicesFor(planJob(cluster, given), lives).map((one) => [one.queue, one.gpus || one.cpus]);
+  assert.deepEqual(choices('pi', { gpus: 2 }), [['a800', 2], ['a100', 2]]);
+  assert.deepEqual(choices('pi', { gpus: 8 }), [], 'no other node has eight cards');
+  assert.deepEqual(choices('pi', { cpus: 40 }), [['192c6t', 192], ['64c512g', 64]], 'a whole node is a whole node elsewhere');
+  assert.deepEqual(choices('siyuan', { gpus: 1 }, { siyuan: { a800: { up: false } } }), [['dgx2', 1]]);
+  // Every ready-made size is one its queue takes, and gives way to what is asked.
+  for (const cluster of Object.keys(CLUSTERS)) for (const preset of Object.keys(PRESETS[cluster])) planJob(cluster, { preset });
+  const gpu = planJob('siyuan', { preset: 'gpu', gpus: 2, hours: 3 });
+  assert.deepEqual([gpu.queue, gpu.gpus, gpu.cpus, gpu.mem_gb, gpu.hours], ['a100', 2, 32, 256, 3]);
+  assert.ok(slurmOptions(planJob('siyuan', { preset: 'test-gpu' })).includes('--qos=debug'));
+  assert.equal(planJob('pi', { preset: 'mine' }, {}, { presets: { pi: { mine: { queue: 'cpu', cpus: 3 } } } }).cpus, 3);
+  for (const preset of ['nope', 'constructor']) assert.throws(() => planJob('pi', { preset }), { code: 'UNKNOWN_PRESET' });
+  assert.match(roomNow(planJob('pi', { cpus: 8 }), { pi: { cpu: { up: true, idle_cpus: 2 } }, siyuan: { '64c512g': { up: true, idle_cpus: 900 } } }), /cpu has 2 idle cores now.*siyuan\/64c512g has 900/);
+  assert.equal(roomNow(planJob('pi', { cpus: 8 }), { pi: { cpu: { up: true, idle_cpus: 20 } } }), undefined);
+  assert.deepEqual(parseWaiting('  3 cpu\n 2 64c512g,small\n'), { cpu: 3, '64c512g': 2, small: 2 });
+  assert.equal(parseQuota({ account: 'no', user: '' }, 'lustre'), undefined);
+  assert.equal(parseAssoc('acct-x|debug,normal|500|500|gres/gpu=8', '|node=0\nme|').arrears, true);
+  assert.deepEqual(parseAssoc('acct-x|debug|500||gres/gpu=8', '|node=10\nme|', 'acct-x|me|1|0.5|251|0|1|0.6|0.5||'), { account: 'acct-x', qos: ['debug'], max_jobs: 500, max_submit: null, max_gpus: 8, arrears: false, fair_share: 0.6 });
+  const small = planJob('pi', {});
+  assert.deepEqual([small.queue, small.cpus, small.mem_gb, small.hours], ['cpu', 1, 4, 24]);
+  const memory = planJob('pi', { mem_gb: 64 });
+  assert.equal(memory.cpus, 16);
+  assert.ok(slurmOptions(memory).includes('--mem=65536M'));
+  assert.equal(planJob('pi', { mem_gb: 500 }).queue, 'huge');
+  assert.deepEqual([planJob('siyuan', { gpus: 2 }).queue, planJob('siyuan', { gpus: 2 }).cpus], ['a100', 32]);
+  assert.throws(() => planJob('pi', { hours: 200 }), { code: 'TOO_LONG' });
+  assert.throws(() => planJob('pi', { queue: 'nope' }), { code: 'UNKNOWN_QUEUE' });
+  const sweep = planJob('pi', { array: '1-10%4', hours: 2, cpus: 2, after: ['1234', 'afterany:99'], options: { constraint: 'x' } });
+  assert.deepEqual([planTotals(sweep).cpus, planHours(sweep)], [8, 5]);
+  for (const option of ['--array=1-10%4', '--dependency=afterok:1234,afterany:99', '--constraint=x']) assert.ok(slurmOptions(sweep).includes(option), option);
+  assert.deepEqual([parseArray('1,3,10-20:5').count, parseArray('0-9').at_once], [5, 10]);
+  // "1-4%2" of 1 h, one part ended after an hour: three hours are still promised, whatever the clock says.
+  const four = planJob('pi', { array: '1-4%2', hours: 1 });
+  assert.equal(arrayHoursLeft(four, [{ start: 0, end: 3600_000 }], 3600_000), 3);
+  assert.equal(arrayHoursLeft(four, [{ start: 0, end: 3600_000 }, { start: 0, end: null }], 1800_000), 2.5);
+  assert.throws(() => parseArray('1-10%2%extra'), { code: 'INVALID_ARGUMENT' });
+  assert.equal(planJob('pi', { exclusive: true }).cpus, 40);
+  const wide = planJob('siyuan', { nodes: 2, cpus: 2 });
+  assert.deepEqual([wide.cpus, slurmOptions(wide).includes('--exclusive'), wide.notes.some((one) => /taken whole/.test(one))], [64, true, true]);
+  assert.equal(slurmOptions(planJob('pi', { nodes: 2, gpus: 1 })).includes('--exclusive'), false);
+  assert.throws(() => planJob('pi', { options: { output: '/x' } }), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => planJob('pi', { options: { qos: 'a\n#SBATCH --x' } }), { code: 'INVALID_ARGUMENT' });
+  const killed = judgeState({ accounted: { state: 'OUT_OF_MEMORY', exit: 0 }, exitFile: 0 });
+  assert.deepEqual([killed.phase, killed.how, killed.exit], ['ended', 'OUT_OF_MEMORY', 137]);
+  assert.equal(judgeState({}).phase, 'unknown');
+  const now = Date.UTC(2026, 11, 20, 12);
+  const used = usageBetween([
+    { cluster: 'pi', queue: 'cpu', cpus: 40, gpus: 0, seconds: 7200, start: now - 2 * 3600_000, end: now },
+    { cluster: 'pi', queue: 'dgx2', cpus: 12, gpus: 2, seconds: 3600, start: now - 3600_000, end: null },
+  ], now - 3600_000, now, { 'pi/cpu': 0.05 });
+  assert.deepEqual([used.core_hours, used.gpu_hours, used.yuan, used.unpriced], [40, 2, 2, ['pi/dgx2']]);
+  assert.equal(monthStart(Date.UTC(2026, 10, 30, 17)), Date.UTC(2026, 10, 30, 16));
+  assert.deepEqual(remoteLines('[a]\nx = 1\n[gdrive]\ntype = drive\ntoken = {"a":"b"}\n\n[z]\ny = 2\n', 'gdrive'), ['type = drive', 'token = {"a":"b"}']);
+  assert.equal(classify('Permission denied (publickey).', false), 'denied');
+  assert.equal(readCertificate('nothing').state, 'unreadable');
+});
+
+test('nothing is asked of the platform before the account is entered, and the key needs its certificate', { skip }, async () => {
+  assert.equal((await call('status')).error.code, 'SETUP_INCOMPLETE');
+  assert.equal(ok(await ui('GET', '')).accounts.length, 0);
+  assert.equal(logins(), 0);
+  assert.equal((await ui('POST', '/accounts', { user: 'tester', via: 'certificate', key_file: join(base, 'keys', 'ca') })).body.error.code, 'CERT_NOT_FOUND');
+  const view = ok(await ui('POST', '/accounts', { user: 'tester', via: 'certificate', key_file: key }));
+  assert.deepEqual([view.accounts[0].key_file, view.accounts[0].cert_file], [key, `${key}-cert.pub`], 'where they came from is shown');
+  assert.deepEqual(readFileSync(join(view.keys_folder, 'tester', 'id_sjtu')), readFileSync(key));
+  assert.deepEqual(view.accounts.map((one) => [one.id, one.certificate.state, one.certificate.principals]), [['tester', 'ok', ['tester']]]);
+  assert.deepEqual(view.platforms.map((one) => [one.name, one.accounts[0].login.state]), [['pi', 'ok'], ['siyuan', 'ok']]);
+  const pi = view.platforms[0];
+  // Nothing is capped until the operator says so.
+  for (const one of view.platforms) assert.ok(Object.values(one.limits).every((limit) => limit === null), JSON.stringify(one.limits));
+  assert.equal(pi.accounts[0].home, `${root}/home`);
+  assert.equal(pi.queues.find((one) => one.queue === 'dgx2').idle_gpus, 11);
+  // One login per cluster carries every question.
+  assert.equal(logins(), 2);
+  const argv = JSON.parse(readFileSync(join(base, 'logins.log'), 'utf8').split('\n')[0]);
+  assert.ok(argv.includes('BatchMode=yes') && argv.includes('tester@pilogin.hpc.sjtu.edu.cn') && argv.includes(`CertificateFile="${join(view.keys_folder, 'tester', 'id_sjtu-cert.pub')}"`), 'logins use the copy');
+});
+
+test('a job is previewed with its cost, waits, runs at the commit and its results reach Drive', { skip }, async () => {
+  ok(await ui('POST', '/settings', { prices: { 'pi/cpu': 0.1 } }));
+  const asked = { command: 'cat "$CODE_DIR/hello.txt" > "$RESULTS_DIR/out.txt"; echo "$http_proxy"; echo done', name: 'first', mem_gb: 12, hours: 2, results: 'runs/first', scope: 'core' };
+  const preview = ok(await run('job', asked)).preview;
+  assert.deepEqual([preview.plan.queue, preview.plan.cpus, preview.at_most.yuan], ['cpu', 3, 0.6]);
+  const started = ok(await run('job', { ...asked, yes: true }));
+  const seen = await settled(started.run_id);
+  assert.equal(seen.state, 'done', JSON.stringify(seen));
+  assert.equal(seen.exit, 0, JSON.stringify(seen));
+  assert.equal(seen.check?.verified, true, JSON.stringify(seen));
+  assert.match(seen.log_tail, /proxy\.pi\.sjtu/);
+  assert.equal(readFileSync(join(driveDir, 'runs', 'first', 'out.txt'), 'utf8'), 'hello from the commit\n');
+  assert.ok(existsSync(join(driveDir, 'runs', 'first', 'run.log')));
+  assert.ok(told.some((message) => /ended with exit 0/.test(message.body)), JSON.stringify(told));
+  // The cluster itself copied, with the Drive remote alone, readable by the account alone, gone afterwards.
+  assert.doesNotMatch(wsl(`cat ${root}/seen.conf`), /other/);
+  assert.equal(wsl(`cat ${root}/seen.mode`).trim(), '600');
+  assert.deepEqual(readdirSync(join(unc, 'home', 'agora', '.rclone')), []);
+  assert.equal(ok(await ui('GET', '')).platforms[0].used.jobs, 0);
+  const usage = ok(await call('usage')).pi;
+  assert.equal(usage.month.by_queue[0]?.queue, 'pi/cpu', JSON.stringify(usage));
+});
+
+test('both platforms are read once each: queues, quotas, the account, sizes, and a look by hand', { skip }, async () => {
+  const seen = ok(await ui('POST', '/refresh'));
+  const [pi, siyuan] = seen.platforms;
+  const names = (one) => one.queues.filter((queue) => queue.idle_cpus !== null).map((queue) => queue.queue).sort();
+  assert.deepEqual([names(pi), names(siyuan)], [['cpu', 'dgx2', 'huge'], ['64c512g', 'a100']]);
+  assert.deepEqual([pi.queues.find((one) => one.queue === 'cpu').waiting, siyuan.queues.find((one) => one.queue === 'a100').states], [2, { full: 1, out: 2 }]);
+  const [place] = pi.accounts;
+  assert.deepEqual([place.quota.group.limit_gb, place.quota.user.files, place.quota.cold.limit_gb, place.assoc.max_gpus, place.assoc.fair_share, place.assoc.arrears], [5120, 7, 10, 8, 0.617, false]);
+  assert.equal(siyuan.accounts[0].quota.group.max_files, 4000000);
+  // A job is in one platform's books only.
+  const job = ok(await run('job', { command: 'echo "$RESULTS_DIR"; echo ok > "$RESULTS_DIR/out.txt"', name: 'plain', preset: 'test', yes: true }));
+  assert.match((await settled(job.run_id)).log_tail, /\/results/, 'without results named, the folder is there all the same');
+  const told = ok(await call('status', { fresh: true }));
+  assert.match(told.platforms.siyuan.presets.gpu, /^a100: 1 x A100 40G, 16 cores, 128 GB, 24 h$/);
+  assert.match(told.platforms.pi.accounts[0].storage, /^group 2234.3 of 5120 GB, this user 1 GB, 7 files$/);
+  const rows = ok(await call('jobs', { days: 100 }));
+  assert.deepEqual([rows.ended.filter((one) => one.job.endsWith(`:${job.job_id}`)).length, rows.not_read], [1, undefined]);
+  // Slurm itself says when it would start, or why it never would.
+  const { preview } = ok(await run('job', { command: 'true' }));
+  assert.deepEqual([preview.slurm_would_start_at, preview.plan.cpus], ['2026-12-20T10:00:11.000Z', 40]);
+  assert.deepEqual(preview.choices.map((one) => [one.target.split('@')[0], one.queue, one.size, one.starts_at]), [['hpc:pi', '192c6t', '192 cores', '2026-12-20T10:00:11.000Z'], ['hpc:siyuan', '64c512g', '64 cores', '2026-12-20T10:00:11.000Z']]);
+  ok(await ui('POST', '/settings', { prefer_best: false }));
+  const little = ok(await run('job', { command: 'true' })).preview;
+  assert.deepEqual([little.plan.cpus, little.choices], [1, undefined]);
+  ok(await ui('POST', '/settings', { prefer_best: true }));
+  wsl(`touch ${root}/full`);
+  assert.match(ok(await run('job', { command: 'true' })).preview.slurm_refuses, /not available/);
+  wsl(`rm ${root}/full`);
+  // The operator's own size, and a job from the console; what no queue takes is not kept.
+  assert.equal((await ui('POST', '/settings', { presets: { pi: { bad: { queue: 'cpu', cpus: 400 } } } })).status, 400);
+  assert.ok(ok(await ui('POST', '/settings', { refresh_minutes: 30, presets: { pi: { 'my size': { queue: 'cpu', cpus: 3, hours: 1 } } } })).platforms[0].presets.some((one) => one.name === 'my size' && one.own && !one.builtin && one.cpus === 3));
+  assert.equal(ok(await ui('POST', '/submit', { place: pi.accounts[0].place, command: 'true', preset: 'my size' })).preview.plan.cpus, 3);
+  const coded = ok(await ui('POST', '/submit', { place: pi.accounts[0].place, command: 'cat "$CODE_DIR/hello.txt"', preset: 'my size', scope: 'core', yes: true }));
+  assert.ok(coded.recorded?.id && /^[0-9a-f]{40}$/.test(coded.code?.commit), `by hand, with the code of a project: ${JSON.stringify(coded)}`);
+  const mine = ok(await ui('POST', '/submit', { place: pi.accounts[0].place, command: 'echo from the console', preset: 'my size', name: 'by hand', yes: true }));
+  let detail;
+  for (let n = 0; n < 60 && detail?.state !== 'COMPLETED'; n += 1) {
+    await pause(250);
+    detail = ok(await ui('POST', `/jobs/${encodeURIComponent(`${pi.accounts[0].place}:${mine.job_id}`)}/detail`));
+  }
+  assert.deepEqual([detail.state, detail.node_list, detail.qos, detail.by, detail.log_tail], ['COMPLETED', 'cas001', 'normal', 'operator', 'from the console\n']);
+  for (let n = 0; n < 60 && exec.jobs().some((one) => one.state === 'running'); n += 1) await pause(250);
+  ok(await ui('POST', '/settings', { presets: { pi: { 'my size': null } } }));
+  // Unpaid bills, as the platform marks them, are said once and shown.
+  notices.length = 0;
+  wsl(`touch ${root}/arrears`);
+  for (let n = 0; n < 2; n += 1) assert.equal(ok(await ui('POST', '/refresh', { platform: 'pi' })).platforms[0].accounts[0].assoc.arrears, true);
+  assert.equal(notices.filter((text) => /欠费/.test(text)).length, 1);
+  wsl(`rm ${root}/arrears`);
+  ok(await ui('POST', '/refresh', { platform: 'pi' }));
+});
+
+// The account page, as its text reads; the browser and the profile are real.
+const PAGE = `主账户：\nacct-test\n账户余额：\n￥1,234.56\n账单\n已用存储：\n1.50 TB\n账户状态：\n正常\n作业计费\n唯一标识\t对象名称\t类型\t单价\t计量策略\t状态
+正常计费-pi\tpi\t集群\t0.0200 元/核时\tCPU（核时）\t启用\n正常计费-sy\tsy\t集群\t0.0300 元/核时\tCPU（核时）\t启用\n正常计费-arm\tarm\t集群\t0.0100 元/核时\tCPU（核时）\t启用
+正常计费-ai\tai\t集群\t2.5000 元/卡时\tGPU（卡时）\t启用\n正常计费-ai.dgx2\tai.dgx2\t分区\t2.0000 元/卡时\tGPU（卡时）\t启用\n联合计费-在线存储\tpi.lustre|sy.dssg\t存储组\t0.2800 元/TB\t2 段计费\t启用`;
+
+test('the account page says balance and prices, each queue getting its own', () => {
+  const told = parsePortal(PAGE);
+  assert.deepEqual([told.account, told.balance, told.status, Math.round(told.storage_gb), told.storage], ['acct-test', 1234.56, '正常', 1536, { 'pi.lustre|sy.dssg': 0.28 }]);
+  const price = (cluster, queue) => portalPrice(told.prices, cluster, queue, CLUSTERS[cluster].queues[queue]);
+  assert.deepEqual([price('pi', 'cpu'), price('pi', 'arm128c256g'), price('pi', 'dgx2'), price('siyuan', '64c512g'), price('siyuan', 'a100'), price('siyuan', 'a800')], [0.02, 0.01, 2, 0.03, 2.5, null]);
+  assert.equal(parsePortal('主账户：acct-test 账户余额：-12.5 账户状态：欠费').balance, -12.5);
+  assert.equal(parsePortal('请登录 jAccount'), undefined);
+});
+
+const browser = ['C:/Program Files/Google/Chrome/Application/chrome.exe', '/usr/bin/google-chrome'].find((path) => existsSync(path));
+test('the account page: signed in by hand once, read again without a window, and told when that is over', { skip: browser ? false : 'needs Chrome' }, async () => {
+  let balance = '1,234.56';
+  let valid = true;
+  const visits = [];
+  const page = createServer((request, response) => {
+    const signed = valid && /sid=1/.test(request.headers.cookie ?? '');
+    visits.push(`${signed ? 'in' : 'out'} ${request.url}`);
+    // The sign-in itself stands for the operator's: the page goes there and back by itself, once.
+    if (request.url === '/login' && valid) response.setHeader('set-cookie', 'sid=1; Path=/; HttpOnly');
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end(signed ? `<pre>${PAGE.replace('1,234.56', balance)}</pre>` : request.url === '/login' ? '<p>login</p><script>setTimeout(() => { location.href = "/home"; }, 500)</script>' : '<a href="/login">login</a>');
+  });
+  await new Promise((done) => page.listen(0, '127.0.0.1', done));
+  const base_ = `http://127.0.0.1:${page.address().port}`;
+  const where = join(base, 'portal-test');
+  const said = [];
+  const make = (path, lookMs) => portalReader({ dir: where, lookMs, env: { ...process.env, ACM_HPC_PORTAL_URL: `${base_}${path}`, ACM_HPC_PORTAL_HIDDEN: '1' }, notifyUser: (one) => said.push(one.text) });
+  const until = async (reader, state) => {
+    for (let n = 0; n < 160 && (reader.view().state !== state || reader.view().reading); n += 1) await pause(250);
+    assert.equal(reader.view().state, state, JSON.stringify([reader.view(), visits]));
+  };
+  try {
+    const first = make('/login');
+    first.signIn();
+    await until(first, 'ok');
+    assert.equal(first.read().balance, 1234.56);
+    await first.stop();
+    balance = '7,000.00';
+    // A service that starts anew, a browser that was closed: the sign-in is still there.
+    const later = make('/home');
+    await later.refresh(0);
+    assert.deepEqual([later.view().state, later.read().balance], ['ok', 7000], JSON.stringify(visits));
+    const count = visits.length;
+    await later.refresh(60_000);
+    assert.equal(visits.length, count, 'not oftener than asked');
+    const kept = readFileSync(join(where, 'portal', 'session.json'), 'utf8');
+    assert.ok(process.platform !== 'win32' || !Buffer.from(JSON.parse(kept).session.data, 'base64').toString('latin1').includes('sid'));
+    assert.ok(!JSON.stringify(later.view()).includes('sid'));
+    await later.stop();
+    // The platform ends the sign-in: one empty look is not enough to say so, the second is.
+    valid = false;
+    const last = make('/home', 3000);
+    await last.refresh(0);
+    assert.deepEqual([last.view().state, said.length], ['ok', 0]);
+    await last.refresh(0);
+    assert.deepEqual([last.view().state, said.length, last.read().balance], ['signed_out', 1, 7000]);
+    await last.forget();
+    assert.deepEqual([last.view().state, last.read(), existsSync(join(where, 'portal'))], ['none', undefined, false]);
+  } finally {
+    page.close();
+    page.closeAllConnections();
+  }
+});
+
+// The way the real page does it: nothing in a cookie, an access and a renewal in the tab, the renewal good once.
+test('the account page: a sign-in kept in the tab outlives the browser and is renewed; no network is not the end of it', { skip: browser ? false : 'needs Chrome' }, async () => {
+  let serial = 1;
+  let ends = false;
+  let down = false;
+  let odd = false;
+  const renewals = [];
+  const page = createServer((request, response) => {
+    if (down) { request.socket.destroy(); return; }
+    response.setHeader('content-type', request.url.startsWith('/api') ? 'application/json' : 'text/html; charset=utf-8');
+    if (request.url.startsWith('/api/renew/')) {
+      const good = !ends && request.url === `/api/renew/r${serial}`;
+      renewals.push(good);
+      if (good) serial += 1;
+      response.statusCode = good ? 200 : 401;
+      response.end(JSON.stringify(good ? { token: `t${serial}`, refresh: `r${serial}` } : {}));
+      return;
+    }
+    const script = request.url.startsWith('/login')
+      ? `if (${request.url === '/login'}) setTimeout(() => { sessionStorage.setItem('auth', JSON.stringify({ token: 't1', refresh: 'r1' })); location.href = '/home'; }, 500)`
+      : `const kept = JSON.parse(sessionStorage.getItem('auth') ?? 'null');
+         if (!kept) location.href = '/login?redirect=home';
+         else fetch('/api/renew/' + kept.refresh).then((a) => a.ok ? a.json() : null).then((next) => {
+           if (!next) { sessionStorage.setItem('auth', ''); location.href = '/login?redirect=home'; return; }
+           sessionStorage.setItem('auth', JSON.stringify(next));
+           document.body.innerHTML = ${JSON.stringify(odd ? '<p>maintenance</p>' : `<pre>${PAGE}</pre>`)};
+         });`;
+    response.end(`<body><p>page</p><script>${script}</script></body>`);
+  });
+  await new Promise((done) => page.listen(0, '127.0.0.1', done));
+  const site = `http://127.0.0.1:${page.address().port}`;
+  const where = join(base, 'portal-tab');
+  const said = [];
+  const make = (path, lookMs = 15_000) => portalReader({ dir: where, lookMs, env: { ...process.env, ACM_HPC_PORTAL_URL: `${site}${path}`, ACM_HPC_PORTAL_HIDDEN: '1' }, notifyUser: (one) => said.push(one.text) });
+  try {
+    const first = make('/login');
+    first.signIn();
+    for (let n = 0; n < 160 && first.view().reading; n += 1) await pause(250);
+    assert.equal(first.view().state, 'ok', JSON.stringify(first.view()));
+    await first.stop();
+    // Each visit is a browser of its own that gets what the one before left behind.
+    const later = make('/home');
+    for (let n = 0; n < 3; n += 1) {
+      const before = later.view().at;
+      await later.refresh(0);
+      assert.deepEqual([later.view().state, later.view().at !== before, renewals.includes(false)], ['ok', true, false], `visit ${n} ${renewals}`);
+    }
+    await later.stop();
+    const kept = JSON.parse(readFileSync(join(where, 'portal', 'session.json'), 'utf8'));
+    assert.ok(process.platform !== 'win32' || !Buffer.from(kept.session.data, 'base64').toString('latin1').includes('refresh'));
+    // The sign-in is renewed and the page shows no figures: the renewed one is kept all the same.
+    const strange = make('/home', 4000);
+    odd = true;
+    const many = renewals.length;
+    await strange.refresh(0);
+    assert.ok(renewals.length > many);
+    odd = false;
+    await strange.refresh(0);
+    assert.deepEqual([strange.view().state, renewals.includes(false)], ['ok', false], `${renewals}`);
+    // Asked to sign in while the page is being read: the window comes right after, not never.
+    const reading = strange.refresh(0);
+    strange.signIn();
+    assert.equal(strange.view().state, 'signing_in');
+    await reading;
+    await pause(1000);
+    assert.deepEqual([strange.view().state, strange.view().reading], ['signing_in', true]);
+    await strange.stop();
+    const off = make('/home', 3000);
+    down = true;
+    for (let n = 0; n < 3; n += 1) await off.refresh(0);
+    assert.deepEqual([off.view().state, said.length], ['ok', 0], 'the network was away, not the sign-in');
+    down = false;
+    await off.stop();
+    const back = make('/home');
+    await back.refresh(0);
+    assert.deepEqual([back.view().state, renewals.includes(false)], ['ok', false]);
+    ends = true;
+    await back.refresh(0);
+    await back.refresh(0);
+    assert.deepEqual([back.view().state, said.length], ['signed_out', 1]);
+  } finally {
+    page.close();
+    page.closeAllConnections();
+  }
+});
+
+test('the account page is looked at before the tokens in its tab run out', () => {
+  const now = 1_800_000_000_000;
+  const token = (hours) => `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ exp: now / 1000 + hours * 3600 })).toString('base64url')}.c2lnbmF0dXJl`;
+  const tab = (...hours) => ({ auth: JSON.stringify(Object.fromEntries(hours.map((one, n) => [`t${n}`, token(one)]))), 'ham:other': '1' });
+  assert.equal(renewAfter(tab(0.5, 2), now), 3600_000);
+  assert.equal(renewAfter(tab(0.01), now), 180_000);
+  assert.equal(renewAfter({ auth: '{"token":"opaque"}' }, now), 1200_000);
+});
+
+// The site's own form, with the names its page gives it; the sign-in waits until the user allows it in the app.
+test('the account page: signs in anew by itself with the account left for it, once, and not again with a wrong password', { skip: browser ? false : 'needs Chrome' }, async () => {
+  let password = 'right one';
+  let allowed = true;
+  let valid = 0;
+  let flagOnly = false;
+  const tries = [];
+  const page = createServer((request, response) => {
+    const { pathname, searchParams } = new URL(request.url, 'http://x');
+    if (pathname === '/api/login') {
+      tries.push(searchParams.get('user'));
+      const answer = (good) => { if (good) valid += 1; response.end(JSON.stringify({ good, token: `t${valid}` })); };
+      if (searchParams.get('password') !== password) answer(false);
+      else if (allowed) setTimeout(() => answer(true), 500);
+      return;
+    }
+    if (pathname === '/api/me') { response.end(JSON.stringify(searchParams.get('token') === `t${valid}`)); return; }
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    // Like the real page: whether somebody is signed in is written down for good, beside the tab.
+    response.end(pathname === '/login' ? `<body><form><input type="checkbox"><input type="text" class="n"><input type="password"><button type="button" class="el-button el-button--primary">go</button><button type="button">other</button></form><script>
+      const held = {}; for (const [k, i] of [['user', document.querySelector('.n')], ['password', document.querySelector('[type=password]')]]) i.addEventListener('input', () => { held[k] = i.value; });
+      const b = document.querySelector('.el-button--primary'); b.onclick = async () => { b.classList.add('is-loading'); const a = await (await fetch('/api/login?' + new URLSearchParams(held))).json(); b.classList.remove('is-loading');
+        if (!a.good) { const m = document.createElement('div'); m.className = 'el-message'; m.innerText = '账号或密码错误'; document.body.append(m); return; }
+        sessionStorage.setItem('auth', JSON.stringify({ token: a.token })); localStorage.setItem('auth', 'user'); location.href = '/home'; };</script></body>`
+      : `<body><script>const kept = JSON.parse(sessionStorage.getItem('auth') ?? 'null'); const out = () => { sessionStorage.setItem('auth', '{}'); localStorage.setItem('auth', ''); location.href = '/login'; };
+      if (${flagOnly}) { localStorage.setItem('auth', ''); location.href = '/login'; } else if (!kept?.token || !localStorage.getItem('auth')) out(); else fetch('/api/me?token=' + kept.token).then((a) => a.json()).then((good) => { if (!good) return out(); document.body.innerHTML = ${JSON.stringify(`<pre>${PAGE}</pre>`)}; });</script></body>`);
+  });
+  await new Promise((done) => page.listen(0, '127.0.0.1', done));
+  const where = join(base, 'portal-auto');
+  const said = [];
+  const make = (more = {}) => portalReader({ dir: where, lookMs: 20_000, env: { ...process.env, ACM_HPC_PORTAL_URL: `http://127.0.0.1:${page.address().port}/home`, ACM_HPC_PORTAL_HIDDEN: '1' }, notifyUser: (one) => said.push(one.text), passwordOf: async (user) => (user === 'student' ? 'right one' : undefined), ...more });
+  const file = (name) => join(where, 'portal', name);
+  const turnBack = (name, part) => writeFileSync(file(name), JSON.stringify({ ...JSON.parse(readFileSync(file(name), 'utf8')), ...part }));
+  const DAY_AGO = new Date(Date.now() - 24 * 3600_000).toISOString();
+  try {
+    const first = make();
+    await assert.rejects(first.setLogin({ user: 'someone' }), { code: 'PASSWORD_NEEDED' });
+    // The password saved for the logins of this account is the one the page takes.
+    await first.setLogin({ user: 'student' });
+    for (let n = 0; n < 160 && first.view().state === 'signing_in'; n += 1) await pause(250);
+    assert.deepEqual([first.view().state, first.view().auto, tries], ['ok', { user: 'student', held: false, said: null }, ['student']]);
+    // The site forgot beside the tab that somebody is signed in: the tab is as good as before.
+    flagOnly = true;
+    await first.refresh(0);
+    flagOnly = false;
+    await first.refresh(0);
+    assert.deepEqual([first.view().state, tries.length], ['ok', 1]);
+    // Signed out over there: signed in anew, without a word of it being over. Soon after, not again.
+    const end = async (reader) => { valid += 1; await reader.refresh(0); await reader.refresh(0); };
+    await first.stop();
+    turnBack('auto.json', { tried_at: DAY_AGO });
+    const second = make();
+    await end(second);
+    assert.deepEqual([second.view().state, tries.length, said.length], ['ok', 2, 0], JSON.stringify(second.view()));
+    await end(second);
+    assert.deepEqual([second.view().state, tries.length, said.length], ['signed_out', 2, 1]);
+    await second.refresh(0);
+    assert.equal(tries.length, 2);
+    await second.stop();
+    // Not allowed in the app: asked for once, then told as over.
+    allowed = false;
+    turnBack('auto.json', { tried_at: DAY_AGO });
+    turnBack('state.json', { tried_at: DAY_AGO });
+    const third = make({ loginMs: 12_000 });
+    const going = third.refresh(0);
+    for (let n = 0; n < 120 && !third.view().allow; n += 1) await pause(250);
+    assert.deepEqual([third.view().state, third.view().allow], ['signing_in', true]);
+    await going;
+    assert.deepEqual([third.view().state, tries.length, third.view().auto.held, said.length], ['signed_out', 3, false, 2]);
+    assert.match(said[1], /交我办/);
+    await third.stop();
+    // A wrong password is sent once, however long ago that was.
+    allowed = true;
+    password = 'another one';
+    for (let n = 0; n < 2; n += 1) {
+      turnBack('auto.json', { tried_at: DAY_AGO });
+      turnBack('state.json', { tried_at: DAY_AGO });
+      const reader = make();
+      await reader.refresh(0);
+      assert.deepEqual([reader.view().state, reader.view().auto, tries.length], ['signed_out', { user: 'student', held: true, said: '账号或密码错误' }, 4]);
+      await reader.stop();
+    }
+    const last = make();
+    await last.setLogin({ user: 'student', password: 'another one' });
+    for (let n = 0; n < 160 && last.view().state === 'signing_in'; n += 1) await pause(250);
+    assert.deepEqual([last.view().state, tries.length], ['ok', 5]);
+    const files = ['auto.json', 'session.json', 'state.json'].map((name) => readFileSync(file(name), 'utf8')).join();
+    assert.ok(!files.includes('another one') && !JSON.stringify(last.view()).includes('another'));
+    last.dropLogin();
+    assert.deepEqual([last.view().auto, existsSync(file('auto.json')), last.view().state], [null, false, 'ok']);
+    await last.forget();
+  } finally {
+    page.close();
+    page.closeAllConnections();
+  }
+});
+
+test('limits hold, a waiting job can be given other memory, and cancelling stops it', { skip }, async () => {
+  wsl(`touch ${root}/hold`);
+  ok(await ui('POST', '/settings', { platforms: { pi: { limits: { max_jobs: 1, max_hours: 10 } } } }));
+  assert.equal((await run('job', { command: 'true', hours: 20, yes: true })).error.code, 'OVER_LIMIT');
+  // Two at once: only one finds room.
+  const both = await Promise.all([1, 2].map((n) => run('job', { command: 'sleep 60', name: `n${n}`, mem_gb: 4, hours: 1, yes: true })));
+  await pause(3000);
+  const states = await Promise.all(both.filter((one) => one.ok).map(async (one) => ok(await run('poll', { run_id: one.result.run_id }))));
+  assert.equal(states.filter((one) => one.state === 'running').length, 1, JSON.stringify([both, states]));
+  const job = states.find((one) => one.state === 'running');
+  assert.equal(job.waiting_for, 'Priority');
+  assert.equal(ok(await call('status')).yours[0].job, `pi@tester:${job.job_id}`);
+  assert.equal((await call('set', { job_id: job.job_id, mem_gb: 64, yes: true })).error.code, 'NEEDS_CORES');
+  ok(await call('set', { job_id: job.job_id, mem_gb: 3, hours: 2, hold: true, yes: true }));
+  assert.equal(JSON.parse(wsl(`cat ${root}/slurm/${job.job_id}.json`)).mem, '3072M');
+  session = 'ses_b';
+  assert.equal((await call('cancel', { job_id: job.job_id, yes: true })).error.code, 'UNKNOWN_JOB');
+  assert.equal(ok(await call('cancel', { job_id: job.job_id, any: true })).preview.whose, 'w-ses_a');
+  session = 'ses_a';
+  wsl(`rm ${root}/hold`);
+  ok(await call('set', { job_id: job.job_id, hold: false, yes: true }));
+  await pause(1500);
+  assert.equal(ok(await call('job', { job_id: job.job_id })).state, 'RUNNING');
+  assert.ok(ok(await call('cancel', { job_id: job.job_id })).preview);
+  ok(await call('cancel', { job_id: job.job_id, yes: true }));
+  assert.equal((await settled(job.run_id)).state, 'stopped');
+  ok(await ui('POST', '/settings', { platforms: { pi: { limits: { max_jobs: null, max_hours: null } } } }));
+  wsl(`touch ${root}/full`);
+  const refused = await settled(ok(await run('job', { command: 'true', yes: true })).run_id);
+  wsl(`rm ${root}/full`);
+  assert.equal(refused.state, 'failed');
+  assert.match(refused.error, /node configuration/);
+  assert.equal(ok(await ui('GET', '')).platforms[0].used.jobs, 0);
+  const all = ok(await call('jobs', {}));
+  assert.ok(all.ended.some((one) => one.job === `pi@tester:${job.job_id}` && one.state === 'CANCELLED' && one.name === job.name), JSON.stringify(all));
+});
+
+test('a short command stays light on the login node, and asks for a compute node by what it needs', { skip }, async () => {
+  const light = ok(await run('exec', { command: 'pwd; ulimit -t', yes: true }));
+  assert.match(light.ran_on, /login node/);
+  assert.match(JSON.stringify(light), new RegExp(`${root}/home/agora/work/`));
+  const heavy = ok(await run('exec', { command: 'echo on the node', cpus: 4, yes: true }));
+  assert.match(heavy.ran_on, /compute node of cpu/);
+  assert.equal(heavy.exit, 0, JSON.stringify(heavy));
+  assert.match(wsl(`cat ${root}/srun.log`), /--cpus-per-task=4/);
+  assert.match(ok(await run('exec', { command: 'true', host: 'data', yes: true })).ran_on, /data node data\.hpc/);
+  assert.equal((await run('exec', { command: 'cd x; sbatch y.sh', yes: true })).error.code, 'USE_JOB');
+  assert.equal((await run('exec', { command: 'true', cpus: 4000, yes: true })).error.code, 'INVALID_ARGUMENT');
+});
+
+test('files: sessions change only their folder, whatever a link says, and a delete says what goes', { skip }, async () => {
+  wsl(`mkdir -p ${root}/home/agora/x ${root}/home/mine ${root}/home/.ssh; printf 'one\\ntwo\\n' > ${root}/home/agora/x/a.txt; echo keep > ${root}/home/mine/k; ln -s ${root}/home/mine ${root}/home/agora/link`);
+  const list = ok(await call('files', { action: 'list', path: 'agora/x' }));
+  assert.deepEqual(list.items.map((item) => [item.name, item.bytes]), [['a.txt', 8]]);
+  assert.equal(ok(await call('files', { action: 'read', path: 'agora/x/a.txt', bytes: 4 })).text, 'two\n');
+  for (const path of ['mine/k', 'agora/link/k', 'agora', 'agora/../mine', '.ssh']) {
+    assert.equal((await call('files', { action: 'delete', path, yes: true })).error?.code, 'OUTSIDE', path);
+  }
+  assert.equal((await ui('POST', '/files', { action: 'delete', path: '.ssh', yes: true })).body.error.code, 'OUTSIDE');
+  assert.equal((await call('files', { action: 'copy', path: 'agora/x', to: 'mine/x', yes: true })).error.code, 'OUTSIDE');
+  assert.equal(ok(await call('files', { action: 'delete', path: 'agora/x' })).preview.files, 1);
+  ok(await call('files', { action: 'move', path: 'agora/x', to: 'agora/y', yes: true }));
+  ok(await call('files', { action: 'delete', path: 'agora/y', yes: true }));
+  assert.equal((await call('files', { action: 'list', path: 'agora/y' })).error.code, 'NOT_FOUND');
+  assert.equal(wsl(`cat ${root}/home/mine/k`), 'keep\n');
+  // Said outright, the whole home folder; never the keys.
+  ok(await call('files', { action: 'copy', path: 'mine/k', to: 'mine/k2', any: true, yes: true }));
+  assert.equal((await call('files', { action: 'delete', path: '.ssh', any: true, yes: true })).error.code, 'OUTSIDE');
+});
+
+async function copied(id) {
+  let seen;
+  for (let n = 0; n < 60; n += 1) {
+    seen = ok(await call('drive', { action: 'status' })).copies.find((one) => one.id === id);
+    if (seen.state !== 'running') break;
+    await pause(400);
+  }
+  return seen;
+}
+
+test('Drive: the cluster copies by itself, also while the service is away, and a copy can be stopped', { skip }, async () => {
+  mkdirSync(join(driveDir, 'in'), { recursive: true });
+  writeFileSync(join(driveDir, 'in', 'data.bin'), Buffer.alloc(300_000, 7));
+  const asked = { action: 'copy', direction: 'from_drive', drive: 'in', path: 'data/in', yes: true };
+  assert.match(ok(await call('drive', { ...asked, yes: undefined })).preview.note, /nothing passes/);
+  assert.equal(ok(await call('drive', { ...asked, path: '~/agora/data/in', yes: undefined })).preview.path, `${root}/home/agora/data/in`);
+  assert.equal((await call('drive', { ...asked, path: '~/data' })).error.code, 'INVALID_ARGUMENT');
+  const copy = await copied(ok(await call('drive', asked)).id);
+  assert.equal(copy.state, 'done', JSON.stringify(copy));
+  assert.equal(copy.through, undefined);
+  assert.equal(wsl(`stat -c %s ${root}/home/agora/data/in/data.bin`).trim(), '300000');
+  assert.equal((await call('drive', { ...asked, path: '/etc' })).error.code, 'INVALID_ARGUMENT');
+  wsl(`touch ${root}/slow`);
+  const slow = ok(await call('drive', { ...asked, path: 'data/slow' }));
+  await pause(1500);
+  // The service goes and comes back: the same copy is followed, not begun again.
+  await exec.stop();
+  await hpc.stop();
+  start();
+  await pause(1500);
+  assert.equal(ok(await call('drive', { action: 'status' })).copies.find((one) => one.id === slow.id).state, 'running');
+  assert.equal(ok(await call('drive', { action: 'stop', id: slow.id })).state, 'stopped');
+  await pause(4000);
+  wsl(`rm ${root}/slow`);
+  assert.deepEqual(readdirSync(join(unc, 'home', 'agora', '.rclone')), []);
+  // No FUSE for this account in the stand-in or no way to mount: said, not hung.
+  const mount = await call('drive', { action: 'mount', yes: true });
+  assert.ok(!mount.ok && /^DRIVE_/.test(mount.error.code), JSON.stringify(mount));
+});
+
+test('without a way to Google nothing passes this computer unless the operator says so', { skip: skipCopies }, async () => {
+  wsl(`touch ${root}/nonet`);
+  const asked = { action: 'copy', direction: 'to_drive', drive: 'out', path: 'data/in', yes: true };
+  const refused = await copied(ok(await call('drive', asked)).id);
+  assert.match(refused.error, /no way to Google/);
+  // A proxy that opens the encryption is no way either, and the token never goes there.
+  wsl(`rm ${root}/nonet; touch ${root}/opened; rm -f ${root}/seen.conf`);
+  ok(await ui('POST', '/check', { place: 'pi@tester' }));
+  for (let n = 0; n < 40 && ok(await ui('GET', '')).platforms[0].accounts[0].drive_reach !== 'intercepted'; n += 1) await pause(250);
+  assert.match((await copied(ok(await call('drive', asked)).id)).error, /opens the encryption/);
+  assert.equal((await call('drive', { action: 'mount', yes: true })).error.code, 'DRIVE_UNREACHABLE');
+  assert.ok(!existsSync(`${unc}\\seen.conf`));
+  wsl(`rm ${root}/opened; touch ${root}/trusting`);
+  assert.equal(ok(await ui('POST', '/drive-check', { place: 'pi@tester' })).way, 'intercepted');
+  wsl(`rm ${root}/trusting; touch ${root}/opened`);
+  // The operator's switch: that proxy is used, with the certificates the platform's login node names.
+  wsl(`echo PLATFORM > ${root}/ca.crt`);
+  process.env.FAKE_HPC_CERT = `${root}/ca.crt`;
+  await exec.stop();
+  await hpc.stop();
+  start();
+  const switched = ok(await ui('POST', '/settings', { drive_opened: true }));
+  assert.deepEqual([switched.settings.drive_opened, switched.platforms[0].accounts[0].drive_reach], [true, null]);
+  const opened = await copied(ok(await call('drive', { ...asked, drive: 'opened' })).id);
+  assert.deepEqual([opened.state, opened.through], ['done', undefined], JSON.stringify(opened));
+  assert.equal(ok(await ui('GET', '')).platforms[0].accounts[0].drive_reach, 'opened');
+  const checked = ok(await ui('POST', '/drive-check', { place: 'pi@tester' }));
+  assert.equal(checked.way, 'opened');
+  // That proxy lets text through and refuses the rest: said, and not taken for a fault of Drive.
+  wsl(`touch ${root}/textonly; echo x > ${root}/home/agora/data/in/y.bin`);
+  assert.match((await copied(ok(await call('drive', { ...asked, drive: 'binary' })).id)).error, /files that are not text/);
+  assert.match(ok(await run('job', { command: 'true', results: 'runs/x' })).preview.drive_note, /files that are not text/);
+  wsl(`rm ${root}/textonly ${root}/home/agora/data/in/y.bin`);
+  // A mount hides no files, goes nowhere near what AGORA keeps, and a session's stays in its folder.
+  wsl(`mkdir -p ${root}/home/agora/full; touch ${root}/home/agora/full/x`);
+  const mount = (more) => call('drive', { action: 'mount', ...more });
+  assert.deepEqual(ok(await mount({ at: 'my/spot', drive: 'a/b', read_only: true })).preview.at, `${root}/home/agora/my/spot`);
+  for (const at of ['../x', '.rclone', '.rclone/x', 'bin', 'work/y', `${root}/home/other`, '/etc', 'a b']) assert.equal((await mount({ at, yes: true })).error.code, 'INVALID_ARGUMENT', at);
+  assert.equal((await mount({ at: 'x', drive: '../y' })).error.code, 'INVALID_ARGUMENT');
+  assert.ok(['NOT_EMPTY', 'DRIVE_NO_FUSE'].includes((await mount({ at: 'full', yes: true })).error.code));
+  assert.equal((await run('job', { command: 'true', drive: { folder: '../x' } })).error.code, 'INVALID_ARGUMENT');
+  ok(await run('job', { command: 'true', drive: { folder: 'data', read_only: true } }));
+  assert.ok(checked.works === false && ['fuse', 'mount'].includes(checked.step), JSON.stringify(checked));
+  // Written there and not yet in Drive: an unmount keeps it and says so; all sent, the cache goes.
+  wsl(`cp ${toWsl(join(here, '..', '..', 'scripts', 'hpc', 'drive.sh'))} ${root}/d.sh; sed -i 's/\\r$//' ${root}/d.sh; mkdir -p ${root}/w/cache-$(hostname -s)/vfsMeta/g; echo '{ "Dirty": true }' > ${root}/w/cache-$(hostname -s)/vfsMeta/g/f`);
+  const taken = () => wsl(`bash ${root}/d.sh unmount ${root}/m ${root}/w/c ${root}/w; echo "code=$? left=$(ls ${root}/w | wc -l)"`);
+  assert.match(taken(), /unsent=1\ncode=48 left=1/);
+  wsl(`echo '{ "Dirty": false }' > ${root}/w/cache-$(hostname -s)/vfsMeta/g/f`);
+  assert.match(taken(), /DRIVE_MOUNT=NONE\ncode=0 left=0/);
+  // Compute nodes have no rclone of their own: the one found is copied to the shared folder.
+  assert.match(wsl(`PATH=${root}/bin:$PATH bash ${root}/d.sh install ${root}/shared; ls ${root}/shared`), /RCLONE=\S+\nrclone\n$/);
+  ok(await ui('POST', '/settings', { drive_opened: false }));
+  const off = ok(await ui('POST', '/drive-check', { place: 'pi@tester' }));
+  assert.deepEqual([off.works, off.step, off.way], [false, 'way', 'intercepted']);
+  delete process.env.FAKE_HPC_CERT;
+  await exec.stop();
+  await hpc.stop();
+  start();
+  wsl(`rm ${root}/opened; touch ${root}/nonet`);
+  ok(await ui('POST', '/check', { place: 'pi@tester' }));
+  for (let n = 0; n < 40 && ok(await ui('GET', '')).platforms[0].accounts[0].drive_reach !== 'none'; n += 1) await pause(250);
+  assert.match((await settled(ok(await run('job', { command: 'true', results: 'runs/none', yes: true })).run_id)).error, /no way to Google/);
+  ok(await ui('POST', '/settings', { relay_here: true }));
+  const through = await copied(ok(await call('drive', asked)).id);
+  assert.equal(through.state, 'done', JSON.stringify(through));
+  assert.equal(through.through, 'this computer');
+  assert.equal(readFileSync(join(driveDir, 'out', 'b.txt'), 'utf8'), 'x\n');
+  ok(await ui('POST', '/settings', { relay_here: false }));
+  wsl(`rm ${root}/nonet`);
+  // A cluster found without a way is asked again at a check, or ten minutes later.
+  ok(await ui('POST', '/check', { place: 'pi@tester' }));
+});
+
+test('an array runs its parts, each with its own state and log, and its results reach Drive together', { skip }, async () => {
+  const started = ok(await run('job', { command: 'echo "part $SLURM_ARRAY_TASK_ID" | tee "$RESULTS_DIR/$SLURM_ARRAY_TASK_ID.txt"; [ "$SLURM_ARRAY_TASK_ID" != 2 ]', name: 'sweep', array: '1-3', hours: 1, results: 'runs/sweep', yes: true }));
+  const seen = await settled(started.run_id);
+  assert.deepEqual([seen.state, seen.slurm, seen.parts], ['done', 'FAILED', { asked: 3, failed: 1, completed: 2 }], JSON.stringify(seen));
+  assert.deepEqual(readdirSync(join(driveDir, 'runs', 'sweep')).sort(), ['1.txt', '2.txt', '3.txt', 'run-1.log', 'run-2.log', 'run-3.log']);
+});
+
+// The plugin itself, on a pipe as in Tabby; only the SSH session behind the tab is a local shell.
+test('an account lent by Tabby: no key, no password, only open logins, and the other account is kept apart', { skip }, async () => {
+  const { serve } = createRequire(import.meta.url)('../../connectors/tabby-agora/index.js');
+  const config = join(base, 'tabby-config');
+  mkdirSync(config, { recursive: true });
+  await exec.stop();
+  await hpc.stop();
+  env.TABBY_CONFIG_DIRECTORY = config;
+  start();
+  ok(await ui('POST', '/tabby/install'));
+  const bridge = JSON.parse(readFileSync(join(config, 'plugins', 'node_modules', 'tabby-agora', 'bridge.json'), 'utf8'));
+  const stream = () => {
+    const readers = new Set();
+    return { next: (value) => readers.forEach((one) => one(value)), subscribe: (one) => { const fn = typeof one === 'function' ? one : one.next; readers.add(fn); return { unsubscribe: () => readers.delete(fn) }; } };
+  };
+  const tab = (host, user) => ({ title: host, sshSession: { open: true, authUsername: user, profile: { options: { host } }, ssh: { openSessionChannel: async () => ({}), activateChannel: async () => {
+    const channel = { data$: stream(), eof$: stream(), closed$: stream(), write: async (data) => { channel.child.stdin.write(Buffer.from(data)); }, eof: async () => channel.child.stdin.end(), close: async () => channel.child?.kill() };
+    channel.requestExec = async () => {
+      channel.child = spawn('wsl', ['-d', 'Ubuntu', '-e', 'env', `HOME=${root}/home`, `PATH=${root}/bin:/usr/bin:/bin`, 'bash', '--norc'], { windowsHide: true });
+      channel.child.stdin.on('error', () => undefined);
+      channel.child.stdout.on('data', (data) => channel.data$.next(data));
+      channel.child.on('close', () => channel.closed$.next());
+    };
+    return channel;
+  } } } });
+  const app = { tabs: [] };
+  const openedTabs = [];
+  const profiles = { getProfiles: async () => [{ type: 'ssh', name: 'pi', options: { host: 'pilogin.hpc.sjtu.edu.cn', user: '' } }, { type: 'ssh', name: 'mine', options: { host: '10.0.0.1', user: 'root' } }], openNewTabForProfile: async (profile) => { openedTabs.push(profile); } };
+  const server = serve({ app, profiles, bridge });
+  try {
+    const earlier = logins();
+    const view = ok(await ui('POST', '/accounts', { user: 'student', via: 'tabby', clusters: { pi: true, siyuan: false } }));
+    assert.equal(view.platforms[0].accounts.find((one) => one.id === 'student').login.state, 'no_session');
+    assert.deepEqual(view.tabby.profiles.map((one) => one.name), ['pi']);
+    // Asking for the login opens the tab with the user filled in, once.
+    const asked = ok(await call('login', { account: 'student', yes: true }));
+    assert.equal(asked.opened, true, JSON.stringify(asked));
+    assert.equal(openedTabs[0].options.user, 'student');
+    ok(await call('login', { account: 'student', yes: true }));
+    assert.equal(openedTabs.length, 1);
+    app.tabs.push({ getAllTabs: () => [tab('pilogin.hpc.sjtu.edu.cn', 'student')] }, tab('10.0.0.1', 'root'));
+    const done = ok(await run('exec', { command: 'echo over tabby; cat >&2 <<< err; exit 4', yes: true }, 'hpc:pi@student'));
+    assert.deepEqual([done.exit, done.output.trim().split('\n')[0]], [4, 'over tabby']);
+    // Copies need the data node's own login; deleting makes do without.
+    assert.equal((await run('exec', { command: 'true', host: 'data', yes: true }, 'hpc:pi@student')).error.code, 'DATA_LOGIN_NEEDED');
+    const ran = ok(await run('job', { command: 'echo hi', cpus: 1, hours: 1, yes: true }, 'hpc:pi@student'));
+    const seen = await settled(ran.run_id);
+    assert.deepEqual([seen.target, seen.exit], ['hpc:pi@student', 0]);
+    const now = ok(await ui('GET', ''));
+    assert.deepEqual(now.platforms.map((one) => one.accounts.map((each) => each.id)), [['tester', 'student'], ['tester']]);
+    // Limits are the platform's, whichever account.
+    ok(await ui('POST', '/settings', { platforms: { pi: { limits: { max_jobs: 0 }, account: 'student' } } }));
+    for (const target of ['hpc:pi', 'hpc:pi@tester']) assert.equal((await run('job', { command: 'true', yes: true }, target)).error.code, 'OVER_LIMIT');
+    ok(await ui('POST', '/settings', { platforms: { pi: { limits: { max_jobs: null }, account: null } } }));
+    assert.equal((await call('status', { account: 'nobody' })).error.code, 'UNKNOWN_ACCOUNT');
+    const sent = ok(await ui('PUT', '/balance', { place: 'pi@student', yuan: 50 }));
+    assert.deepEqual(sent.platforms[0].accounts.map((one) => one.balance?.entered_yuan ?? null), [50, 50], 'the money is the group\'s');
+    ok(await ui('POST', '/accounts/student/remove'));
+    assert.ok(logins() - earlier <= 3, 'the other account is asked no more than its looks need');
+  } finally {
+    server.close();
+  }
+});
+
+// The real ssh of this computer, asked for the password by a real (small) SSH server.
+test('shells: a dear login is made once, a second only for who waited long', { skip }, async () => {
+  let made = 0;
+  const pool = shellPool({ dear: () => true, patienceMs: 800, launch: () => { made += 1; return ['wsl', ['-d', 'Ubuntu', '-e', 'bash', '--norc']]; } });
+  try {
+    const short = await Promise.all(['1', '2', '3'].map((n) => pool.run('h', `echo ${n}`)));
+    assert.deepEqual([short.map((one) => one.stdout.trim()), made], [['1', '2', '3'], 1]);
+    let long = false;
+    const slow = pool.run('h', 'sleep 6').then(() => { long = true; });
+    await pause(50);
+    assert.equal((await pool.run('h', 'echo past')).stdout.trim(), 'past');
+    assert.deepEqual([long, made], [false, 2]);
+    await slow;
+    // Closed while it logs in: whoever waits hears of it, and nothing stays behind.
+    const cut = pool.run('other', 'true');
+    pool.close((host) => host === 'other');
+    await assert.rejects(cut, { kind: 'lost' });
+    assert.equal(pool.open('other'), 0);
+    // Stopped under a command that would be run once more: no new login.
+    const before = made;
+    const last = pool.run('h', 'sleep 5', { retry: true });
+    await pause(200);
+    pool.stop();
+    await assert.rejects(last, { kind: 'lost' });
+    assert.equal(made, before);
+  } finally {
+    pool.stop();
+  }
+});
+
+test('an account with a password: typed once, kept encrypted, given to ssh and to Tabby only', { skip }, async () => {
+  await exec.stop();
+  await hpc.stop();
+  const PASSWORD = 'p@ss "w%rd\' 密';
+  let approve = () => Promise.resolve();
+  const sshd = await miniSshd({
+    password: PASSWORD, approve: () => approve(),
+    shell: () => spawn('wsl', ['-d', 'Ubuntu', '-e', 'env', `HOME=${root}/home`, `PATH=${root}/bin:/usr/bin:/bin`, 'bash', '--norc'], { windowsHide: true }),
+    sftp: () => spawn(rclone, ['serve', 'sftp', join(base, 'srv'), '--stdio'], { windowsHide: true }),
+  });
+  const config = join(base, 'tabby-password');
+  mkdirSync(config, { recursive: true });
+  const kept = { ACM_HPC_SSH: env.ACM_HPC_SSH, TABBY_CONFIG_DIRECTORY: env.TABBY_CONFIG_DIRECTORY };
+  Object.assign(env, { ACM_HPC_SSH: process.env.HPC_SPEC_SSH ?? 'ssh', ACM_HPC_SSH_AT: `127.0.0.1:${sshd.port}`, TABBY_CONFIG_DIRECTORY: config });
+  start(3600_000, { waitingMs: 700 });
+  const login = (view, n = 0) => view.platforms[n].accounts.find((one) => one.id === 'student').login.state;
+  const until = async (state, n = 0) => {
+    let view;
+    for (let i = 0; i < 60 && login(view = ok(await ui('GET', '')), n) !== state; i += 1) await pause(250);
+    assert.equal(login(view, n), state, JSON.stringify(view.platforms[n].accounts));
+  };
+  const account = (password) => ({ user: 'student', via: 'password', password, clusters: { pi: true, siyuan: true } });
+  try {
+    assert.equal((await ui('POST', '/accounts', account(''))).body.error.code, 'PASSWORD_NEEDED');
+    // A wrong one is tried once, on one cluster, and then no more.
+    ok(await ui('POST', '/accounts', account('wrong')));
+    await until('denied');
+    await until('denied', 1);
+    assert.deepEqual(sshd.seen.map((one) => one.ok), [false], JSON.stringify(sshd.seen));
+    assert.equal((await run('exec', { command: 'true', yes: true }, 'hpc:pi@student')).error.code, 'LOGIN_HELD');
+    // Nor for another name of the account, nor because a session asks for it.
+    ok(await ui('POST', '/accounts', { ...account(''), label: 'main' }));
+    for (const data of [false, true]) assert.equal((await call('login', { cluster: 'pi', account: 'student', data, yes: true })).error.code, 'LOGIN_HELD');
+    assert.equal(sshd.seen.length, 1);
+    // Several asking at once, for both clusters: still sent once.
+    const all = await Promise.all([ui('POST', '/accounts', account('wrong again')), ...['pi', 'siyuan', 'pi'].map((name) => pause(1500).then(() => run('exec', { command: 'true', yes: true }, `hpc:${name}@student`)))]);
+    assert.deepEqual(all.slice(1).map((one) => one.error?.code), ['LOGIN_HELD', 'LOGIN_HELD', 'LOGIN_HELD']);
+    await until('denied', 1);
+    assert.equal(sshd.seen.length, 2, JSON.stringify(sshd.seen));
+
+    // The line breaks off after the password was sent: it may have been wrong, so it waits for the operator.
+    approve = () => { sshd.drop(); return new Promise(() => undefined); };
+    ok(await ui('POST', '/accounts', account(PASSWORD)));
+    for (let n = 0; n < 60 && sshd.seen.length < 3; n += 1) await pause(250);
+    await pause(1500);
+    for (const name of ['pi', 'siyuan']) assert.ok((await run('exec', { command: 'true', yes: true }, `hpc:${name}@student`)).error);
+    assert.equal(sshd.seen.length, 3, JSON.stringify(sshd.seen));
+    sshd.seen.length = 2;
+
+    // The right one, which the user must approve first, as off campus: said, and shown meanwhile.
+    let go;
+    approve = () => new Promise((done) => { go = done; });
+    notices.length = 0;
+    ok(await ui('POST', '/accounts', account(PASSWORD)));
+    await until('waiting');
+    assert.match(notices.join(), /交我办/);
+    assert.equal(sshd.seen.length, 3, 'one login waits, no second one beside it');
+    approve = () => Promise.resolve();
+    go();
+    await until('ok');
+    await until('ok', 1);
+    const done = ok(await run('exec', { command: 'echo by password; exit 4', yes: true }, 'hpc:pi@student'));
+    assert.deepEqual([done.exit, done.output.trim().split('\n')[0]], [4, 'by password']);
+    assert.equal(sshd.seen.length, 4, 'one login a cluster, used again');
+    ok(await ui('POST', '/accounts', { ...account(''), label: 'renamed' }));
+    const renamed = ok(await ui('GET', ''));
+    assert.deepEqual([renamed.accounts.find((one) => one.id === 'student').label, login(renamed), login(renamed, 1), sshd.seen.length], ['renamed', 'ok', 'ok', 4]);
+
+    // The way through this computer, when the operator opens it: rclone logs in by itself, once or twice.
+    if (rclone) {
+      wsl(`touch ${root}/nonet`);
+      ok(await ui('POST', '/settings', { relay_here: true }));
+      const before = sshd.seen.length;
+      const begun = ok(await call('drive', { cluster: 'pi', account: 'student', action: 'copy', direction: 'to_drive', drive: 'by-password', path: 'data/in', yes: true }));
+      let copy;
+      for (let n = 0; n < 80 && (copy = ok(await ui('GET', '')).platforms[0].copies.find((one) => one.id === begun.id)).state === 'running'; n += 1) await pause(250);
+      assert.deepEqual([copy.state, copy.through], ['done', 'this computer'], JSON.stringify(copy));
+      assert.equal(readFileSync(join(driveDir, 'by-password', 'b.txt'), 'utf8'), 'x\n');
+      assert.ok(sshd.seen.length - before <= 3 && sshd.seen.slice(before).every((one) => one.ok), JSON.stringify(sshd.seen));
+      ok(await ui('POST', '/settings', { relay_here: false }));
+      wsl(`rm ${root}/nonet`);
+    }
+
+    // Nowhere in the clear: not on disk, not in what the console or a session is shown.
+    const disk = readdirSync(join(dataDir, 'hpc'), { recursive: true, withFileTypes: true }).filter((one) => one.isFile()).map((one) => readFileSync(join(one.parentPath, one.name), 'utf8')).join();
+    for (const secret of [PASSWORD, Buffer.from(PASSWORD).toString('base64')]) assert.ok(!`${disk}${JSON.stringify(await ui('GET', ''))}${JSON.stringify(await call('status', {}))}`.includes(secret));
+    assert.equal(ok(await ui('GET', '')).accounts.find((one) => one.id === 'student').password_saved, true);
+
+    // Tabby is told it for those hosts and that user, and asks its own store for the rest.
+    ok(await ui('POST', '/tabby/install'));
+    const { fillIn } = createRequire(import.meta.url)('../../connectors/tabby-agora/index.js');
+    const bridge = JSON.parse(readFileSync(join(config, 'plugins', 'node_modules', 'tabby-agora', 'bridge.json'), 'utf8'));
+    class Storage { async loadPassword() { return 'own'; } }
+    fillIn(Storage, bridge);
+    const load = (host, user, as) => new Storage().loadPassword({ options: { host, user } }, as);
+    assert.equal(await load('pilogin.hpc.sjtu.edu.cn', 'student'), PASSWORD);
+    assert.equal(await load('data.hpc.sjtu.edu.cn', '', 'student'), PASSWORD);
+    assert.deepEqual(await Promise.all([load('pilogin.hpc.sjtu.edu.cn', 'tester'), load('10.0.0.1', 'student'), load('pilogin.hpc.sjtu.edu.cn', '')]), ['own', 'own', 'own']);
+    class Stranger { async loadPassword() { return 'own'; } }
+    fillIn(Stranger, { ...bridge, token: 'x'.repeat(64) });
+    assert.equal(await new Stranger().loadPassword({ options: { host: 'pilogin.hpc.sjtu.edu.cn', user: 'student' } }), 'own');
+
+    // Opened again by a service that starts anew; a host that asks the plain way; gone with the account.
+    await exec.stop();
+    await hpc.stop();
+    sshd.plain = true;
+    start();
+    const again = await Promise.all(['pi', 'pi', 'siyuan'].map((name) => run('exec', { command: 'echo again', yes: true }, `hpc:${name}@student`)));
+    assert.deepEqual(again.map((one) => ok(one).exit), [0, 0, 0]);
+    await until('ok');
+    await until('ok', 1);
+    // The data node is a login of its own: nobody approves it, and the account is not left waiting.
+    await exec.stop();
+    await hpc.stop();
+    start(3600_000, { waitingMs: 300, passwordLoginMs: 4000 });
+    ok(await run('exec', { command: 'true', yes: true }, 'hpc:pi@student'));
+    approve = () => new Promise(() => undefined);
+    assert.equal((await call('login', { cluster: 'pi', account: 'student', data: true, yes: true })).error.code, 'DATA_LOGIN_NEEDED');
+    assert.equal(login(ok(await ui('GET', ''))), 'ok');
+    const tries = sshd.seen.length;
+    assert.equal((await call('login', { cluster: 'pi', account: 'student', data: true, yes: true })).error.code, 'TOO_SOON');
+    assert.equal(sshd.seen.length, tries);
+    ok(await ui('POST', '/accounts/student/remove'));
+    assert.equal(existsSync(join(dataDir, 'hpc', 'passwords.json')), false);
+    // What it used still counts this month, and nothing else of it is kept.
+    const left = JSON.parse(readFileSync(join(dataDir, 'hpc', 'state.json'), 'utf8'));
+    assert.ok(left.removed.some((one) => one.id === 'student' && one.cluster === 'pi' && one.rows.length > 0));
+    assert.equal(left['pi@student'], undefined);
+  } finally {
+    sshd.close();
+    ok(await ui('POST', '/tabby/remove'));
+    await exec.stop();
+    await hpc.stop();
+    delete env.ACM_HPC_SSH_AT;
+    Object.assign(env, kept);
+    if (kept.TABBY_CONFIG_DIRECTORY === undefined) delete env.TABBY_CONFIG_DIRECTORY;
+    start();
+  }
+});
+
+test('a job handed in while the connection broke is found again and cancelled', { skip }, async () => {
+  await exec.stop();
+  await hpc.stop();
+  // As a service leaves it that was cut off between sbatch and its answer.
+  wsl(`mkdir -p ${root}/lost/.agora; export HOME=${root}/home PATH=${root}/bin:$PATH; printf '#!/bin/bash\n#SBATCH --partition=cpu\n#SBATCH --job-name=lost\n#SBATCH --nodes=1\n#SBATCH --ntasks-per-node=1\n#SBATCH --cpus-per-task=1\n#SBATCH --time=1:00:00\n#SBATCH --output=${root}/lost/out\nsleep 60\n' > ${root}/lost/b; sbatch --parsable ${root}/lost/b > ${root}/lost/.agora/job_id`);
+  const id = wsl(`cat ${root}/lost/.agora/job_id`).trim();
+  const file = join(dataDir, 'hpc', 'jobs.json');
+  const jobs = JSON.parse(readFileSync(file, 'utf8'));
+  jobs['pi@tester:lost-1'] = { cluster: 'pi@tester', name: 'lost', run_id: 'lost-1', run_dir: `${root}/lost`, plan: planJob('pi', { hours: 1 }), submitted_at: new Date(Date.now() - 3600_000).toISOString() };
+  writeFileSync(file, JSON.stringify(jobs));
+  start(500);
+  // Until it is settled it holds its room.
+  for (let n = 0; n < 40 && JSON.parse(readFileSync(file, 'utf8'))['pi@tester:lost-1'] !== undefined; n += 1) await pause(300);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8'))['pi@tester:lost-1'], undefined);
+  assert.match(wsl(`export PATH=${root}/bin:$PATH; sacct -n -P -X -j ${id} -o State`), /CANCELLED/);
+});
+
+test('what the review found: cut-off hand-ins, links, several jobs of one number, budgets at once', { skip }, async () => {
+  await exec.stop();
+  await hpc.stop();
+  start();
+  // Slurm took it and the connection broke before its number was kept: asked again, it is one job.
+  const before = Number(wsl(`ls ${root}/slurm | wc -l`));
+  wsl(`touch ${root}/cutoff`);
+  const run1 = ok(await run('job', { command: 'echo once', cpus: 1, hours: 1, yes: true }));
+  const seen = await settled(run1.run_id);
+  assert.equal(seen.exit, 0, JSON.stringify(seen));
+  assert.equal(existsSync(`${unc}\\cutoff`), false);
+  assert.equal(Number(wsl(`ls ${root}/slurm | wc -l`)) - before, 1);
+  // A link goes, what it points to stays.
+  wsl(`cd ${root}/home/agora && mkdir -p project && echo k > project/k && ln -s project link`);
+  ok(await call('files', { action: 'delete', path: 'agora/link', yes: true }));
+  assert.equal(wsl(`cd ${root}/home/agora; cat project/k; [ -L link ] || echo gone`), 'k\ngone\n');
+  // A quoted constraint reaches srun whole.
+  ok(await run('exec', { command: 'true', cpus: 1, options: { constraint: 'zen3|zen4' }, yes: true }));
+  assert.match(wsl(`tail -1 ${root}/srun.log`), /--constraint=zen3\|zen4/);
+  // Two jobs made longer at the same time do not both get the last of the budget.
+  wsl(`touch ${root}/hold`);
+  const two = [ok(await run('job', { command: 'true', cpus: 1, hours: 1, yes: true })), ok(await run('job', { command: 'true', cpus: 1, hours: 1, yes: true }))];
+  const numbers = [];
+  for (const one of two) {
+    let state;
+    for (let n = 0; n < 40 && !(state = ok(await run('poll', { run_id: one.run_id }))).job_id && !state.slurm_id; n += 1) await pause(250);
+    numbers.push(state.job_id ?? state.slurm_id);
+  }
+  const used = ok(await ui('GET', '')).platforms[0].usage.month.core_hours;
+  ok(await ui('POST', '/settings', { platforms: { pi: { limits: { month_core_hours: used + 10.5 } } } }));
+  const both = await Promise.all(numbers.map((job) => call('set', { job_id: `pi@tester:${job}`, hours: 9, yes: true })));
+  assert.deepEqual(both.map((one) => one.error?.code ?? 'ok').sort(), ['OVER_LIMIT', 'ok']);
+  ok(await ui('POST', '/settings', { platforms: { pi: { limits: { month_core_hours: null } } } }));
+  for (const job of numbers) ok(await call('cancel', { job_id: `pi@tester:${job}`, yes: true }));
+  wsl(`rm ${root}/hold`);
+});
+
+test('what Slurm does not show yet is not handed in again, and a silent queue ends nothing', { skip }, async () => {
+  await exec.stop();
+  await hpc.stop();
+  start();
+  // Cut off after Slurm took it, which shows it only later, and it does not start yet.
+  const before = Number(wsl(`ls ${root}/slurm | wc -l`));
+  wsl(`touch ${root}/cutoff ${root}/late ${root}/hold`);
+  const once = ok(await run('job', { command: 'echo once', cpus: 1, hours: 1, yes: true }));
+  let handed;
+  for (let n = 0; n < 80 && !(handed = ok(await run('poll', { run_id: once.run_id }))).slurm_id && !handed.job_id; n += 1) await pause(300);
+  wsl(`rm ${root}/late`);
+  assert.equal(existsSync(`${unc}\\cutoff`), false);
+  assert.equal(Number(wsl(`ls ${root}/slurm | wc -l`)) - before, 1);
+  // Two changes of it at once: both hold.
+  const job = `pi@tester:${handed.job_id ?? handed.slurm_id}`;
+  const both = await Promise.all([call('set', { job_id: job, mem_gb: 2, yes: true }), call('set', { job_id: job, hours: 5, yes: true })]);
+  both.forEach(ok);
+  const { plan } = JSON.parse(readFileSync(join(dataDir, 'hpc', 'jobs.json'), 'utf8'))[job];
+  assert.deepEqual([plan.mem_gb, plan.hours], [2, 5]);
+  // What is no part of an array is not taken for all of it.
+  for (const part of ['_3x', '_']) assert.equal((await call('cancel', { job_id: `${job}${part}`, yes: true })).error.code, 'INVALID_ARGUMENT');
+  wsl(`rm ${root}/hold`);
+  assert.equal((await settled(once.run_id)).exit, 0);
+  // One part is over, the other waits, and only accounting answers.
+  wsl(`touch ${root}/hold`);
+  const array = ok(await run('job', { command: 'true', array: '1-2', cpus: 1, hours: 1, yes: true }));
+  let number;
+  for (let n = 0; n < 60 && !number; n += 1) { const seen = ok(await run('poll', { run_id: array.run_id })); number = seen.job_id ?? seen.slurm_id; await pause(250); }
+  wsl(`cd ${root}/slurm && sed -i 's/"PENDING"/"COMPLETED"/; s/"start": null/"start": 1790000000/; s/"end": null/"end": 1790000001/' ${number}_1.json && touch ${root}/mute`);
+  await pause(2500);
+  assert.equal(ok(await run('poll', { run_id: array.run_id })).state, 'running');
+  wsl(`rm ${root}/mute ${root}/hold`);
+  assert.equal((await settled(array.run_id)).parts.completed, 2);
+});
+
+test('a delete does not reach into Drive, and a budget counts accounts that are gone and stops at what is not known', { skip }, async () => {
+  await exec.stop();
+  await hpc.stop();
+  const file = join(dataDir, 'hpc', 'state.json');
+  const change = (fn) => { const state = JSON.parse(readFileSync(file, 'utf8')); fn(state); writeFileSync(file, JSON.stringify(state)); };
+  wsl(`mkdir -p ${root}/home/agora/proj/gd ${root}/home/agora/other; echo k > ${root}/home/agora/proj/gd/k`);
+  let seen;
+  change((state) => {
+    seen = structuredClone(state['pi@tester'].seen);
+    // Mounted on another node, where this one does not see it.
+    state['pi@tester'].node_mounts = { [`${root}/home/agora/proj/gd`]: { drive: 'x', read_only: true, since: new Date().toISOString(), node: 'elsewhere', operator: true } };
+  });
+  start();
+  for (const path of ['agora/proj', 'agora/proj/gd', 'agora/proj/gd/k']) assert.equal((await call('files', { action: 'delete', path, yes: true })).error?.code, 'DRIVE_MOUNTED', path);
+  assert.equal((await call('files', { action: 'move', path: 'agora/proj', to: 'agora/moved', yes: true })).error?.code, 'DRIVE_MOUNTED');
+  ok(await call('files', { action: 'delete', path: 'agora/other', yes: true }));
+  assert.equal(wsl(`cat ${root}/home/agora/proj/gd/k`), 'k\n');
+  await exec.stop();
+  await hpc.stop();
+  // One account was removed and one is switched off: together they used 60 core-hours this month.
+  const from = Math.max(monthStart(), Date.now() - 3600_000);
+  const row = { id: '1', queue: 'cpu', cluster: 'pi', state: 'COMPLETED', cpus: Math.ceil(30 * 3600_000 / Math.max(1, Date.now() - from)), gpus: 0, seconds: (Date.now() - from) / 1000, start: from, end: Date.now() };
+  change((state) => {
+    delete state['pi@tester'].node_mounts;
+    state['pi@tester'].seen = seen;
+    state['pi@off'] = { login: { state: 'ok' }, seen: { accounting: { at: new Date().toISOString(), rows: [row] } } };
+    state.removed = [{ cluster: 'pi', id: 'gone', rows: [{ ...row, id: '2' }] }];
+  });
+  start();
+  const used = ok(await ui('GET', '')).platforms[0].usage.month.core_hours;
+  ok(await ui('POST', '/settings', { platforms: { pi: { limits: { month_core_hours: used + 50 } } } }));
+  assert.equal((await run('job', { command: 'true', cpus: 1, hours: 1 })).error?.code, 'OVER_LIMIT');
+  ok(await ui('POST', '/settings', { platforms: { pi: { limits: { month_core_hours: used + 200 } } } }));
+  ok(await run('job', { command: 'true', cpus: 1, hours: 1 }));
+  await exec.stop();
+  await hpc.stop();
+  // Accounting gave only a part of the month.
+  change((state) => {
+    delete state['pi@off'];
+    delete state.removed;
+    state['pi@tester'].seen.accounting.cut = true;
+  });
+  start();
+  assert.equal((await run('job', { command: 'true', cpus: 1, hours: 1 })).error?.code, 'USE_UNKNOWN');
+  ok(await ui('POST', '/settings', { platforms: { pi: { limits: { month_core_hours: null } } } }));
+  ok(await run('job', { command: 'true', cpus: 1, hours: 1 }));
+  await exec.stop();
+  await hpc.stop();
+  change((state) => { state['pi@tester'].seen = seen; });
+  start();
+});
+
+test('a copy that was stopped ends there though the service went away at that moment', { skip }, async () => {
+  mkdirSync(join(driveDir, 'in'), { recursive: true });
+  writeFileSync(join(driveDir, 'in', 'data.bin'), Buffer.alloc(1000, 7));
+  wsl(`touch ${root}/slow`);
+  const copy = ok(await call('drive', { action: 'copy', direction: 'from_drive', drive: 'in', path: 'data/halted', yes: true }));
+  await pause(2000);
+  // Stopped, and the service is gone before it could tell the copy there.
+  await exec.stop();
+  await hpc.stop();
+  const file = join(dataDir, 'hpc', 'copies.json');
+  const copies = JSON.parse(readFileSync(file, 'utf8'));
+  Object.assign(copies.find((one) => one.id === copy.id), { state: 'stopped', stopping: true });
+  writeFileSync(file, JSON.stringify(copies));
+  start();
+  const there = () => readdirSync(join(unc, 'home', 'agora', '.rclone')).filter((name) => name.startsWith(copy.id));
+  for (let n = 0; n < 60 && there().length > 0; n += 1) await pause(300);
+  wsl(`rm ${root}/slow`);
+  assert.deepEqual(there(), []);
+  const kept = JSON.parse(readFileSync(file, 'utf8')).find((one) => one.id === copy.id);
+  assert.deepEqual([kept.state, kept.stopping], ['stopped', undefined]);
+});
+
+test('a script that did not arrive whole does not run, and a password that could not be written down is not used', { skip }, async () => {
+  wsl(`printf '#!/bin/bash\n[ ! -e ${root}/full-tmp ] || { /usr/bin/base64 "$@" | head -c 20; exit 1; }\nexec /usr/bin/base64 "$@"\n' > ${root}/bin/base64; chmod +x ${root}/bin/base64`);
+  const pool = shellPool({ launch: () => ['wsl', ['-d', 'Ubuntu', '-e', 'env', `PATH=${root}/bin:/usr/bin:/bin`, 'bash', '--norc']] });
+  try {
+    assert.equal((await pool.run('x', 'echo all; true')).stdout.trim(), 'all');
+    wsl(`touch ${root}/full-tmp`);
+    const half = await pool.run('x', `touch ${root}/ran-half      ; echo and the rest of it`);
+    assert.equal(half.code, 125, JSON.stringify(half));
+    assert.equal(wsl(`[ -e ${root}/ran-half ] || echo no`).trim(), 'no');
+  } finally {
+    pool.close(() => true);
+    wsl(`rm -f ${root}/full-tmp ${root}/bin/base64`);
+  }
+  const dir = join(base, 'keeper');
+  mkdirSync(join(dir, 'passwords.json.part'), { recursive: true });
+  const keeper = passwordKeeper({ dir });
+  await assert.rejects(keeper.set('student', 'x'));
+  assert.equal(keeper.has('student'), false);
+  // The same words as in drive.sh: files refused again and again are told from those still on their way.
+  const script = readFileSync(join(here, '..', '..', 'scripts', 'hpc', 'drive.sh'), 'utf8');
+  const program = /awk -F: '(\/\^"tries"[^']+)'/.exec(script)[1];
+  const stuck = (text) => execFileSync('wsl', ['-d', 'Ubuntu', '-e', 'awk', '-F:', program], { input: text, encoding: 'utf8' }).trim();
+  assert.deepEqual([stuck('"tries":4\n"tries":3\n'), stuck('"tries":4\n"tries":1\n'), stuck('"tries":4\n"uploading":true\n'), stuck('')], ['2', '0', '0', '0']);
+});
+
+test('a refused login is not tried again until the operator checks', { skip }, async () => {
+  await exec.stop();
+  await hpc.stop();
+  start();
+  writeFileSync(join(base, 'refuse'), 'tester@pilogin.hpc.sjtu.edu.cn: Permission denied (publickey).\n');
+  const earlier = logins();
+  notices.length = 0;
+  for (let n = 0; n < 2; n += 1) assert.equal((await call('files', { action: 'list' })).error.code, 'LOGIN_HELD');
+  assert.equal((await run('exec', { command: 'true', yes: true })).error.code, 'LOGIN_HELD');
+  assert.equal(logins(), earlier + 1);
+  assert.equal(notices.length, 1);
+  rmSync(join(base, 'refuse'));
+  ok(await ui('POST', '/check', { place: 'pi@tester' }));
+  ok(await call('files', { action: 'list' }));
+  allowed = false;
+  assert.equal((await call('status')).error.code, 'HPC_LOCKED');
+  allowed = true;
+});

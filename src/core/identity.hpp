@@ -42,7 +42,7 @@ public:
     // Operator: takes an agent off the register for good, with its closed sessions. Only one
     // that is not in use (no session that is or may become live) and that left nothing in
     // the record (no message, task, artifact, proposal, progress or bot request of its own;
-    // what it only received does not count): otherwise AGENT_IN_USE.
+    // no message still naming one of its windows): otherwise AGENT_IN_USE.
     json remove_agent(std::string_view agent_id);
 
     // Operator: open a pairing {agent_id, project_id, label, ttl_seconds?}. The

@@ -12,7 +12,7 @@
 // caller never registers anything on its own.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOST, conversationOf, createCoreClient } from './mcp-server.mjs';
@@ -244,8 +244,13 @@ function launchService(args, logFile) {
     }
   }
   const log = openSync(logFile, 'a');
-  const child = spawn(process.execPath, [join(here, 'server.mjs'), ...args], { detached: true, stdio: ['ignore', log, log], windowsHide: true });
-  child.unref();
+  try {
+    const child = spawn(process.execPath, [join(here, 'server.mjs'), ...args], { detached: true, stdio: ['ignore', log, log], windowsHide: true });
+    child.unref();
+  } finally {
+    // The child has its own copy. The bridge can live through many starts.
+    closeSync(log);
+  }
 }
 
 /**
@@ -300,8 +305,14 @@ export function createBridge(options, say) {
     const created = `acm_${randomBytes(24).toString('hex')}`;
     try {
       mkdirSync(dirname(identityFile), { recursive: true });
-      // "wx" fails when another process of the same application wrote the file first.
-      writeFileSync(identityFile, `${JSON.stringify({ client, token: created, created_at: new Date().toISOString() }, null, 2)}\n`, { flag: 'wx' });
+      // Publish only complete files. A link, unlike a rename, cannot replace the winner.
+      const pending = identityFile + '.' + randomBytes(8).toString('hex') + '.tmp';
+      writeFileSync(pending, `${JSON.stringify({ client, token: created, created_at: new Date().toISOString() }, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+      try {
+        linkSync(pending, identityFile);
+      } finally {
+        unlinkSync(pending);
+      }
       return created;
     } catch (error) {
       if (error.code === 'EEXIST') {
@@ -410,7 +421,9 @@ export function createBridge(options, say) {
       }
     }
     let answer = await callCore(token, tool, args, origin);
-    if (!answer.ok && answer.error.code === 'CORE_UNAVAILABLE' && autostart) {
+    // A lost reply can mean the service already carried out the command.
+    if (!answer.ok && answer.error.code === 'CORE_UNAVAILABLE' && autostart &&
+        (answer.error.details?.cause === 'ECONNREFUSED' || TOOLS.some((entry) => entry.name === tool && entry.readOnly))) {
       // The service stopped since this caller started; whoever needs it next starts it.
       await ensureService();
       answer = await callCore(token, tool, args, origin);
@@ -466,7 +479,9 @@ export function createBridge(options, say) {
       }
     }
     let answer = await post(method, params);
-    if ((answer.down !== undefined || answer.status === 503) && autostart) {
+    // A refused connection or the gateway's startup reply precedes tool execution.
+    const retry = answer.down === 'ECONNREFUSED' || (answer.down !== undefined && method !== 'tools/call') || answer.status === 503;
+    if (retry && autostart) {
       // The service stopped or is still starting; whoever needs it next starts it.
       await ensureService();
       answer = await post(method, params);

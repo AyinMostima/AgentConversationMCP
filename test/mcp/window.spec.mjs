@@ -91,7 +91,7 @@ describe('windows', { concurrency: false }, () => {
   });
 
   it('tells the conversations of one application apart and lets each name itself', async () => {
-    assert.equal((await codex.listTools()).tools.length, 36);
+    assert.equal((await codex.listTools()).tools.length, 37);
     const first = (await call(codex, 'check_in', {}, hy)).result;
     const second = (await call(codex, 'check_in', {}, nbs)).result;
     lobby = first.conversations.find((entry) => entry.kind === 'lobby').conversation_id;

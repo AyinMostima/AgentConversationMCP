@@ -13,7 +13,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
-import { findCodeProblems, findProblems } from '../../src/mcp/alerts.mjs';
+import { sendSignal, startWakeDispatcher } from '../../src/mcp/wake.mjs';
+import { findCodeProblems, findProblems, startAlerts } from '../../src/mcp/alerts.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
 const runId = randomBytes(4).toString('hex');
@@ -82,6 +83,129 @@ describe('alerts', { concurrency: false }, () => {
     hookServer.closeAllConnections();
     await service.stop();
     await rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+
+  it('reports unsent wakes without starting another paid run after stop', async (t) => {
+    let calls = 0;
+    const target = createServer((request, response) => {
+      calls += 1;
+      request.resume();
+      response.end();
+    });
+    await new Promise((done) => target.listen(0, '127.0.0.1', done));
+    const signals = [1, 2].map((attempt_id) => ({
+      attempt_id, session_id: 'ses_' + attempt_id, url: 'http://127.0.0.1:' + target.address().port + '/r', key: 'test', body: {},
+    }));
+    const reports = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      if (url.endsWith('/report')) {
+        reports.push(JSON.parse(options.body));
+        if (reports.length === 1) stop();
+      }
+      return { json: async () => ({ ok: true, result: { signals } }) };
+    });
+    const stop = startWakeDispatcher({ coreUrl: 'http://wake.invalid', adminToken: () => 'test', intervalMs: 10, say: () => {} });
+    try {
+      await waitFor(() => reports.length === 2, 3000, 'both wake reports');
+      assert.equal(calls, 1);
+      assert.deepEqual(reports.map((entry) => [entry.attempt_id, entry.ok]), [[1, true], [2, false]]);
+      assert.ok(!reports[1].maybe_delivered);
+    } finally {
+      stop();
+      target.close();
+      target.closeAllConnections();
+    }
+  });
+
+  it('closes a timed out CONNECT before trying the wake directly', async (t) => {
+    let expire;
+    const schedule = globalThis.setTimeout;
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+      if (ms === 15000) expire = fn;
+      return schedule(fn, ms, ...args);
+    });
+    let tunnel;
+    const proxy = createServer();
+    proxy.on('connect', (request, socket) => {
+      tunnel = socket;
+      socket.resume();
+      socket.on('end', () => socket.end());
+      expire();
+    });
+    await new Promise((done) => proxy.listen(0, '127.0.0.1', done));
+    try {
+      const result = await sendSignal({ url: `http://127.0.0.1:${hookServer.address().port}/r`, key: 'test', body: {} }, {
+        ACM_WAKE_PROXY_LOCAL: '1', ACM_WAKE_PROXY: `http://127.0.0.1:${proxy.address().port}`,
+      });
+      assert.equal(result.route, 'direct');
+      await waitFor(() => tunnel.destroyed, 2000, 'the abandoned tunnel to close');
+    } finally {
+      tunnel?.destroy();
+      proxy.close();
+    }
+  });
+
+  it('accepts the wake status even when the response body never ends', async () => {
+    const target = createServer((req, res) => {
+      req.resume();
+      res.writeHead(200);
+      res.flushHeaders();
+    });
+    await new Promise((done) => target.listen(0, '127.0.0.1', done));
+    try {
+      const result = await sendSignal({ url: `http://127.0.0.1:${target.address().port}/r`, key: 'test', body: {} }, { ACM_WAKE_PROXY: 'off' });
+      assert.deepEqual(result, { ok: true, http_status: 200, route: 'direct' });
+    } finally {
+      target.close();
+      target.closeAllConnections();
+    }
+  });
+
+  it('reports a malformed wake address or key without losing the rest of the batch', async () => {
+    for (const [url, key] of [['https://bad:port/r', 'test'], ['https://example.invalid/r', 'bad\nkey']]) {
+      const result = await sendSignal({ url, key, body: {} }, { ACM_WAKE_PROXY: 'off' });
+      assert.equal(result.ok, false);
+      assert.doesNotMatch(result.detail, /bad:port|bad\nkey/);
+    }
+  });
+
+  it('only expects a host to pull work queued by the time it was woken', () => {
+    const wake_hooks = [hook({ last_status: 'ok', last_attempt_at: at(6 * minute), last_ok_at: at(5 * minute) })];
+    const problems = (...bot_requests) => findProblems(view({ wake_hooks, bot_requests }), now);
+    assert.deepEqual(problems(queued(minute)), []);
+    assert.deepEqual(problems(queued(5.5 * minute)), []);
+    assert.deepEqual(problems(queued(minute), queued(7 * minute)).map((entry) => entry.key), ['wake-silent:ses_g']);
+  });
+
+  it('retries failed lobby alerts with the same message without repeating local alerts', async (t) => {
+    const snapshot = view({ conversations: [{ kind: 'lobby', conversation_id: 'lobby' }], settings: { alerts_enabled: false } });
+    const posts = [];
+    let rounds = 0;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      if (url.endsWith('/bootstrap')) {
+        rounds += 1;
+        return Response.json({ ok: true, result: snapshot });
+      }
+      posts.push(options.body);
+      if (posts.length === 1) throw new Error('no reply');
+      if (posts.length === 2) return Response.json({ ok: false }, { status: 503 });
+      if (posts.length === 3) return Response.json({ ok: false });
+      return Response.json({ ok: true });
+    });
+    const dir = join(base, 'lobby-retry');
+    const stop = startAlerts({
+      coreUrl: 'http://alerts.invalid', adminToken: () => 'test', dataDir: dir, intervalMs: 10, say: () => {},
+      codeState: () => ({ token: { state: 'invalid' } }),
+    });
+    try {
+      await waitFor(() => rounds >= 6, 3000, 'polls after the successful lobby post');
+      assert.equal(posts.length, 4);
+      assert.equal(new Set(posts).size, 1);
+      assert.ok(JSON.parse(posts[0]).idempotency_key);
+      assert.equal(readFileSync(join(dir, 'logs', 'alerts.log'), 'utf8').trim().split('\n').length, 1);
+    } finally {
+      stop();
+    }
   });
 
   it('finds what needs a person and nothing else', () => {

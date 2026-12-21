@@ -81,7 +81,8 @@ if (verb === 'list') {
     : id === 'codex_b' ? { hourly: { remainingPercent: 97, resetAt: now + 3600, windowMinutes: 300 }, weekly: { remainingPercent: 95, resetAt: ${resetAt + 5 * 86400}, windowMinutes: 10080 } }
     : id === 'codex_new' ? { hourly: { remainingPercent: 60, resetAt: now + 7200, windowMinutes: 300 } }
     : { providerUsage: existsSync(join(state, 'spent')) ? { balance: 0, remaining: 0, todayCost: 12.5 } : { balance: 12.5, remaining: 12.5, todayCost: 1 } };
-  console.log(JSON.stringify({ accountId: id, platform, quota: { data, status: 'available', updatedAt: now - 60 } }));
+  const status = id === 'codex_b' && existsSync(join(state, 'stale')) ? 'stale' : 'available';
+  console.log(JSON.stringify({ accountId: id, platform, quota: { data, status, updatedAt: now - 60 } }));
 } else {
   process.exit(2);
 }
@@ -579,6 +580,45 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.deepEqual([(await pool('cli-key')).room, (await pool('cli-key')).out_of_balance], [null, undefined]);
     await set({ priority: 'normal' });
     await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
+  });
+
+  it('does not treat a truncated registry as complete after filtering out other platforms', async (t) => {
+    const dir = join(base, 'large-registry');
+    mkdirSync(dir);
+    // The unsupported platform sorts before Codex.
+    const rows = Array.from({ length: 199 }, (_, i) => ({ platform: 'aaa', instance: 'unused-' + i, folder: '', account_id: '' }));
+    rows.push(INSTANCES[0], INSTANCES[1]);
+    if (!(await register(dir, rows))) return t.skip('SQLite is unavailable');
+    const seen = await readAccounts({ dataDir: dir, env: { ACM_COCKPIT_CLI: join(base, 'missing.exe') } });
+    assert.deepEqual(seen.accounts.map((entry) => entry.pool), ['cli-aaa']);
+    assert.equal(seen.complete, false);
+  });
+
+  it('recognizes an AGORA table followed by a TOML comment', () => {
+    const dir = join(base, 'commented-table');
+    mkdirSync(dir);
+    const file = join(dir, 'config.toml');
+    writeFileSync(file, "[mcp_servers.acm] # installed here\r\ncommand = 'node'\r\n");
+    assert.equal(lacksAgora(dir), false);
+    writeFileSync(file, '# [mcp_servers.acm]\r\n[mcp_servers.acm.env] # only the environment\r\n');
+    assert.equal(lacksAgora(dir), true);
+  });
+
+  it('keeps a stale quota with data from overriding a client limit', async () => {
+    const stale = join(base, 'stale-quota');
+    mkdirSync(stale);
+    writeFileSync(join(stale, 'stale'), '');
+    writeFileSync(join(stale, 'codex_instances.json'), JSON.stringify({ instances: [
+      { id: 'i-2', userDataDir: folder('cli-bbb'), bindAccountId: 'codex_b' },
+    ] }));
+    const seen = await readAccounts({ dataDir: stale, cli: [process.execPath, fakeCli, stale], refresh: 'all' });
+    const account = seen.known.find((entry) => entry.account === 'sec...@example.org');
+    assert.equal(account.left, 95);
+    assert.equal(account.problem, 'stale');
+    assert.equal(seen.accounts[0].problem, 'stale');
+    const checked = seen.checked.find((entry) => entry.account === account.account);
+    assert.equal(checked.ok, false);
+    assert.equal(checked.problem, 'stale');
   });
 
   it('shortens names, reads quotas of any shape and falls back to the lists beside the register', async () => {

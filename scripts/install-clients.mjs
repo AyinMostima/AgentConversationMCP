@@ -33,7 +33,7 @@
 // replaced or removed. A file is backed up next to itself (.bak-acm-<time>)
 // before its content changes.
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -218,11 +218,21 @@ function save(file, text) {
   if (before === text) {
     return 'unchanged';
   }
+  let backup = `${file}.bak-acm-${stamp}`;
   if (before !== undefined) {
-    copyFileSync(file, `${file}.bak-acm-${stamp}`);
+    // Two updates can share a timestamp. Never overwrite the earlier copy.
+    for (let suffix = 1; ; suffix += 1) {
+      try {
+        copyFileSync(file, backup, constants.COPYFILE_EXCL);
+        break;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        backup = `${file}.bak-acm-${stamp}-${suffix}`;
+      }
+    }
   }
   writeFileSync(file, text);
-  return before === undefined ? 'created' : `updated, backup ${file}.bak-acm-${stamp}`;
+  return before === undefined ? 'created' : `updated, backup ${backup}`;
 }
 
 /** Drops the [mcp_servers.acm] table and its sub-tables from TOML text, leaving everything else as it is. */
@@ -230,7 +240,8 @@ function withoutAcmTables(lines) {
   const kept = [];
   let skipping = false;
   for (const line of lines) {
-    const header = /^\s*\[\[?([^\]]+)\]\]?\s*(#.*)?$/.exec(line);
+    // A quoted project path can contain a closing bracket.
+    const header = /^\s*\[\[?((?:[^\]"']|"(?:\\.|[^"\\])*"|'[^']*')+)\]\]?\s*(#.*)?$/.exec(line);
     if (header !== null) {
       const name = header[1].trim();
       skipping = name === 'mcp_servers.acm' || name.startsWith('mcp_servers.acm.');
@@ -241,6 +252,9 @@ function withoutAcmTables(lines) {
   }
   return kept;
 }
+
+// TOML literal strings keep backslashes but cannot contain an apostrophe.
+const tomlString = (value) => value.includes("'") ? JSON.stringify(value) : `'${value}'`;
 
 function codex() {
   const folder = join(home, '.codex');
@@ -258,8 +272,7 @@ function codex() {
     lines.pop();
   }
   if (!remove) {
-    // Literal strings ('...') keep Windows backslashes as they are.
-    lines.push(...(lines.length > 0 ? [''] : []), '[mcp_servers.acm]', `command = '${node}'`, 'args = [', ...bridgeArgs('codex').map((value) => `  '${value}',`), ']');
+    lines.push(...(lines.length > 0 ? [''] : []), '[mcp_servers.acm]', `command = ${tomlString(node)}`, 'args = [', ...bridgeArgs('codex').map((value) => `  ${tomlString(value)},`), ']');
   }
   return andHooks(`${file} ${save(file, `${lines.join(eol)}${eol}`)}`, codexHooks);
 }
@@ -371,7 +384,7 @@ function grokBuild() {
     lines.pop();
   }
   if (!remove) {
-    lines.push(...(lines.length > 0 ? [''] : []), '[mcp_servers.acm]', `command = '${node}'`, 'args = [', ...bridgeArgs('grok-build').map((value) => `  '${value}',`), ']');
+    lines.push(...(lines.length > 0 ? [''] : []), '[mcp_servers.acm]', `command = ${tomlString(node)}`, 'args = [', ...bridgeArgs('grok-build').map((value) => `  ${tomlString(value)},`), ']');
   }
   return andHooks(`${file} ${save(file, `${lines.join(eol)}${eol}`)}`, () => grokBuildHooks(folder));
 }

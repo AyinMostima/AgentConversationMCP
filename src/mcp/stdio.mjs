@@ -29,7 +29,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { createBridge, takeBridgeOptions } from './bridge.mjs';
 import { VERSION, buildMcpServer } from './mcp-server.mjs';
-import { SERVER_INSTRUCTIONS } from './tools.mjs';
+import { SERVER_INSTRUCTIONS, TOOL_CONTRACT } from './tools.mjs';
 
 const argv = process.argv.slice(2);
 const options = takeBridgeOptions(argv);
@@ -76,7 +76,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   const answer = await bridge.relay('tools/list', {});
   if (answer.result === undefined) {
     say(`tool list taken from this bridge's own copy: ${answer.unavailable ?? answer.refused?.message ?? answer.error?.message}`);
-    return ownTools();
+    const local = await ownTools();
+    listed = TOOL_CONTRACT;
+    return local;
   }
   listed = answer.contract;
   void bridge.served(answer.result.tools.length, answer.contract).catch(() => {});

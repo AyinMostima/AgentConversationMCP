@@ -34,6 +34,19 @@ import { recordPath, recordedModel } from './record.mjs';
 const DAY_MS = 24 * 3600 * 1000;
 const FIRST_LINE_LIMIT = 4 * 1024 * 1024;
 
+// The core imports a batch in one transaction. Never shorten an id or a path.
+const fits = (text, bytes) => typeof text === 'string' && text !== '' && Buffer.byteLength(text) <= bytes;
+
+function importTitle(title) {
+  if (!title || Buffer.byteLength(title) <= 300) {
+    return title || undefined;
+  }
+  // Buffer.write stops before an incomplete UTF-8 character.
+  const bytes = Buffer.alloc(300);
+  const length = bytes.write(title);
+  return bytes.toString('utf8', 0, length);
+}
+
 /** The first line of a file, without reading the rest; undefined when there is none within the limit. */
 function firstLine(file) {
   const handle = openSync(file, 'r');
@@ -79,7 +92,7 @@ export function codexThreads({ env = process.env, sinceMs = Date.now() - DAY_MS,
         const entry = JSON.parse(line);
         if (typeof entry.id === 'string' && typeof entry.thread_name === 'string') {
           // Later lines replace earlier ones: a thread can be renamed.
-          titles.set(entry.id, entry.thread_name);
+          titles.set(entry.id, importTitle(entry.thread_name));
         }
       } catch {
         // A line that is being written this moment.
@@ -123,9 +136,13 @@ export function codexThreads({ env = process.env, sinceMs = Date.now() - DAY_MS,
         } catch {
           meta = undefined;
         }
+        // A file first seen while its header is being written needs another look.
+        if (!fits(meta?.id, 256)) {
+          continue;
+        }
         // A sub-agent names its parent and has a structured source; a command-line run says "exec".
-        const own = meta !== undefined && meta !== null && typeof meta.id === 'string' && typeof meta.source === 'string' && meta.source !== 'exec' && !meta.parent_thread_id && meta.originator !== 'codex_exec';
-        known.set(path, { own, id: typeof meta?.id === 'string' ? meta.id : undefined, cwd: typeof meta?.cwd === 'string' ? meta.cwd : undefined });
+        const own = typeof meta.source === 'string' && meta.source !== 'exec' && !meta.parent_thread_id && meta.originator !== 'codex_exec';
+        known.set(path, { own, id: meta.id, cwd: fits(meta.cwd, 1024) ? meta.cwd : undefined });
       }
       const thread = known.get(path);
       if (thread.own) {
@@ -159,7 +176,7 @@ export async function antigravityConversations({ env = process.env, sinceMs = Da
     for (const row of rows) {
       // "2026-11-20 19:04:45.8128012+00:00"
       const changed = Date.parse(String(row.last_modified_time ?? '').replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1'));
-      if (!Number.isFinite(changed) || changed < sinceMs || typeof row.conversation_id !== 'string') {
+      if (!Number.isFinite(changed) || changed < sinceMs || !fits(row.conversation_id, 256)) {
         continue;
       }
       // Conversations of its command line are listed here too: runs from a shell, and the
@@ -180,7 +197,7 @@ export async function antigravityConversations({ env = process.env, sinceMs = Da
         cwd = undefined;
       }
       const title = typeof row.title === 'string' && row.title.trim() !== '' ? row.title.trim() : undefined;
-      windows.push({ client_session: row.conversation_id, title, cwd, seen_at: new Date(Math.min(changed, now)).toISOString() });
+      windows.push({ client_session: row.conversation_id, title: importTitle(title), cwd: fits(cwd, 1024) ? cwd : undefined, seen_at: new Date(Math.min(changed, now)).toISOString() });
     }
   } catch {
     // No such list, or no sqlite in this Node: Antigravity's windows still come from its hooks.

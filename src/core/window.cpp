@@ -355,9 +355,17 @@ void Windows::note_model(const Session& session, const Window* window, const std
     // Printable and short: it is shown beside every message.
     std::string name;
     for (unsigned char c : *model) {
-        if (c >= 0x20 && c != 0x7F && name.size() < 80 && !(c == 0x20 && name.empty())) {
+        if (c >= 0x20 && c != 0x7F && !(c == 0x20 && name.empty())) {
             name.push_back(static_cast<char>(c));
         }
+    }
+    // A model name is also stored on messages and must stay valid UTF-8.
+    if (name.size() > 80) {
+        std::size_t end = 80;
+        while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xC0) == 0x80) {
+            --end;
+        }
+        name.resize(end);
     }
     while (!name.empty() && name.back() == ' ') {
         name.pop_back();
@@ -473,7 +481,7 @@ std::vector<Window> Windows::lookup(std::string_view project_id, const std::vect
         Statement row = database_.query(
             "SELECT w.window_id, w.session_id, w.name, w.off_at FROM windows w JOIN agent_sessions s ON s.session_id = "
             "w.session_id WHERE s.project_id = ? AND s.status = 'active' AND w.seen_at > ? AND w.addressable = 1 "
-            "AND (w.window_id = ? OR lower(w.name) = lower(?)) ORDER BY w.seen_at DESC LIMIT 1",
+            "AND (w.window_id = ? OR lower(w.name) = lower(?)) ORDER BY w.seen_at DESC LIMIT 2",
             project_id, live_since, handle, handle);
         if (!row.step()) {
             // With what each is, so that the caller can pick the right one without asking anybody;
@@ -519,7 +527,13 @@ std::vector<Window> Windows::lookup(std::string_view project_id, const std::vect
                  {{"window", handle}, {"windows", names}, {"choices", choices}, {"more", more}});
         }
         const Window window{row.text(0), row.text(1), row.text(2)};
-        if (const auto off = row.optional_text(3)) {
+        const auto off = row.optional_text(3);
+        // A window may return after another one has taken its name.
+        if (row.step()) {
+            fail("NAME_TAKEN", std::format("more than one window is called {}: use the window_id, {} (used last) or {}", handle, window.window_id, row.text(0)),
+                 {{"name", handle}, {"windows", {window.window_id, row.text(0)}}});
+        }
+        if (off) {
             fail("WINDOW_OFF",
                  std::format("window {} has AGORA switched off for its conversation since {}: it is shown nothing and is not "
                              "woken until that conversation switches it on again. Choose another window, or write to its "

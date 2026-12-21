@@ -79,7 +79,7 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
     }
     // colab_use is the gateway's question on behalf of a session (the colab_* tools are
     // carried out there); like the hook above it is not listed with the tools.
-    if (tool != "colab_use" && tool != "thunder_use" && std::ranges::find(agent_tools(), tool) == agent_tools().end()) {
+    if (tool != "colab_use" && tool != "thunder_use" && tool != "hpc_use" && std::ranges::find(agent_tools(), tool) == agent_tools().end()) {
         fail("UNKNOWN_TOOL", std::format("tool {} is not available", tool));
     }
     const Session session = identity_.authenticate(token);
@@ -140,6 +140,9 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
     }
     if (tool == "thunder_use") {
         return thunder_use(session, window, args);
+    }
+    if (tool == "hpc_use") {
+        return hpc_use(session, window, args);
     }
     if (tool == "compact_conversation") {
         return compact(&session, args, window != nullptr ? window->name : session.label);
@@ -284,28 +287,31 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
             }
             draft["member_session_ids"] = std::move(members);
         }
-        json proposal = conversations_.propose(session, draft);
-        // Sessions open the channel of a task themselves, unless the operator wants to decide.
-        if (text_setting(database_, "agent_channels").value_or("1") == "1" && proposal.at("status") == "pending") {
-            proposal = conversations_.decide_proposal(proposal.at("proposal_id").get<std::string>(), true);
-            const std::string conversation_id = proposal.at("conversation_id").get<std::string>();
-            // The first message makes it the channel of the window that opened it and of the
-            // windows it names: its traffic is put in front of those (see Delivery::pending).
-            std::string note = std::format("Channel {} \"{}\" is open for this task. What concerns it is written here, not in the lobby.",
-                                           proposal.at("task_code").get<std::string>(), proposal.at("title").get<std::string>());
-            if (proposal.at("goal").is_string()) {
-                note += " Goal: " + proposal.at("goal").get<std::string>();
+        // The first message brings the invited windows in. A failed send must leave the task code free.
+        return database_.transaction([&] {
+            json proposal = conversations_.propose(session, draft);
+            // Sessions open the channel of a task themselves, unless the operator wants to decide.
+            if (text_setting(database_, "agent_channels").value_or("1") == "1" && proposal.at("status") == "pending") {
+                proposal = conversations_.decide_proposal(proposal.at("proposal_id").get<std::string>(), true);
+                const std::string conversation_id = proposal.at("conversation_id").get<std::string>();
+                // The first message makes it the channel of the window that opened it and of the
+                // windows it names: its traffic is put in front of those (see Delivery::pending).
+                std::string note = std::format("Channel {} \"{}\" is open for this task. What concerns it is written here, not in the lobby.",
+                                               proposal.at("task_code").get<std::string>(), proposal.at("title").get<std::string>());
+                if (proposal.at("goal").is_string()) {
+                    note += " Goal: " + proposal.at("goal").get<std::string>();
+                }
+                messages_.send(session,
+                               {{"conversation_id", conversation_id},
+                                {"body", note},
+                                {"idempotency_key", "open-" + proposal.at("proposal_id").get<std::string>()}},
+                               window, invited);
+                proposal["opened"] = true;
+                proposal["note"] = "The channel is open: write there with send_message and this conversation_id. Other "
+                                   "windows join by being named in to_windows there, or by writing there.";
             }
-            messages_.send(session,
-                           {{"conversation_id", conversation_id},
-                            {"body", note},
-                            {"idempotency_key", "open-" + proposal.at("proposal_id").get<std::string>()}},
-                           window, invited);
-            proposal["opened"] = true;
-            proposal["note"] = "The channel is open: write there with send_message and this conversation_id. Other "
-                               "windows join by being named in to_windows there, or by writing there.";
-        }
-        return proposal;
+            return proposal;
+        });
     }
     if (tool == "send_message") {
         std::vector<Window> targets = target_windows(session, args);
@@ -574,6 +580,9 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         if (args.contains("thunder_sessions") && !args.at("thunder_sessions").is_boolean()) {
             fail("INVALID_ARGUMENT", "thunder_sessions must be true or false");
         }
+        if (args.contains("hpc_sessions") && !args.at("hpc_sessions").is_boolean()) {
+            fail("INVALID_ARGUMENT", "hpc_sessions must be true or false");
+        }
         for (const char* field : {"autostart_colab", "autostart_cockpit", "quiet_lobby", "agent_channels"}) {
             if (args.contains(field) && !args.at(field).is_boolean()) {
                 fail("INVALID_ARGUMENT", std::format("{} must be true or false", field));
@@ -682,6 +691,11 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 store_text_setting(database_, "thunder_sessions", args.at("thunder_sessions").get<bool>() ? "1" : "0");
                 load_at_ = {};
                 events_.append("settings.changed", {}, "thunder", {{"thunder_sessions", args.at("thunder_sessions")}});
+            }
+            if (args.contains("hpc_sessions")) {
+                store_text_setting(database_, "hpc_sessions", args.at("hpc_sessions").get<bool>() ? "1" : "0");
+                load_at_ = {};
+                events_.append("settings.changed", {}, "hpc", {{"hpc_sessions", args.at("hpc_sessions")}});
             }
             if (args.contains("alerts_enabled")) {
                 store_text_setting(database_, "alerts_enabled", args.at("alerts_enabled").get<bool>() ? "1" : "0");
@@ -951,7 +965,8 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                                      {"until", known.resets_at},
                                      {"detail", "read by the multi-account tool: no quota left"},
                                      {"source", source}});
-            } else if (!empty && ours) {
+            } else if (ours && known.problem.empty() && known.left && *known.left > 0) {
+                // A failed reading says nothing about whether the quota has returned.
                 delivery_.set_limit({{"client", app}, {"pool", pool}});
             }
         }
@@ -1115,7 +1130,12 @@ std::vector<Window> ControlService::reply_windows(const json& args, std::string_
             one(answers);
         }
     }
-    if (refs.empty() || refs.size() > 16) {
+    // The reply parent is separate from the distinct requests settled by answers.
+    if (refs.size() > Messages::kMaxAnswers) {
+        std::ranges::sort(refs);
+        refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+    }
+    if (refs.empty() || refs.size() > Messages::kMaxAnswers + 1) {
         return {};
     }
     return windows_.authors(conversation_id, refs, window != nullptr ? window->window_id : std::string());
@@ -1128,21 +1148,20 @@ std::vector<Window> ControlService::target_windows(const Session& session, const
 
 namespace {
 
-// Cuts at a character boundary and says that it did.
-json overview_text(const json& value, std::size_t limit) {
+// Cut at a character boundary. Overviews mark the cut.
+json overview_text(const json& value, std::size_t limit, const char* suffix = " [...]") {
     if (!value.is_string()) {
         return value;
     }
-    std::string text = value.get<std::string>();
+    const std::string& text = value.get_ref<const std::string&>();
     if (text.size() <= limit) {
-        return text;
+        return value;
     }
     std::size_t end = limit;
     while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
         --end;
     }
-    text.resize(end);
-    return text + " [...]";
+    return text.substr(0, end) + suffix;
 }
 
 // What a session needs of a task to see where the work stands; list_tasks has all of it.
@@ -1285,26 +1304,29 @@ json ControlService::compact(const Session* session, const json& args, const std
     const bool messages = std::ranges::any_of(std::array{"summary", "keep", "drop", "resolve", "restore"},
                                               [&](const char* field) { return args.contains(field); });
     const bool tasks = args.contains("close_tasks");
-    json result;
-    if (messages || !tasks) {
-        result = conversations_.compact(session, args, by);
-    } else {
-        // Tasks only: the same rules for who may do it.
-        if (session != nullptr) {
-            conversations_.require_writer(*session, conversation_id);
-            if (text_setting(database_, "agent_compact").value_or("1") != "1") {
-                fail("COMPACT_DISABLED", "the operator has switched off compacting by agents; it is done at the console");
+    // Closing tasks and changing message visibility are one command.
+    return database_.transaction([&] {
+        json result;
+        if (messages || !tasks) {
+            result = conversations_.compact(session, args, by);
+        } else {
+            // Tasks only: the same rules for who may do it.
+            if (session != nullptr) {
+                conversations_.require_writer(*session, conversation_id);
+                if (text_setting(database_, "agent_compact").value_or("1") != "1") {
+                    fail("COMPACT_DISABLED", "the operator has switched off compacting by agents; it is done at the console");
+                }
             }
+            result = {{"conversation_id", conversation_id}, {"digest", conversations_.digest(conversation_id)}};
         }
-        result = {{"conversation_id", conversation_id}, {"digest", conversations_.digest(conversation_id)}};
-    }
-    if (tasks) {
-        // Settled tasks leave the board that every check_in carries.
-        result["closed_tasks"] =
-            board_.close(session, conversation_id, args.at("close_tasks"), std::format("Closed by {} while compacting", by));
-        result["open_tasks"] = board_.tasks(conversation_id, false).size();
-    }
-    return result;
+        if (tasks) {
+            // Settled tasks leave the board that every check_in carries.
+            result["closed_tasks"] =
+                board_.close(session, conversation_id, args.at("close_tasks"), std::format("Closed by {} while compacting", by));
+            result["open_tasks"] = board_.tasks(conversation_id, false).size();
+        }
+        return result;
+    });
 }
 
 std::set<std::string> ControlService::accounts_off() {
@@ -1926,7 +1948,7 @@ json ControlService::running_view() {
             rows.text(0), hour_ago);
         if (failed.step()) {
             const std::string detail = failed.optional_text(1).value_or("");
-            failure = {{"route", failed.text(0)}, {"detail", detail.substr(0, 300)}, {"at", failed.text(2)}, {"count", failed.integer(3)}};
+            failure = {{"route", failed.text(0)}, {"detail", overview_text(detail, 300, "")}, {"at", failed.text(2)}, {"count", failed.integer(3)}};
         }
         sessions.push_back({{"session_id", rows.text(0)},
                             {"label", rows.text(1)},
@@ -1990,9 +2012,17 @@ json ControlService::change_pool(const json& args, std::string_view by, bool by_
             fail("INVALID_ARGUMENT", "how big an account's share is, is the operator's to say; quota_left tells what is left of it");
         }
         // An account that is out of use is not a session's to write about, or to tune.
-        if (args.contains("app") && args.at("app").is_string() &&
-            pools_.is_off(args.at("app").get<std::string>(), args.contains("pool") && args.at("pool").is_string() ? args.at("pool").get<std::string>() : std::string())) {
-            fail("ACCOUNT_OFF", "this account is not in use: the operator took it out of use. Start nothing under it; running_load lists the accounts that take tasks.");
+        if (args.contains("app") && args.at("app").is_string()) {
+            const auto pool = optional_string(args, "pool", AccountPools::kMaxNameBytes).value_or("default");
+            const auto record = pools_.find(args.at("app").get<std::string>(), pool);
+            if (record && record->off) {
+                fail("ACCOUNT_OFF", "this account is not in use: the operator took it out of use. Start nothing under it; running_load lists the accounts that take tasks.");
+            }
+            // Forgetting the whole record would clear the operator's choices too.
+            if (record && args.contains("forget") && args.at("forget") == true &&
+                (!record->main.empty() || !record->priority.empty() || record->reserve_percent || record->reserve_amount || record->weight)) {
+                fail("INVALID_ARGUMENT", "only the operator can forget an account with operator-only settings");
+            }
         }
     }
     // An account of a multi-account tool, as a whole: {app, account_key, off}.
@@ -2344,7 +2374,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             const bool kept = !is_out && !empty && (line.link || line.told) &&
                               AccountPools::at_reserve(line.left, line.link ? std::string_view(line.link->balance) : std::string_view(), percent, amount);
             // Written down as used up, with no time it comes back: no task until somebody says more is left.
-            const bool drained = !is_out && line.told && *line.left <= 0;
+            const bool drained = !is_out && line.left && *line.left <= 0 &&
+                                 (line.told || (line.link && line.link->resets_at.empty()));
             // Deleted in the multi-account tool: tasks still running there count, none is started there.
             const bool dropped = line.record != nullptr && pools_.dropped(*line.record);
             // Its folder lacks AGORA's MCP entry: a task started there could not use AGORA's tools.
@@ -2692,13 +2723,40 @@ json ControlService::thunder_use(const Session& session, const Window* window, c
             {"conversation_id", std::move(lobby)}};
 }
 
+json ControlService::hpc_use(const Session& session, const Window* window, const json& args) {
+    if (text_setting(database_, "hpc_sessions").value_or("1") != "1") {
+        fail("HPC_LOCKED", "the operator does not let sessions use the supercomputer from here; it is done at the console. Ask the operator.");
+    }
+    const std::string tool = require_string(args, "tool", 80);
+    const std::string by = window != nullptr ? window->name : session.label;
+    if (optional_bool(args, "changes", false)) {
+        database_.transaction([&] {
+            EventScope scope;
+            scope.project_id = session.project_id;
+            scope.actor_id = session.session_id;
+            events_.append("hpc.used", scope, "hpc",
+                           {{"tool", tool}, {"detail", optional_string(args, "detail", 200).value_or("")}, {"window", by}});
+        });
+    }
+    json lobby = nullptr;
+    for (const auto& conversation : conversations_.list_for_session(session)) {
+        if (conversation.at("kind") == "lobby") {
+            lobby = conversation.at("conversation_id");
+            break;
+        }
+    }
+    return {{"session_id", session.session_id},
+            {"label", session.label},
+            {"window", window != nullptr ? json(window->name) : json(nullptr)},
+            {"conversation_id", std::move(lobby)}};
+}
+
 namespace {
 
 // A copy that is small whatever was handed in: few keys, short lists, short texts, little depth.
 json bounded_copy(const json& value, int depth) {
     if (value.is_string()) {
-        const std::string& text = value.get_ref<const std::string&>();
-        return text.size() <= 500 ? value : json(text.substr(0, 500));
+        return overview_text(value, 500, "");
     }
     if (value.is_object()) {
         json copy = json::object();
@@ -2838,6 +2896,8 @@ json ControlService::settings_view() {
             {"colab_sessions", text_setting(database_, "colab_sessions").value_or("1") == "1"},
             // Whether sessions may operate Thunder Compute through the service.
             {"thunder_sessions", text_setting(database_, "thunder_sessions").value_or("1") == "1"},
+            // Whether sessions may submit to the supercomputer through the service.
+            {"hpc_sessions", text_setting(database_, "hpc_sessions").value_or("1") == "1"},
             // Whether Colab Playground and Cockpit Tools are started with the service, where installed.
             {"autostart_colab", text_setting(database_, "autostart_colab").value_or("1") == "1"},
             {"autostart_cockpit", text_setting(database_, "autostart_cockpit").value_or("1") == "1"},

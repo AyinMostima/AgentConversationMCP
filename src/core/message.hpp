@@ -174,7 +174,7 @@ private:
     json receipts(std::string_view message_id);
     /// One page of a conversation as a reader sees it, oldest first; `max_bytes` 0 is no bound.
     json page(const Session& session, std::string_view conversation_id, std::int64_t after_seq, std::int64_t limit,
-              std::size_t max_bytes);
+              std::size_t max_bytes, bool record_read = true);
     void mark_read(const Session& session, const std::vector<std::string>& message_ids,
                    std::string_view conversation_id, std::string_view project_id);
 

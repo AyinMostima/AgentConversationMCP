@@ -115,7 +115,8 @@ export async function startConsoleProxy({ coreUrl, adminToken, onRestart }) {
           countFailure(caller);
         }
         response.writeHead(answer.statusCode ?? 502, answer.headers);
-        // The event stream stays open; piping keeps it flowing both ways until either side ends.
+        // Pipe does not close the client when a response breaks midway.
+        answer.on('error', () => response.destroy());
         answer.pipe(response);
       },
     );

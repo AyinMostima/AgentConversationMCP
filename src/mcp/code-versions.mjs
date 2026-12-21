@@ -102,6 +102,7 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
   const file = join(dir, 'versions.jsonl');
   const sourcesFile = join(dir, 'sources.json');
   let records;
+  let needsNewline = false;
   let sourceList;
   const fetchedAt = new Map();
   const tidiedAt = new Map();
@@ -117,7 +118,9 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
     if (records === undefined) {
       records = [];
       if (existsSync(file)) {
-        for (const line of readFileSync(file, 'utf8').split('\n')) {
+        const contents = readFileSync(file, 'utf8');
+        needsNewline = contents.length > 0 && !contents.endsWith('\n');
+        for (const line of contents.split('\n')) {
           if (line.trim() !== '') {
             try {
               records.push(JSON.parse(line));
@@ -227,17 +230,26 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
     return full;
   };
 
+  const checkedGit = async (mirror, args) => {
+    const result = await git(args, { cwd: mirror });
+    if (result.code !== 0) {
+      throw new LedgerError('GIT_FAILED', `git ${args[0]} failed in the mirror (${cut(result.stderr, 200) || result.code})`, 500);
+    }
+    return result.stdout;
+  };
+
   const facts = async (source, commit) => {
     const mirror = mirrorOf(source);
-    const shown = await git(['show', '-s', '--format=%P%n%T%n%cI%n%s', commit], { cwd: mirror });
-    const [parents = '', tree = '', committedAt = '', subject = ''] = shown.stdout.split('\n');
-    const refs = await git(['branch', '--contains', commit, '--format=%(refname:short)'], { cwd: mirror });
-    const onRefs = refs.stdout.split('\n').map((line) => line.trim()).filter(Boolean);
-    const head = (await git(['rev-parse', `refs/heads/${source.ref}`], { cwd: mirror })).stdout.trim();
+    const shown = await checkedGit(mirror, ['show', '-s', '--format=%P%n%T%n%cI%n%s', commit]);
+    const [parents = '', tree = '', committedAt = '', subject = ''] = shown.split('\n');
+    const refs = await checkedGit(mirror, ['branch', '--contains', commit, '--format=%(refname:short)']);
+    const onRefs = refs.split('\n').map((line) => line.trim()).filter(Boolean);
+    let head;
     let behind;
     if (onRefs.includes(source.ref)) {
-      const count = await git(['rev-list', '--count', `${commit}..refs/heads/${source.ref}`], { cwd: mirror });
-      behind = Number.parseInt(count.stdout.trim(), 10);
+      head = (await checkedGit(mirror, ['rev-parse', `refs/heads/${source.ref}`])).trim();
+      const count = await checkedGit(mirror, ['rev-list', '--count', `${commit}..${head}`]);
+      behind = Number.parseInt(count.trim(), 10);
     }
     return {
       parents: parents.split(' ').filter(Boolean),
@@ -284,7 +296,9 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
     const done = writing.then(() => {
       entry.id = `cv${load().length + 1}`;
       mkdirSync(dir, { recursive: true });
-      appendFileSync(file, `${JSON.stringify(entry)}\n`, 'utf8');
+      // Keep a torn last line separate from the next complete record.
+      appendFileSync(file, `${needsNewline ? '\n' : ''}${JSON.stringify(entry)}\n`, 'utf8');
+      needsNewline = false;
       load().push(entry);
     });
     writing = done.catch(() => undefined);
@@ -351,8 +365,16 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
     }
   };
 
+  // Only writers of sources.json queue here. A fetch can outlive another change.
+  let changing = Promise.resolve();
+  const changeSource = (change) => (...args) => {
+    const done = changing.then(() => change(...args));
+    changing = done.catch(() => undefined);
+    return done;
+  };
+
   // Connects a repository under a name: it is fetched once to check that it can be read.
-  const addSource = async (by, args) => {
+  const addSource = changeSource(async (by, args) => {
     const name = String(args.name ?? '').toLowerCase();
     if (!SOURCE_NAME.test(name)) {
       throw new LedgerError('INVALID_ARGUMENT', 'name the source: lowercase letters, digits, ".", "_", "-", at most 40');
@@ -387,10 +409,10 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
     await trace(source, by, `connected ${url} following ${source.ref}`);
     await anchor(source);
     return { added: name, url: source.url, ref: source.ref, head: (await inMirror(source, `refs/heads/${source.ref}`)).slice(0, 12) };
-  };
+  });
 
   // Removes a source from use; what was recorded for it stays readable.
-  const removeSource = async (name, by = {}) => {
+  const removeSource = changeSource(async (name, by = {}) => {
     const source = sourceFor(name, { forWriting: true });
     source.removed_at = now().toISOString();
     saveSources();
@@ -398,7 +420,7 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
     await quiet(source.name);
     rmSync(mirrorOf(source), { recursive: true, force: true });
     return { removed: source.name };
-  };
+  });
 
   // The source a project must take its compute code from, when one is required for it.
   function requiredFor(scope) {
@@ -420,7 +442,7 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
   // The operator configures a source: its address, branch, note, whether compute code for
   // all or the listed projects comes from it only, after how many idle days pins count as
   // old, and from what size machines may delete. Each change is written down.
-  const configure = async (name, args, by = {}) => {
+  const configure = changeSource(async (name, args, by = {}) => {
     const source = sourceFor(name, { forWriting: true });
     const next = { ...source };
     const changes = [];
@@ -483,16 +505,37 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
     if (changes.length === 0) {
       return { ...sourceRow(source), changed: [] };
     }
-    if (next.url !== source.url || next.ref !== source.ref) {
-      // A new address or branch is read before it is taken; the old mirror goes with it.
-      await settle(next, next.ref);
+    if (next.url === source.url && next.ref !== source.ref) {
+      // A branch change must keep commits anchored only in the current mirror.
+      if (await resolve(source, `refs/heads/${next.ref}`, { fresh: true }) === undefined) {
+        throw new LedgerError('UNKNOWN_REF', `the repository has no branch ${next.ref}`, 404);
+      }
     }
-    Object.assign(source, next, { changed_at: now().toISOString() });
-    saveSources();
+    const candidate = next.url === source.url ? undefined : { ...next, name: `.next-${source.name}` };
+    try {
+      if (candidate) {
+        // Verify the new repository without changing the live mirror's origin.
+        await settle(candidate, next.ref);
+        await quiet(source.name);
+        rmSync(mirrorOf(source), { recursive: true, force: true });
+        fetchedAt.delete(source.name);
+      }
+      Object.assign(source, next, { changed_at: now().toISOString() });
+      saveSources();
+      // A restart before the rename simply fetches the new source on first use.
+      if (candidate) renameSync(mirrorOf(candidate), mirrorOf(source));
+    } finally {
+      if (candidate) {
+        rmSync(mirrorOf(candidate), { recursive: true, force: true });
+        fetchedAt.delete(candidate.name);
+        tidiedAt.delete(candidate.name);
+        failing.delete(candidate.name);
+      }
+    }
     await trace(source, by, changes.join('; '));
     await anchor(source);
     return { ...sourceRow(source), changed: changes };
-  };
+  });
 
   // The current pin of each project of a source.
   const pinsOf = (source) => {
@@ -655,8 +698,9 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
       subject: known.subject,
       on_ref: known.on_ref,
     };
+    // A failed keep must leave nothing in the ledger for a retry to duplicate.
+    await checkedGit(mirrorOf(source), ['update-ref', `refs/acm/keep/${full}`, full]);
     await append(entry);
-    await git(['update-ref', `refs/acm/keep/${full}`, full], { cwd: mirrorOf(source) });
     return {
       recorded: entry.id,
       source: source.name,

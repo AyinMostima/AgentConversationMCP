@@ -174,12 +174,13 @@ export function dispatchRoutes(env = process.env) {
       }
     };
     if (process.platform === 'win32' && cursorFolder() !== undefined) {
-      const chats = join(env.CURSOR_CONFIG_DIR && env.CURSOR_CONFIG_DIR !== '' ? env.CURSOR_CONFIG_DIR : join(env.USERPROFILE ?? homedir(), '.cursor'), 'chats');
+      const usual = join(env.USERPROFILE ?? homedir(), '.cursor');
       // Only a conversation the command line itself keeps (chats/<workspace>/<id>). Asked to
       // resume one it does not know, it starts an empty one under that id and runs the turn
       // there, so a conversation of the desktop app must never be "continued" this way.
-      const kept = (id) => {
+      const kept = (id, home) => {
         try {
+          const chats = join(home || usual, 'chats');
           return typeof id === 'string' && /^[0-9a-f-]{8,64}$/i.test(id) && readdirSync(chats).some((workspace) => existsSync(join(chats, workspace, id)));
         } catch {
           return false;
@@ -193,7 +194,7 @@ export function dispatchRoutes(env = process.env) {
           long: true,
           command: (job) => {
             const folder = cursorFolder();
-            return folder !== undefined && kept(job.client_session)
+            return folder !== undefined && kept(job.client_session, job.home)
               ? // SHELL and MSYSTEM are left out: with those set (a service that was started from
                 // Git Bash) the command line runs none of its hooks, and the window would never
                 // come to rest. Verified with cursor-agent 2026.11.22.
@@ -277,7 +278,7 @@ const OUT_OF_QUOTA = /usage_limit_exceeded|hit your usage limit|RESOURCE_EXHAUST
  * usage_limit_exceeded and no turn that ended well after it means it has, until
  * the time it named. Returns {until, detail} or undefined.
  */
-export function codexQuota(home = homedir(), now = new Date()) {
+export function codexQuota(home = homedir(), now = new Date(), previous) {
   const root = join(home, '.codex', 'sessions');
   const files = [];
   for (let back = 0; back < 14; back += 1) {
@@ -325,8 +326,15 @@ export function codexQuota(home = homedir(), now = new Date()) {
         continue;
       }
       const error = record.payload?.error;
-      latest = { at, exhausted: error?.codex_error_info === 'usage_limit_exceeded' || OUT_OF_QUOTA.test(error?.message ?? ''), message: error?.message ?? '' };
+      const exhausted = error?.codex_error_info === 'usage_limit_exceeded' || OUT_OF_QUOTA.test(error?.message ?? '');
+      if (!error || exhausted) {
+        latest = { at, exhausted, message: error?.message ?? '' };
+      }
     }
+  }
+  // Missing or older records cannot undo a limit reported by the command.
+  if (previous && Date.parse(previous.until) > now && (!latest || latest.at <= Date.parse(previous.at))) {
+    return previous;
   }
   if (latest === undefined || !latest.exhausted) {
     return undefined;
@@ -400,7 +408,8 @@ function run({ file, args, env }, cwd, { long, graceMs, started, ended }) {
     let child;
     try {
       child = spawn(file, args, {
-        cwd: cwd !== null && cwd !== undefined && existsSync(cwd) ? cwd : undefined,
+        // Work is done in its own folder or not at all. Handing a message over needs none.
+        cwd: cwd && (long || existsSync(cwd)) ? cwd : undefined,
         // Forward active user proxy settings so dispatched vendor CLIs can reach their APIs.
         env: { ...process.env, ...currentCommandProxy(), ...(env ?? {}) },
         windowsHide: true,
@@ -465,6 +474,7 @@ function agyAtWork() {
 
 export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 5000, graceMs = GRACE_MS, say, routes = dispatchRoutes(), commandLineAtWork = agyAtWork, checkCodexQuota = process.env.ACM_DISPATCH_BUILTIN !== 'off' }) {
   let busy = false;
+  let stopped = false;
   let lastProblem = '';
   // Windows whose command-line turn is still running: nothing more is started for them
   // meanwhile. With the delivery it belongs to and how to end it.
@@ -510,6 +520,13 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
   };
 
   async function local(path, body) {
+    // The core measures these fields in UTF-8 bytes.
+    if (body?.detail) {
+      const bytes = path.endsWith('/limit') ? 400 : 500;
+      if (Buffer.byteLength(body.detail) > bytes) {
+        body.detail = Buffer.from(body.detail).subarray(0, bytes).toString('utf8').replace(/\uFFFD$/, '');
+      }
+    }
     const response = await fetch(`${coreUrl}${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
@@ -523,7 +540,12 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
   }
 
   /** Tries the client's routes in order; resolves to what is reported for the job. */
-  async function deliver(job) {
+  async function deliver(job, exhausted) {
+    const account = `${job.client}/${job.account ?? 'default'}`;
+    const variable = { codex: 'CODEX_HOME', claude: 'CLAUDE_CONFIG_DIR', 'grok-build': 'GROK_HOME', cursor: 'CURSOR_CONFIG_DIR' }[job.client];
+    if (variable && job.account && !job.home) {
+      return { ok: false, postponed: true, detail: 'the account folder is not known yet' };
+    }
     const attempt = Number.isInteger(job.attempt) ? job.attempt : 0;
     let outcome = { ok: false, detail: attempt > 0 ? 'the application did not start this conversation; the message is in its queue and is taken up when the conversation is opened there' : 'no command applies to this conversation' };
     // Whether the client said this conversation does not exist: then only a route meant for that is left.
@@ -555,16 +577,20 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
         }
         lastRun.set(route.name, Date.now());
       }
+      // The claim or the spacing delay may have outlived the dispatcher.
+      if (stopped || exhausted.has(account)) {
+        if (route.standIn) standingIn.delete(job.client);
+        return { ok: false, postponed: true, detail: stopped ? 'the service is stopping' : 'this account has used up its quota' };
+      }
       // Whether the turn was already reported as under way when it ends.
       let handedOver = false;
       const turn = route.long ? { delivery: job.delivery_id, kill: undefined, name: route.name, window: job.window } : undefined;
       if (turn !== undefined) {
         running.set(job.window_id, turn);
       }
-      // A conversation under another account: its application is pointed at that account's folder.
-      const variable = { codex: 'CODEX_HOME', claude: 'CLAUDE_CONFIG_DIR', 'grok-build': 'GROK_HOME', cursor: 'CURSOR_CONFIG_DIR' }[job.client];
-      if (typeof job.home === 'string' && job.home !== '' && variable !== undefined) {
-        command.env = { ...(command.env ?? {}), [variable]: job.home };
+      // A default window must not inherit the gateway's own instance folder.
+      if (variable !== undefined) {
+        command.env = { ...(command.env ?? {}), [variable]: job.home || undefined };
       }
       const result = await run(command, job.cwd, {
         long: route.long,
@@ -598,8 +624,8 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
             });
           }
           // A turn that ended because the client's quota is used up: nothing more is started for that client.
-          if (failure !== undefined) {
-            noteQuota(job.client, output, job.account ?? undefined);
+          if (failure !== undefined && noteQuota(job.client, output, job.account ?? undefined)) {
+            exhausted.add(account);
           }
           if (route.long && failure !== undefined) {
             say(`${route.name} for window ${job.window} ended with ${failure}`);
@@ -613,7 +639,7 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
       handedOver = result.ok;
       // A quick command only hands the message over: the window still has to show that a turn started.
       outcome = { ...result, route: route.name, stand_in: result.ok && route.standIn === true, expects_turn: result.ok && !route.long, confirm_seconds: route.patience };
-      if (!result.ok && noteQuota(job.client, result.detail, job.account ?? undefined)) {
+      if (!result.ok && exhausted.has(account)) {
         // Another route of the same client runs on the same quota.
         outcome.quota = true;
         break;
@@ -631,14 +657,15 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
     return outcome;
   }
 
-  // Which accounts were last reported out of quota (client, or client/account -> until), and when Codex's record was last read.
+  // Which accounts were last reported out of quota (client, or client/account -> limit), and when Codex's record was last read.
   // `pool` names the account when it is not the client's usual one: each has a quota of its own.
   const reportedLimits = new Map();
   let quotaCheckedAt = 0;
   const reportLimit = async (client, limit, pool) => {
     const until = limit?.until;
     const key = pool === undefined ? client : `${client}/${pool}`;
-    if (reportedLimits.get(key) === until) {
+    if (reportedLimits.get(key)?.until === until) {
+      if (limit && Date.parse(limit.at) > Date.parse(reportedLimits.get(key).at)) reportedLimits.set(key, limit);
       return;
     }
     await local('/api/v1/delivery/limit', until === undefined ? { client, pool } : { client, pool, until, detail: limit.detail, ...(limit.at ? { at: limit.at } : {}) });
@@ -646,14 +673,14 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
       reportedLimits.delete(key);
       say(`${key} has quota again`);
     } else {
-      reportedLimits.set(key, until);
+      reportedLimits.set(key, limit);
       say(`${key} has used up its quota until ${until}: nothing is started for it before then`);
     }
   };
   // Record vendor quota exhaustion reported by a client command.
   const noteQuota = (client, text, pool) => {
     if (OUT_OF_QUOTA.test(text ?? '')) {
-      void reportLimit(client, { until: retryTime(text).toISOString(), detail: String(text).replace(/\s+/g, ' ').slice(-300) }, pool).catch((error) => {
+      void reportLimit(client, { at: new Date().toISOString(), until: retryTime(text).toISOString(), detail: String(text).replace(/\s+/g, ' ').slice(-300) }, pool).catch((error) => {
         say(`failed to record quota limit for ${client}: ${error.message}`);
       });
       return true;
@@ -670,7 +697,7 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
       // Codex says in its own record of turns when its quota is used up; read once a minute.
       if (routes.codex !== undefined && checkCodexQuota && Date.now() - quotaCheckedAt > 60_000) {
         quotaCheckedAt = Date.now();
-        await reportLimit('codex', codexQuota());
+        await reportLimit('codex', codexQuota(homedir(), new Date(), reportedLimits.get('codex')));
       }
       // Naming the clients also tells the console which ones can be started from here.
       // Nothing is started for Antigravity while its command line is at work, be it a stand-in of ours or not.
@@ -679,8 +706,9 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
         held.add('antigravity');
       }
       const { jobs } = await local('/api/v1/delivery/claim', { clients: Object.keys(routes), busy: [...running.keys()], busy_clients: [...held] });
+      const exhausted = new Set();
       for (const job of jobs) {
-        const { route, ...outcome } = await deliver(job);
+        const { route, ...outcome } = await deliver(job, exhausted);
         await local('/api/v1/delivery/report', { delivery_id: job.delivery_id, ...outcome, detail: outcome.ok && route !== undefined ? `${route}${outcome.detail ? `: ${outcome.detail}` : ''}`.slice(0, 480) : outcome.detail });
         say(`urgent delivery to window ${job.window} of ${job.session_id} (${job.client}): ${outcome.ok ? `handed over by ${route}` : outcome.detail}`);
       }
@@ -700,6 +728,7 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
   // Stopping: a turn that is still running ends with this service. That is said, so
   // that the window is started again by the service that comes next.
   return async () => {
+    stopped = true;
     clearInterval(timer);
     const open = [...running.values()];
     running.clear();

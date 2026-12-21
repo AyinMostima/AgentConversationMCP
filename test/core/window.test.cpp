@@ -128,6 +128,38 @@ TEST_CASE("each conversation of an application is a window with a name", "[windo
     REQUIRE(f.windows.lookup(f.codex.project_id, {"hy"}).size() == 1);
 }
 
+TEST_CASE("a returning window cannot take messages for a reused name", "[window][identity]") {
+    Fixture f;
+    const auto first = f.open(f.codex, "codex", "first");
+    f.windows.rename(f.codex, first, {{"name", "review"}});
+    f.pass(acm::Windows::kLiveSeconds + 1);
+    const auto second = f.open(f.claude, "claude", "second");
+    f.windows.rename(f.claude, second, {{"name", "Review"}});
+    REQUIRE(f.windows.lookup(f.codex.project_id, {"review"}).at(0).window_id == second.window_id);
+    f.pass(1);
+    f.hook(f.codex, "codex", "first", "prompt");
+    REQUIRE(error_code([&] { f.windows.lookup(f.codex.project_id, {"Review"}); }) == "NAME_TAKEN");
+    REQUIRE(f.windows.lookup(f.codex.project_id, {second.window_id}).at(0).window_id == second.window_id);
+    f.windows.rename(f.codex, first, {{"name", "first-review"}});
+    REQUIRE(f.windows.lookup(f.codex.project_id, {"review"}).at(0).window_id == second.window_id);
+}
+
+TEST_CASE("model names end at a complete UTF-8 character", "[window][model]") {
+    Fixture f;
+    const auto window = f.open(f.codex, "codex", "model-thread");
+    f.say(f.codex, &window, "before the model was known");
+    const std::string prefix(79, 'x');
+    const std::string character = "\xE4\xB8\xAD";
+    f.windows.note_model(f.codex, &window, prefix + character);
+    REQUIRE(f.windows.model_of(f.codex, &window) == prefix);
+    const json history = f.messages.read_all(f.lobby, json::object());
+    REQUIRE(history.at("messages").at(0).at("sender").at("model") == prefix);
+    REQUIRE_NOTHROW(history.dump());
+    const std::string exact = std::string(77, 'x') + character;
+    f.windows.note_model(f.codex, &window, exact);
+    REQUIRE(f.windows.model_of(f.codex, &window) == exact);
+}
+
 TEST_CASE("a client that does not say which conversation is calling", "[window][identity]") {
     Fixture f;
     // Nothing is known: no window is assumed.
@@ -140,6 +172,19 @@ TEST_CASE("a client that does not say which conversation is calling", "[window][
     REQUIRE_FALSE(f.windows.resolve(f.codex, "antigravity", std::nullopt, std::nullopt).has_value());
     f.hook(f.codex, "antigravity", "conv-2", "stop");
     REQUIRE(f.windows.resolve(f.codex, "antigravity", std::nullopt, std::nullopt)->window_id == only);
+}
+
+TEST_CASE("removing a recipient cannot turn a window address into a broadcast", "[window][identity]") {
+    Fixture f;
+    const auto other = f.join("antigravity");
+    const auto target = f.open(f.codex, "codex", "thread-target");
+    f.hook(other, "antigravity", "other", "start");
+    f.say(f.claude, nullptr, "only for the target", true, {target});
+    f.identity.revoke_session(f.codex.session_id);
+    REQUIRE(error_code([&] { f.identity.remove_agent(f.codex.agent_id); }) == "AGENT_IN_USE");
+    REQUIRE(f.hook(other, "antigravity", "other", "prompt").at("count") == 0);
+    f.conversations.clear_messages(f.lobby, json::object());
+    REQUIRE(f.identity.remove_agent(f.codex.agent_id).at("removed") == true);
 }
 
 TEST_CASE("a message reaches the windows it is meant for", "[window][delivery]") {

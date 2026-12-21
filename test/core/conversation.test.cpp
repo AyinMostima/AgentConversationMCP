@@ -408,6 +408,25 @@ TEST_CASE("two linked sessions share one private direct conversation", "[convers
     REQUIRE(error_code([&] { f.conversations.direct(second, third.session_id); }) == "OPEN_MODE_OFF");
 }
 
+TEST_CASE("the link switch rolls back when the membership change fails", "[conversation][open-mode]") {
+    Fixture f;
+    const auto session = f.active_session("linked");
+    f.conversations.join_lobby(session);
+    const auto before = f.events.watermark();
+    f.database.script("CREATE TEMP TRIGGER interrupt_link BEFORE UPDATE OF removed_at ON conversation_members "
+                      "BEGIN SELECT RAISE(ABORT, 'interrupted'); END;");
+    REQUIRE_THROWS_AS(f.identity.set_linked(session.session_id, false), std::runtime_error);
+    REQUIRE(f.reload(session).linked);
+    REQUIRE(f.events.watermark() == before);
+    REQUIRE(f.conversations.list_for_session(session).size() == 1);
+
+    f.database.script("DROP TRIGGER interrupt_link");
+    f.identity.set_linked(session.session_id, false);
+    REQUIRE(f.conversations.list_for_session(f.reload(session)).empty());
+    f.identity.set_linked(session.session_id, true);
+    REQUIRE(f.conversations.list_for_session(f.reload(session)).size() == 1);
+}
+
 TEST_CASE("unlinking a session takes it out of the lobby and direct conversations only", "[conversation][open-mode]") {
     Fixture f;
     const auto first = f.active_session("first");
@@ -617,6 +636,88 @@ struct Tidy {
 };
 
 }  // namespace
+
+TEST_CASE("a write-only member gets the member list without the digest", "[conversation][permissions]") {
+    Tidy f;
+    f.conversations.set_members(f.topic, {{"expected_version", 2},
+                                          {"members", {member(f.claude), member(f.codex, false, true)}}});
+    for (int i = 0; i < acm::Conversations::kDigestMinMessages; ++i) {
+        f.say(f.claude, f.topic, "note " + std::to_string(i));
+    }
+    f.conversations.compact(&f.claude, {{"conversation_id", f.topic}, {"summary", "for readers"}}, "claude");
+    REQUIRE(f.conversations.get_for_session(f.claude, f.topic).at("digest").at("text") == "for readers");
+    const json view = f.conversations.get_for_session(f.codex, f.topic);
+    REQUIRE(view.at("your_access").at("can_write") == true);
+    REQUIRE(view.at("members").size() == 2);
+    REQUIRE(view.at("digest").is_null());
+}
+
+TEST_CASE("a revoked topic member cannot receive new messages", "[conversation][permissions]") {
+    Tidy f;
+    const auto other = f.join("antigravity");
+    f.conversations.set_members(f.topic, {{"expected_version", 2},
+                                          {"members", {member(f.claude), member(f.codex), member(other)}}});
+    f.identity.revoke_session(f.codex.session_id);
+    REQUIRE(error_code([&] {
+                f.say(f.claude, f.topic, "private", {{"recipient_session_ids", {f.codex.session_id}}});
+            }) == "INVALID_RECIPIENT");
+    const json sent = f.say(f.claude, f.topic, "to all");
+    REQUIRE(sent.at("sequence") == 1);
+    REQUIRE(sent.at("recipients").size() == 1);
+    REQUIRE(sent.at("recipients").at(0).at("session_id") == other.session_id);
+}
+
+TEST_CASE("only current readers who can write are asked for a digest", "[conversation][compact]") {
+    Tidy f;
+    // Only the work since the last digest counts when the next writer is chosen.
+    for (int i = 0; i < acm::Conversations::kDigestMinMessages; ++i) {
+        f.say(f.codex, f.topic, "old note " + std::to_string(i));
+    }
+    f.conversations.compact(&f.codex, {{"conversation_id", f.topic}, {"summary", "first round"}}, "codex");
+    for (int i = 0; i < acm::Conversations::kDigestDueMessages; ++i) {
+        f.say(i <= acm::Conversations::kDigestDueMessages / 2 ? f.claude : f.codex, f.topic, "note " + std::to_string(i));
+    }
+    REQUIRE(f.conversations.digest_due(f.claude, f.topic, nullptr));
+    f.conversations.set_members(f.topic, {{"expected_version", 2},
+                                          {"members", {member(f.claude, true, false), member(f.codex)}}});
+    REQUIRE(f.conversations.digest_due(f.codex, f.topic, nullptr));
+    REQUIRE_FALSE(f.conversations.digest_due(f.claude, f.topic, nullptr));
+    f.conversations.set_members(f.topic, {{"expected_version", 3}, {"members", {member(f.codex)}}});
+    REQUIRE(f.conversations.digest_due(f.codex, f.topic, nullptr));
+    f.conversations.set_members(f.topic, {{"expected_version", 4}, {"members", {member(f.codex, false, true)}}});
+    const auto owed = f.conversations.digest_owed(f.topic);
+    REQUIRE(owed.has_value());
+    REQUIRE(owed->owners.empty());
+    REQUIRE_FALSE(f.delivery.hook(f.codex, {{"event", "prompt"}}).contains("digest_due"));
+}
+
+TEST_CASE("an empty conversation has no digest to rewrite", "[conversation][compact]") {
+    Tidy f;
+    REQUIRE(error_code([&] {
+                f.conversations.compact(&f.claude, {{"conversation_id", f.topic}, {"summary", "too early"}}, "claude");
+            }) == "DIGEST_NOT_NEEDED");
+    REQUIRE(f.conversations.digest(f.topic).is_null());
+    REQUIRE(f.conversations.digests(f.topic).empty());
+}
+
+TEST_CASE("compacting cannot settle another reader's hidden request", "[conversation][compact]") {
+    Tidy f;
+    const auto other = f.join("antigravity");
+    f.say(f.claude, f.lobby, "for everyone");
+    f.say(f.claude, f.lobby, "only for codex", {{"recipient_session_ids", {f.codex.session_id}}});
+    const json change = {{"conversation_id", f.lobby}, {"resolve", {1, 2}}};
+    REQUIRE(error_code([&] { f.conversations.compact(&other, change, "other"); }) == "NOT_FOUND");
+    REQUIRE(f.messages.pending_count(f.codex) == 2);
+    REQUIRE(f.conversations.compact(&f.codex, change, "codex").at("resolved_messages") == 2);
+    REQUIRE(f.messages.pending_count(f.codex) == 0);
+
+    f.conversations.set_members(f.topic, {{"expected_version", 2},
+                                         {"members", {member(f.claude), member(f.codex, false, true)}}});
+    f.say(f.claude, f.topic, "not for a write-only member");
+    REQUIRE(error_code([&] {
+                f.conversations.compact(&f.codex, {{"conversation_id", f.topic}, {"drop", {1}}}, "codex");
+            }) == "READ_DENIED");
+}
 
 TEST_CASE("the operator renames a task conversation and nothing else", "[conversation][tidy]") {
     Tidy f;

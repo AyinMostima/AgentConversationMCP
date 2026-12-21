@@ -62,6 +62,25 @@ test('any repository is connected under a name; its default branch is followed w
   assert.equal(done.source, 'tools');
 });
 
+test('concurrent connections retain both sources and refuse competing names and URLs', async () => {
+  const dataDir = mkdtempSync(join(root, 'data-'));
+  const book = fresh({ dataDir });
+  await Promise.all([
+    book.addSource(by, { name: 'core', url: dev }),
+    book.call(by, { action: 'add_source', name: 'tools', url: other }),
+  ]);
+  const reopened = codeVersions({ dataDir, allowLocal: true });
+  assert.deepEqual(reopened.sources().sources.map((source) => source.name).sort(), ['core', 'tools']);
+  assert.equal(reopened.list({ kind: 'source' }).total, 2);
+  for (const rival of [{ name: 'core', url: other }, { name: 'second', url: dev }]) {
+    const race = fresh();
+    const results = await Promise.allSettled([race.addSource(by, { name: 'core', url: dev }), race.addSource(by, rival)]);
+    assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+    assert.equal(results.find((result) => result.status === 'rejected').reason.code, 'SOURCE_EXISTS');
+    assert.equal(race.list({ kind: 'source' }).total, 1);
+  }
+});
+
 test('only clean https addresses are connected outside tests', async () => {
   const book = codeVersions({ dataDir: mkdtempSync(join(root, 'data-')), git: async () => ({ code: 0, stdout: '', stderr: '' }) });
   for (const url of [dev, 'http://github.com/a/b.git', 'https://user:secret@github.com/a/b.git', 'https://github.com/a/b.git?token=x', 'https://github.com/a']) {
@@ -81,6 +100,34 @@ test('a publish is recorded with its facts from the repository', async () => {
   assert.equal(line.subject, 'Add two');
   assert.equal(line.by.window, 'worker-a');
   assert.match(line.tree, /^[0-9a-f]{40}$/);
+});
+
+const failMirrorCommand = (command) => async (args, { cwd }) => {
+  if (args[0] === command && !args.includes('--verify')) {
+    return { code: 128, stdout: '', stderr: 'mirror operation failed' };
+  }
+  return { code: 0, stdout: execFileSync('git', args, { cwd, encoding: 'utf8' }), stderr: '' };
+};
+
+test('a failed keep ref leaves no record and a retry records the commit once', async () => {
+  const dataDir = mkdtempSync(join(root, 'data-'));
+  const book = await connected({ dataDir, git: failMirrorCommand('update-ref') });
+  const run = { kind: 'run', scope: 'paper', run_id: 'r1', commit: commits.two };
+  await assert.rejects(book.call(by, run), (error) => error instanceof LedgerError && /update-ref/.test(error.message));
+  assert.equal(book.sources().sources[0].records, 0);
+  const reopened = codeVersions({ dataDir, allowLocal: true });
+  assert.equal((await reopened.call(by, run)).recorded, 'cv2');
+  assert.equal(reopened.list({ kind: 'run' }).total, 1);
+  assert.equal(sh(join(dataDir, 'code', 'mirrors', 'core.git'), 'rev-parse', `refs/acm/keep/${commits.two}`), commits.two);
+});
+
+test('a failed commit query cannot leave incomplete facts in the ledger', async () => {
+  for (const command of ['show', 'branch', 'rev-parse', 'rev-list']) {
+    const book = await connected({ git: failMirrorCommand(command) });
+    await assert.rejects(book.call(by, { kind: 'pin', scope: 'paper', commit: commits.two }),
+      (error) => error instanceof LedgerError && error.message.includes(command), command);
+    assert.equal(book.sources().sources[0].records, 0);
+  }
 });
 
 test('a commit not on the source, an abbreviated one, or one without scope or run_id is refused', async () => {
@@ -158,6 +205,19 @@ test('a repository that cannot be reached refuses after retrying, and a torn lin
   assert.equal(codeVersions({ dataDir }).list({}).total, 1);
 });
 
+test('the first write after a torn line survives another restart', async () => {
+  const dataDir = mkdtempSync(join(root, 'data-'));
+  const book = await connected({ dataDir });
+  writeFileSync(book.file, '{"id":"cv2","at":', { flag: 'a' });
+  const recovered = codeVersions({ dataDir, allowLocal: true });
+  const saved = await recovered.record(by, { kind: 'pin', scope: 'paper', commit: commits.two });
+  assert.equal(saved.recorded, 'cv2');
+  const reopened = codeVersions({ dataDir, allowLocal: true });
+  assert.equal(reopened.list({ kind: 'pin' }).total, 1);
+  assert.equal((await reopened.resolveRun({ scope: 'paper' })).commit, commits.two);
+  assert.equal((await reopened.record(by, { kind: 'publish', commit: commits.three })).recorded, 'cv3');
+});
+
 test('a source required for projects is the only one their runs may use', async () => {
   const book = await connected();
   await book.call(by, { action: 'add_source', name: 'tools', url: other });
@@ -174,6 +234,18 @@ test('a source required for projects is the only one their runs may use', async 
   // A refused change leaves the source as it was.
   assert.equal(book.sources().sources.find((source) => source.name === 'tools').required, undefined);
   await assert.rejects(book.configure('core', { stale_days: 0 }), (error) => error.code === 'INVALID_ARGUMENT');
+});
+
+test('a refused URL change leaves the old mirror in use even after a restart', async () => {
+  const dataDir = mkdtempSync(join(root, 'data-'));
+  const book = await connected({ dataDir });
+  await assert.rejects(book.configure('core', { url: other }), (error) => error.code === 'UNKNOWN_REF');
+  assert.equal(book.sources().sources[0].url, dev);
+  await assert.rejects(book.record(by, { kind: 'publish', commit: commits.other }), (error) => error.code === 'NOT_ON_REPOSITORY');
+  const reopened = codeVersions({ dataDir, allowLocal: true });
+  assert.equal((await reopened.resolveRun({})).commit, commits.three);
+  await reopened.configure('core', { url: other, ref: 'main' });
+  assert.equal((await reopened.resolveRun({})).commit, commits.other);
 });
 
 test('a source is configured in place, and every change leaves a trace', async () => {
@@ -326,4 +398,6 @@ test('a recorded commit stays readable after its branch is deleted upstream', as
   assert.equal(seen.subject, 'Short-lived work');
   assert.deepEqual(seen.refs, []);
   assert.equal(report.commits_kept, 1);
+  await book.configure('core', { ref: 'side' });
+  assert.equal((await book.get({ commit: lost })).subject, 'Short-lived work');
 });

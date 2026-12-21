@@ -1,0 +1,19 @@
+// What the Cloud page and the settings of the supercomputer have in common.
+import type { HpcState } from './api';
+import { useConsole } from './App';
+import type { CloudTone } from './CloudParts';
+
+export const yuan = (value: number) => `¥${value.toFixed(2)}`;
+export const LOGIN_TONE: Record<string, CloudTone> = { ok: 'ok', unchecked: 'muted', logging_in: 'muted', waiting: 'warn', no_session: 'warn', no_tabby: 'warn', unreachable: 'warn' };
+/** Under way: the page looks again every few seconds. */
+export const UNDER_WAY = new Set(['logging_in', 'waiting']);
+export const HELD = new Set(['denied', 'confirm', 'host_key', 'key_permissions', 'key_unreadable', 'expired']);
+
+/** Runs a call whose answer is the new state, and shows it. */
+export function useChange(onState: (next: HpcState) => void) {
+  const { run } = useConsole();
+  return (work: () => Promise<HpcState>, success?: string) => run(work, success).then((next) => {
+    if (next !== undefined) onState(next);
+    return next;
+  });
+}

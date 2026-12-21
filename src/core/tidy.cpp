@@ -31,7 +31,7 @@ const std::string kPersonal =
 // its own session has no receipt to go by: there the named window's place says it.
 std::string still_owed(const std::string& since) {
     return "(m.created_at >= " + since +
-           " AND m.kind IN ('message', 'handoff', 'decision') AND " + kPersonal +
+           " AND " + kPersonal +
            " AND NOT EXISTS (SELECT 1 FROM message_answers w WHERE w.message_id = m.message_id AND w.kind = 'withdrawn') "
            " AND (EXISTS (SELECT 1 FROM message_windows t JOIN windows tw ON tw.window_id = t.window_id "
            "       WHERE t.message_id = m.message_id AND tw.off_at IS NULL AND tw.session_id = COALESCE(m.sender_session_id, '') "
@@ -46,7 +46,8 @@ std::string still_owed(const std::string& since) {
            "  AND NOT EXISTS (SELECT 1 FROM message_answers a WHERE a.message_id = m.message_id "
            "                  AND (a.session_id = r.session_id OR a.kind = 'withdrawn')) "
            "  AND (r.status = 'available' "
-           "       OR (rs.result_required_since IS NOT NULL AND m.created_at >= rs.result_required_since)))))";
+           "       OR (m.kind IN ('message', 'handoff', 'decision') AND rs.result_required_since IS NOT NULL "
+           "           AND m.created_at >= rs.result_required_since)))))";
 }
 
 json parsed_or_text(const std::optional<std::string>& text) {
@@ -164,6 +165,24 @@ json Tidy::view() {
 }
 
 json Tidy::run(bool force, bool continuing) {
+    // A crash leaves the batch marker but rolls back the deletion of its messages.
+    if (const auto pending = text_setting(database_, "tidy_pending")) {
+        if (std::filesystem::exists(archive_dir_)) {
+            // Keep interrupted files outside the conversations' archives.
+            const auto partial = archive_dir_ / ".interrupted";
+            std::filesystem::create_directories(partial);
+            for (const auto& folder : std::filesystem::directory_iterator(archive_dir_)) {
+                if (!folder.is_directory() || folder.path() == partial) {
+                    continue;
+                }
+                const auto path = folder.path() / (*pending + ".jsonl");
+                if (std::filesystem::is_regular_file(path)) {
+                    std::filesystem::rename(path, partial / (*pending + "-" + random_hex(8) + ".part"));
+                }
+            }
+        }
+        erase_setting(database_, "tidy_pending");
+    }
     const std::int64_t span = days();
     const auto moment = clock_();
     if (span <= 0) {
@@ -199,13 +218,16 @@ json Tidy::run(bool force, bool continuing) {
     const std::string run_id = next ? previous.at("run").get<std::string>() : compact_time(at) + "-" + random_hex(3);
     const std::int64_t batch = next ? previous.value("batches", std::int64_t{1}) + 1 : 1;
     const auto earlier = [&](const char* field) { return next ? previous.value(field, std::int64_t{0}) : std::int64_t{0}; };
+    const std::string stamp = std::format("{}-{}", run_id, batch);
+    // Save this before writing any files. Only the batch commit clears it.
+    store_text_setting(database_, "tidy_pending", stamp);
     std::vector<std::filesystem::path> written;
     try {
         return database_.transaction([&] {
             // First what is put away (by when it was last written to), then what is archived.
             const std::int64_t put = next ? 0 : put_away(span);
             bool more = false;
-            const std::int64_t archived = archive_messages(span, std::format("{}-{}", run_id, batch), written, more);
+            const std::int64_t archived = archive_messages(span, stamp, written, more);
             const std::int64_t pruned = next ? 0 : prune_records();
             json last = {{"at", at},
                          {"run", run_id},
@@ -217,6 +239,7 @@ json Tidy::run(bool force, bool continuing) {
                 last["more"] = true;
             }
             // Committed with the batch: what is left is taken up from here.
+            erase_setting(database_, "tidy_pending");
             store_text_setting(database_, "tidy_last", last.dump());
             store_text_setting(database_, "tidy_last_at", at);
             if (force || archived + put + pruned > 0) {

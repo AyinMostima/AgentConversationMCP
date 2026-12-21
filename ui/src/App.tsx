@@ -8,9 +8,10 @@ import { EventsView } from './Events';
 import { ManageView } from './Manage';
 import { OverviewView } from './Overview';
 import { RunningView } from './Running';
-import { SettingsView } from './Settings';
+import { SettingsView, type SettingsTab } from './Settings';
 import { CloudView } from './Cloud';
 import { ActionButton, AvatarContext, Icon, Pill } from './format';
+import { Guard } from './Guard';
 import { useI18n, type Messages } from './i18n';
 import { WorkspaceView } from './Workspace';
 
@@ -42,6 +43,8 @@ interface ConsoleState {
   notify: (tone: Toast['tone'], text: string) => void;
   /** Runs an operator action, refreshes the snapshot, and reports the result. */
   run: <T>(action: () => Promise<T>, success?: string) => Promise<T | undefined>;
+  /** Goes to the settings, to one of their tabs and there to one of its groups. */
+  openSettings: (tab: SettingsTab, at?: string) => void;
   /** Opens the service restart confirmation dialog. */
   requestRestart: () => void;
   /** Goes on with another login of the account (after its password was changed). */
@@ -311,6 +314,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
   const [connection, setConnection] = useState<Connection>('connecting');
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [view, setView] = useState<View>('workspace');
+  const [settingsTab, setSettingsTab] = useState<{ tab: SettingsTab; at: string | null }>({ tab: 'general', at: null });
   const toastId = useRef(0);
   const refreshTimer = useRef<number | undefined>(undefined);
   const [confirmRestart, setConfirmRestart] = useState(false);
@@ -498,7 +502,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
     data.sessions.filter((session) => session.status === 'requested').length +
     data.proposals.filter((proposal) => proposal.status === 'pending').length +
     data.bot_requests.filter((entry) => entry.status === 'held').length;
-  const state: ConsoleState = { api, data, events, connection, refresh, notify, run, requestRestart: () => setConfirmRestart(true), adoptLogin: onLogin };
+  const state: ConsoleState = { api, data, events, connection, refresh, notify, run, openSettings: (tab, at) => { setSettingsTab({ tab, at: at ?? null }); setView('settings'); }, requestRestart: () => setConfirmRestart(true), adoptLogin: onLogin };
   const tabs: { id: View; label: string; icon: string; badge?: number }[] = [
     { id: 'workspace', label: t.nav.workspace, icon: 'chat' },
     { id: 'overview', label: t.nav.overview, icon: 'chart' },
@@ -566,14 +570,16 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
                 <Icon name="clock" /> {t.console.reconnectBanner}
               </div>
             )}
-            {view === 'workspace' && <WorkspaceView onOpenAgents={() => setView('agents')} />}
-            {view === 'overview' && <OverviewView />}
-            {view === 'running' && <RunningView />}
-            {(view === 'cloud' || view === 'thunder') && <CloudView />}
-            {view === 'manage' && <ManageView />}
-            {view === 'agents' && <AgentsView />}
-            {view === 'events' && <EventsView />}
-            {view === 'settings' && <SettingsView />}
+            <Guard key={view}>
+              {view === 'workspace' && <WorkspaceView onOpenAgents={() => setView('agents')} />}
+              {view === 'overview' && <OverviewView />}
+              {view === 'running' && <RunningView />}
+              {(view === 'cloud' || view === 'thunder') && <CloudView />}
+              {view === 'manage' && <ManageView />}
+              {view === 'agents' && <AgentsView />}
+              {view === 'events' && <EventsView />}
+              {view === 'settings' && <SettingsView {...settingsTab} onTab={(tab) => setSettingsTab({ tab, at: null })} />}
+            </Guard>
           </div>
         </div>
         {confirmRestart && (

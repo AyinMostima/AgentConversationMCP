@@ -199,11 +199,12 @@ describe('what runs on this computer', { concurrency: false, skip: process.platf
     assert.match(named, /Start the next codex task under account "[^"]+"\.|No codex account takes a task now/);
     assert.ok(!/Start no further/.test(named), named);
     assert.ok(Buffer.byteLength(named) < 1500, `the warning is ${Buffer.byteLength(named)} bytes`);
-    // No limit at all: nothing is over, nothing is said.
+    // No limit at all: nothing is over, and no limit warning is shown (unrelated host pile-up warnings may still appear).
     await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 0, parallel_limit_total: 0 });
     const free = await call('claude', 'running_load');
     assert.deepEqual([free.over_limit, free.tasks.limit, free.tasks.room, free.per_account_limit], [false, null, null, null]);
-    assert.equal((await call('claude', 'check_in')).load_warning, null);
+    const freeWarning = (await call('claude', 'check_in')).load_warning;
+    assert.ok(freeWarning === null || /tasks pile up under account/.test(freeWarning), String(freeWarning));
     await assert.rejects(service.admin('PUT', '/api/v1/settings', { parallel_limit_total: -1 }), { code: 'INVALID_ARGUMENT' });
     await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
   });

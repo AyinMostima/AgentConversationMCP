@@ -230,7 +230,9 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
   function save() {
     try {
       mkdirSync(dataDir, { recursive: true });
-      writeFileSync(jobsFile, `${JSON.stringify([...jobs.values()].filter(active), null, 1)}\n`);
+      const saved = [...jobs.values()].filter(active);
+      if (reauthUntil > Date.now()) saved.push({ kind: 'reauth_pause', until: reauthUntil });
+      writeFileSync(jobsFile, `${JSON.stringify(saved, null, 1)}\n`);
     } catch {
       // Kept in memory all the same; only a restart would lose it.
     }
@@ -241,7 +243,11 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
         return;
       }
       for (const job of JSON.parse(readFileSync(jobsFile, 'utf8'))) {
-        if (typeof job?.id === 'string' && (job.kind === 'grab' || job.kind === 'keep_alive') && active(job) && job.until > Date.now()) {
+        if (job?.kind === 'reauth_pause' && job.until > Date.now()) reauthUntil = job.until;
+        if (typeof job?.id === 'string' && job.kind === 'auth' && active(job)) {
+          jobs.set(job.id, job);
+        }
+        if (typeof job?.id === 'string' && (job.kind === 'grab' || job.kind === 'keep_alive') && active(job) && (job.until > Date.now() || job.start)) {
           jobs.set(job.id, { ...job, state: 'waiting', next_at: Date.now() + 2000, resumed: true });
         }
       }
@@ -281,6 +287,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
     return [...jobs.values()].sort((one, other) => Number(active(other)) - Number(active(one)) || other.created_at - one.created_at).map(viewOf);
   }
   const note = (job, code, text) => {
+    if (job.state === 'stopped' && code !== 'stopped') return;
     job.last = { at: new Date().toISOString(), code: short(code, 60), ...(text ? { note: short(text, 200) } : {}) };
   };
 
@@ -304,6 +311,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
   }
 
   function end(job, state, text, urgent = true) {
+    if (!active(job) || stopped) return;
     job.state = state;
     job.ended_at = Date.now();
     delete job.next_at;
@@ -396,15 +404,44 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       }
       const answer = await target.call('get_operation', { id, wait: operationWait });
       if (!answer.ok) {
-        return { id, state: 'failed', error: answer.error };
+        return { id, state: job.start ? 'unconfirmed' : 'failed', error: answer.error };
       }
-      operation = answer.data?.operation ?? { id, state: 'failed', error: { code: 'no_answer', message: 'the app told nothing about the operation' } };
+      operation = answer.data?.operation ?? { id, state: job.start ? 'unconfirmed' : 'failed', error: { code: 'no_answer', message: 'the app told nothing about the operation' } };
     }
     return operation;
   }
 
+  // A failed poll says nothing about whether the start succeeded.
+  async function finishStart(target, job) {
+    const { id, hardware, account, until } = job.start;
+    const operation = await follow(target, id, job, until - Date.now());
+    if (job.state !== 'trying' || stopped) {
+      if (operation.state !== 'unconfirmed') delete job.start;
+      return true;
+    }
+    if (operation.state === 'unconfirmed') {
+      note(job, operation.error?.code, operation.error?.message);
+      // The app no longer knows the operation. Check the runtime list before retrying.
+      if (operation.error?.code === 'unknown_operation') delete job.start;
+      return true;
+    }
+    delete job.start;
+    if (operation.state === 'succeeded') {
+      const again = await target.call('list_runtimes');
+      const mine = again.ok && (again.data?.runtimes ?? []).find((runtime) => (runtime.id?.name === job.name || runtime.label === job.name)
+        && (!account || sameAccount(runtime.id?.account, account)));
+      got(job, mine || { hardware, id: { account, name: job.name } }, false);
+      return true;
+    }
+    if (operation.state === 'cancelled' || operation.state === 'left') return true;
+    note(job, operation.error?.code ?? operation.state, `${hardware}: ${operation.error?.message ?? `the start ended ${operation.state}`}`);
+    return operation.state === 'timeout';
+  }
+
   async function grabOnce(job) {
     const target = await theApp();
+    if (job.start && await finishStart(target, job)) return;
+    if (job.state !== 'trying' || stopped) return;
     if (Date.now() >= job.until) {
       await home(target, job);
       end(job, 'gave_up', `No ${job.hardware.join(' / ')} runtime could be had for "${job.name}" in the time given (${job.attempts} start(s) tried${job.last ? `, last answer: ${job.last.code}` : ''}). Nothing runs for it; ask again with colab_grab if it is still wanted.`);
@@ -434,18 +471,27 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
     }
     const runtimes = listed.data?.runtimes ?? [];
     // Also after a restart in the middle of a start: a runtime of that name is the one asked for.
-    const there = runtimes.find((runtime) => runtime.id?.name === job.name || runtime.label === job.name);
+    const there = runtimes.find((runtime) => (runtime.id?.name === job.name || runtime.label === job.name)
+      && (job.accounts.length === 0 || job.accounts.some((account) => sameAccount(runtime.id?.account, account) || sameAccount(runtime.account_email, account))));
     if (there !== undefined) {
       got(job, there, job.attempts === 0);
       return;
     }
     const saved = await target.call('list_accounts');
     let current = saved.ok ? saved.data?.active : undefined;
+    if (job.accounts.length > 0 && !current) {
+      // Without an active account we cannot tell whether a switch is needed.
+      note(job, saved.error?.code ?? 'no_account', saved.error?.message);
+      return;
+    }
     const known = saved.ok ? (saved.data?.accounts ?? []) : [];
     const idOf = (named) => known.find((entry) => sameAccount(entry.id, named) || sameAccount(entry.email, named))?.id ?? named;
-    job.home_account ??= current;
+    if (job.home_account === undefined && current !== undefined) {
+      job.home_account = current;
+      if (job.accounts.length > 0) save();
+    }
     for (const wanted of job.accounts.length > 0 ? job.accounts.map(idOf) : [current]) {
-      if (job.state !== 'trying') {
+      if (job.state !== 'trying' || stopped || Date.now() >= job.until) {
         return;
       }
       if (wanted !== undefined && current !== undefined && !sameAccount(wanted, current)) {
@@ -466,7 +512,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
         current = wanted;
       }
       for (const hardware of job.hardware) {
-        if (job.state !== 'trying') {
+        if (job.state !== 'trying' || stopped || Date.now() >= job.until) {
           return;
         }
         job.attempts += 1;
@@ -480,24 +526,17 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
           }
           continue;
         }
-        const operation = await follow(target, started.data?.operation?.id, job, START_FOLLOW_MS);
-        if (operation.state === 'succeeded') {
-          const again = await target.call('list_runtimes');
-          const mine = again.ok ? (again.data?.runtimes ?? []).find((runtime) => runtime.id?.name === job.name || runtime.label === job.name) : undefined;
-          got(job, mine ?? { hardware, id: { account: current, name: job.name } }, false);
-          return;
-        }
-        if (operation.state === 'cancelled' || operation.state === 'left') {
-          return;
-        }
-        note(job, operation.error?.code ?? operation.state, `${hardware}: ${operation.error?.message ?? `the start ended ${operation.state}`}`);
+        job.start = { id: started.data?.operation?.id, hardware, account: current, until: Math.min(job.until, Date.now() + START_FOLLOW_MS) };
+        save();
+        if (await finishStart(target, job)) return;
       }
     }
   }
 
   function got(job, runtime, wasThere) {
+    if (job.state !== 'trying' || stopped) return;
     job.got = { hardware: short(runtime.hardware ?? runtime.accelerator, 16), account: short(runtime.id?.account, 40), name: job.name, auto_stop_at: iso(runtime.auto_stop_at) };
-    const kept = job.keep_alive_hours > 0 ? startKeepAlive({ runtime: job.name, account: job.got.account || undefined, for_hours: job.keep_alive_hours }, job.owner, false) : undefined;
+    const kept = job.keep_alive_hours > 0 ? startKeepAlive({ runtime: job.name, for_hours: job.keep_alive_hours }, job.owner, runtime, false) : undefined;
     end(job, 'got', `${wasThere ? 'A runtime named' : 'Got a runtime:'} "${job.name}" ${wasThere ? 'already runs' : 'runs'} on ${job.got.hardware || 'the hardware asked for'}${job.got.auto_stop_at ? `, stopping by itself at ${job.got.auto_stop_at}` : ''}. It bills compute units from now until it is stopped (colab_call with tool "stop_runtime")${kept ? `; it is kept alive for ${job.keep_alive_hours} h (${kept.id})` : ''}. Run code on it with colab_call, tool "run_code".`);
   }
 
@@ -524,6 +563,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       status = await target.status();
     }
     const listed = await target.call('list_runtimes');
+    if (job.state !== 'trying' || stopped) return;
     if (!listed.ok) {
       note(job, listed.error.code, listed.error.message);
       if (FATAL.test(listed.error.code)) {
@@ -554,6 +594,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       const extended = await target.call('extend_auto_stop', { runtime: job.runtime, ...(account ? { account } : {}), yes: true });
       done.push(extended.ok ? 'auto-stop moved later' : `extend: ${extended.error.code}`);
     }
+    if (job.state !== 'trying' || stopped) return;
     if (job.ping) {
       if (runtime.on_active_account === false) {
         done.push('not on the active account: no code can be run on it');
@@ -615,7 +656,10 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       if (job.state !== 'trying') {
         return;
       }
-      const code = driveResult(ran.out) ?? (ran.timedOut ? 'TIMEOUT' : 'NO_RESULT');
+      let code = driveResult(ran.out) ?? (ran.timedOut ? 'TIMEOUT' : 'NO_RESULT');
+      if (code === 'SUCCESS' && (ran.timedOut || ran.code !== 0)) {
+        code = ran.timedOut ? 'TIMEOUT' : 'FAILED';
+      }
       note(job, code);
       if (code === 'SUCCESS') {
         end(job, 'got', `Drive sign-in for "${job.runtime}" went through. Press Enter in the drivemount that waits now (it gives up about 10 minutes after it asked); it is done once it prints "Mounted at". If it gave up or says mount failed, run drivemount again, press Enter at once, and call colab_auth again only if it asks for a sign-in.`);
@@ -641,17 +685,22 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       return;
     }
     const result = vmResult(ran.out);
-    note(job, result.code ?? (ran.timedOut ? 'TIMEOUT' : 'NO_RESULT'), result.why);
+    const completed = ran.code === 0 && !ran.timedOut;
+    const preview = job.mode === 'show' && (result.code === 'SUCCESS' || (result.shown.length > 0 && [null, 'SHOW', 'SHOWN'].includes(result.code)));
+    let code = result.code ?? 'NO_RESULT';
+    if (!completed) code = ran.timedOut ? 'TIMEOUT' : 'FAILED';
+    else if (!preview && code === 'SUCCESS' && !result.api) code = 'NO_API';
+    note(job, code, result.why);
     if (result.reauth) {
       needsUser(job, result.reauth);
-    } else if (job.mode === 'show') {
+    } else if (completed && preview) {
       end(job, 'got', `What an authorization of "${job.runtime}" would approve (nothing was approved): ${result.shown.join(' | ') || 'nothing was reported'}`, false);
-    } else if (result.code === 'SUCCESS' && result.api) {
+    } else if (code === 'SUCCESS') {
       end(job, 'got', job.mode === 'check'
         ? `The Drive API answers on "${job.runtime}".`
         : `"${job.runtime}" may call the Drive API now (DRIVE_API_OK). In code use google.auth.default() and do not set GOOGLE_APPLICATION_CREDENTIALS. The token lasts about an hour and has been renewed by itself so far (seen up to about 70 minutes): retry on 401 in long jobs, and colab_auth with mode "check" tells whether it still works.`);
     } else {
-      const why = result.code === null ? (ran.timedOut ? 'it took too long' : 'it reported no result') : `${result.code}${result.why ? ` ${result.why}` : ''}`;
+      const why = code === 'NO_RESULT' ? 'it reported no result' : code === 'TIMEOUT' ? 'it took too long' : `${code}${result.why ? ` ${result.why}` : ''}`;
       end(job, 'failed', `${job.mode === 'check' ? 'The Drive API does not answer' : 'Authorizing the Drive API did not go through'} on "${job.runtime}" (${why}). ${job.mode === 'check' ? 'Authorize it again with colab_auth kind "vm".' : 'Check that the runtime runs (colab_status), then try once more; if it fails again, ask the user.'}`);
     }
   }
@@ -659,6 +708,13 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
   function needsUser(job, how) {
     reauthUntil = Date.now() + REAUTH_PAUSE_MS;
     end(job, 'needs_user', `Google asks the user to confirm the account again (${how === 'phone' ? 'on the phone' : 'with the password'}) before it signs anything in. Stop here and ask the user; do not try again. No Drive sign-in is tried for 30 minutes.`);
+    // Already queued Drive links will expire before the pause ends.
+    for (const queued of jobs.values()) {
+      if (queued.kind === 'auth' && queued.what === 'drive' && queued.state === 'waiting') {
+        note(queued, 'NEEDS_USER');
+        end(queued, 'needs_user', `Drive sign-in for "${queued.runtime}" was not tried. Google asks the user to confirm the account again. Stop here and ask the user.`);
+      }
+    }
     notifyUser({ title: 'AGORA · Colab', text: how === 'phone' ? '谷歌要求在手机上确认账号，Colab 授权已暂停。请在本机 Chrome 中完成确认。' : '谷歌要求重新输入密码，Colab 授权已暂停。请在本机 Chrome 中重新登录。' });
   }
 
@@ -762,10 +818,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
         }
         if (job.state === 'trying') {
           job.state = 'waiting';
-          job.next_at = Date.now() + job.every_seconds * 1000;
-        } else if (job.state === 'stopped' && job.kind === 'grab') {
-          // Ended in the middle of a search through other accounts: back to where it began.
-          await home(await theApp(), job).catch(() => undefined);
+          job.next_at = Math.min(job.until, job.start?.until ?? Infinity, Date.now() + job.every_seconds * 1000);
         }
         save();
         soon();
@@ -777,14 +830,21 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
   const count = (kind) => [...jobs.values()].filter((job) => job.kind === kind && active(job)).length;
   const within = (value, least, most, otherwise) => (typeof value === 'number' && Number.isFinite(value) ? Math.min(most, Math.max(least, value)) : otherwise);
 
-  function startKeepAlive(args, owner, strict = true) {
+  function startKeepAlive(args, owner, match, strict = true) {
     const runtime = short(args.runtime, 120);
     if (runtime === '') {
       throw new Refusal('INVALID_ARGUMENT', 'name the runtime to keep alive (runtime): its name as colab_status lists it', {}, 400);
     }
-    const same = [...jobs.values()].find((job) => job.kind === 'keep_alive' && active(job) && job.runtime === runtime);
+    const account = match.id?.account ?? args.account;
+    const same = [...jobs.values()].find((job) => job.kind === 'keep_alive' && active(job) && isIt(match, job.runtime)
+      && (job.account === undefined || sameAccount(job.account, account) || sameAccount(job.account, match.account_email)));
     const until = Date.now() + within(args.for_hours, 0.1, 24, 2) * 3600_000;
     if (same !== undefined) {
+      if (same.owner?.session_id !== owner.session_id) {
+        if (!strict) return undefined;
+        throw new Refusal('NOT_YOURS', `${same.id} was asked for by ${same.owner?.window ?? 'another session'}; only that session can change it`, {}, 403);
+      }
+      if (account) same.account = account;
       // Asked again for the same runtime: the time and the manner are set anew.
       same.until = until;
       same.ping = args.ping !== false;
@@ -809,7 +869,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       kind: 'keep_alive',
       state: 'waiting',
       runtime,
-      ...(args.account ? { account: short(args.account, 120) } : {}),
+      ...(account ? { account } : {}),
       ping: args.ping !== false,
       extend: args.extend !== false,
       every_seconds: Math.round(within(args.every_minutes, minSeconds / 60, 60, 10) * 60),
@@ -833,6 +893,14 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       throw new Refusal('NOT_YOURS', `${job.id} was asked for by ${job.owner?.window ?? 'another session'}; it or the operator ends it`, {}, 403);
     }
     job.state = 'stopped';
+    if (job.kind === 'grab') {
+      // A search may also be stopped between rounds on another account.
+      chain = chain.then(async () => {
+        const target = await theApp();
+        if (job.start) await target.call('cancel_operation', { id: job.start.id, yes: true });
+        await home(target, job);
+      }).catch((error) => say(`Colab grab ${job.id} stop: ${short(error.message, 200)}`));
+    }
     job.ended_at = Date.now();
     if (authRunning?.job === job) {
       authRunning.kill();
@@ -907,16 +975,16 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(name) || /^(unknown|unnamed|untitled)$/i.test(name)) {
         throw new Refusal('NAME_REQUIRED', 'name the runtime (name): 1 to 63 letters, digits, ".", "_" or "-", starting with a letter or digit, saying what it is for', {}, 400);
       }
+      // What a start would be, as the app sees it now: a name or a setting it refuses is told at once.
+      const preview = await target.call('start_runtime', { hardware: hardware[0], name });
+      if (!preview.ok && preview.error.code !== 'not_running') {
+        throw new Refusal('COLAB_REFUSED', `${preview.error.message}${preview.hint ? ` ${reworded(preview.hint)}` : ''}`, { code: preview.error.code, tool: 'start_runtime' });
+      }
       if ([...jobs.values()].some((job) => job.kind === 'grab' && active(job) && job.name === name)) {
         throw new Refusal('ALREADY_ASKED', `a runtime named ${name} is being asked for already; colab_grab with action "list" shows it`);
       }
       if (count('grab') >= MAX_GRABS) {
         throw new Refusal('TOO_MANY_JOBS', `${MAX_GRABS} runtimes are being asked for already; stop one first (colab_grab with action "stop")`);
-      }
-      // What a start would be, as the app sees it now: a name or a setting it refuses is told at once.
-      const preview = await target.call('start_runtime', { hardware: hardware[0], name });
-      if (!preview.ok && preview.error.code !== 'not_running') {
-        throw new Refusal('COLAB_REFUSED', `${preview.error.message}${preview.hint ? ` ${reworded(preview.hint)}` : ''}`, { code: preview.error.code, tool: 'start_runtime' });
       }
       const job = {
         id: newId(),
@@ -964,7 +1032,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       if (matches.length !== 1) {
         throw new Refusal(matches.length === 0 ? 'UNKNOWN_RUNTIME' : 'AMBIGUOUS_RUNTIME', matches.length === 0 ? `no runtime named ${short(args.runtime, 80)} runs; colab_status lists them` : `${matches.length} runtimes go by ${short(args.runtime, 80)}: name it by its endpoint, or say the account`, { choices: (listed.data?.runtimes ?? []).slice(0, 20).map((entry) => entry.id?.name ?? entry.id?.endpoint) }, 404);
       }
-      const job = startKeepAlive(args, owner);
+      const job = startKeepAlive(args, owner, matches[0]);
       tick();
       soon();
       return {
@@ -1032,6 +1100,15 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
   }
 
   load();
+  // A sign-in may already have gone through. Report the interruption without replaying it.
+  // Load the whole queue first since end() saves the remaining work.
+  for (const job of jobs.values()) {
+    if (job.kind === 'auth') {
+      note(job, 'INTERRUPTED');
+      const outcome = job.state === 'waiting' ? 'It was still queued and did not start.' : 'Check whether it went through before asking again.';
+      end(job, 'failed', `The service restarted during the ${job.what} sign-in request for "${job.runtime}". ${outcome}`);
+    }
+  }
   const first = setTimeout(() => void sync(), Math.min(3000, intervalMs));
   const timer = setInterval(() => void sync(), intervalMs);
   const ticker = setInterval(tick, tickMs);

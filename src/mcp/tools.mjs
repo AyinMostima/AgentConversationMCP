@@ -36,7 +36,7 @@ const instant = z
 // removed or the parameters of one change, together with kToolContract in
 // src/core/control_service.hpp. A client keeps the bridge it started with, so
 // this is how the console recognises one that has to be restarted.
-export const TOOL_CONTRACT = 22;
+export const TOOL_CONTRACT = 23;
 
 const toWindows = z
   .array(z.string().min(1))
@@ -438,13 +438,24 @@ export const TOOLS = [
   },
   {
     name: 'compute_exec',
-    title: 'Run code on Colab or Thunder',
-    description: 'Work on a Colab runtime or Thunder instance, with Colab paths on both (/content/work/<run_id>, Drive at /content/drive/MyDrive). Previews until args.yes. exec {command, python?, cwd?, timeout_sec?} waits, answers output tail and exit. job {command, results?, name?} runs in the background, results a MyDrive folder; AGORA writes to you when it ends. poll|stop {run_id}. upload {from, to?} (8 MB Colab, 32 MB Thunder; more via Drive), download {from, to}. scope (source?, ref?, commit?) on exec/job: checks out the resolved commit (CODE_DIR) and records the run; for jobs, Drive results are verified before removing work folders over clean_over_gb (recorded).',
+    title: 'Run code on Colab, Thunder or the supercomputer',
+    description: 'Work on a Colab runtime or Thunder instance, with Colab paths on both (/content/work/<run_id>, Drive at /content/drive/MyDrive). Previews until args.yes. exec {command, python?, cwd?, timeout_sec?} waits. job {command, results?, name?} runs in the background, results a MyDrive folder; AGORA writes when it ends. poll|stop {run_id}. clean {run_id}: removes a large work folder once its results are on Drive; never automatic: decide from the preview. upload {from, to?} (8 MB Colab, 32 MB others; more via Drive), download {from, to}. scope (source?, ref?, commit?) on exec/job: checks out the resolved commit (CODE_DIR) and records the run. hpc: jobs queue in Slurm: add {preset? (names in hpc_call status), queue?, cpus?, gpus?, mem_gb?, hours?, nodes?, array?, after?, options?, drive?: "mount" or {folder?, read_only?} (at $DRIVE_DIR)}, write to RESULTS_DIR; exec is for the login node, host "data" for downloads and copies.',
     readOnly: false,
     gateway: true,
     input: {
-      target: z.string().min(1).max(130).describe('colab:<runtime> or thunder:<instance>'),
-      op: z.enum(['exec', 'upload', 'download', 'job', 'poll', 'stop']),
+      target: z.string().min(1).max(130).describe('colab:<runtime>, thunder:<instance>, hpc:pi or hpc:siyuan, with another account hpc:pi@<account>'),
+      op: z.enum(['exec', 'upload', 'download', 'job', 'poll', 'stop', 'clean']),
+      args: z.record(z.string(), z.any()).optional(),
+    },
+  },
+  {
+    name: 'hpc_call',
+    title: 'SJTU supercomputer',
+    description: 'SJTU supercomputer: platforms pi (default) and siyuan, each with its accounts (args cluster?, account?). Work and any command go through compute_exec. status {fresh?}: queues, free cores and GPUs, presets (ready job sizes), storage, limits, your jobs. usage. jobs {days?}: all, ended ones too. job {job_id}: state, times, memory, advice. Previews until args.yes: set {job_id, mem_gb?, hours?, hold?} (mem, hours while it waits), cancel {job_id}, files {action: list|read|size|mkdir|move|copy|delete, path, to?} (first three need no yes; changes under ~/agora), drive {action: copy|status|stop|mount|unmount, direction?: to_drive|from_drive, path?, drive?, id?, at?, read_only?} (mount any Drive folder at any empty folder), login {data?}: for the operator. any true: also other sessions\' jobs, or all of the home folder. OVER_LIMIT, SETUP_INCOMPLETE: ask the operator; LOGIN_HELD: login.',
+    readOnly: false,
+    gateway: true,
+    input: {
+      op: z.enum(['status', 'usage', 'jobs', 'job', 'set', 'cancel', 'files', 'drive', 'login']),
       args: z.record(z.string(), z.any()).optional(),
     },
   },
@@ -481,7 +492,7 @@ export const TOOLS = [
   {
     name: 'code_version',
     title: 'Code sources and versions',
-    description: 'Manage named git code sources and record commits published, pinned, run, or removed. Call resolve before runs, record every publish/pin/run, and delete remote data only above clean_over_gb (kind remove).',
+    description: 'Manage named git code sources and record commits published, pinned, run, or removed. Call resolve before runs, record every publish/pin/run, and deliberate removals (kind remove, only above clean_over_gb).',
     readOnly: false,
     gateway: true,
     input: {

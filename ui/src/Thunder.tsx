@@ -1,13 +1,12 @@
 // Thunder Compute as one provider of the Cloud compute page: its tiles, its instances in the
-// shared machine row, and snapshots, limits, activity and setup behind the chips at the foot
-// of its card. The state comes from GET /connectors/thunder on the gateway; the page keeps
+// shared machine row, and snapshots and activity behind the chips at the foot of its card. Its
+// token, limits and balance are set up in CloudSettings. The state comes from GET /connectors/thunder on the gateway; the page keeps
 // the last answer and reads again every minute or on request.
 import {
   useEffect,
   useMemo,
   useState,
   type ChangeEvent,
-  type KeyboardEvent,
 } from 'react';
 import { ConfirmDialog, Dialog, explain, useConsole } from './App';
 import {
@@ -16,7 +15,6 @@ import {
   type ThunderCreateArgs,
   type ThunderInstance,
   type ThunderSandbox,
-  type ThunderSettings,
   type ThunderSnapshot,
   type ThunderState,
 } from './api';
@@ -38,15 +36,10 @@ import {
   Icon,
   Pill,
   Segmented,
-  Switch,
   formatFullTime,
-  formatTime,
 } from './format';
 import { useI18n } from './i18n';
-import { ThunderSetup } from './ThunderSetup';
 
-const HOSTED_MCP =
-  'claude mcp add --transport http thunder-compute https://www.thundercompute.com/mcp';
 const NAME_RULE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 function money(value: number): string {
@@ -55,7 +48,7 @@ function money(value: number): string {
 function shortTime(value: string | null): string {
   return value === null ? '-' : formatFullTime(value);
 }
-function errorText(error: unknown, t: ReturnType<typeof useI18n>['t']): string {
+export function thunderError(error: unknown, t: ReturnType<typeof useI18n>['t']): string {
   if (error instanceof ApiError) {
     const known: Record<string, string> = {
       SETUP_INCOMPLETE: t.thunder.errorSetup,
@@ -110,134 +103,20 @@ function CopyButton({
   );
 }
 
-// Show the accepted setup layer and the Thunder-specific extras.
-function SetupCard({
-  state,
-  onRefresh,
-}: {
-  state: ThunderState;
-  onRefresh: () => Promise<void>;
-}) {
-  const { t } = useI18n();
-  const [copied, setCopied] = useState(false);
-  const markCopied = () => {
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
-  };
-  const ssh = state.setup.ssh;
-  return (
-    <>
-      <ThunderSetup onChange={() => void onRefresh()} />
-      <div className="thunder-mcp-note">
-        <span className={ssh.found && ssh.key ? undefined : 'thunder-warn'}>
-          {ssh.found && ssh.key ? t.thunder.sshReady : t.thunder.sshMissing}
-        </span>
-        <details className="thunder-mcp-more">
-          <summary>{t.thunder.hostedMcp}</summary>
-          <div className="thunder-mcp-note">
-            <code>{HOSTED_MCP}</code>
-            <CopyButton
-              value={HOSTED_MCP}
-              label={t.thunder.copyCommand}
-              copiedLabel={t.thunder.copiedCommand}
-              copied={copied}
-              onCopied={markCopied}
-            />
-          </div>
-        </details>
-      </div>
-    </>
-  );
-}
 const STATUS_WARN = ['RESTORING', 'CREATING', 'DELETING', 'PENDING', 'STOPPED', 'ERROR', 'FAILED'];
 
 // Under a day of balance left at the current rate: the tile says so in amber.
 const LOW_HOURS = 24;
-const AMOUNT_RULE = /^\d+(\.\d{0,2})?$/;
 
 // The balance tile. Thunder's API tells no balance: the operator enters it once, in the
-// tile itself, and AGORA takes off what it records being spent.
-function BalanceTile({ state, onRefresh }: { state: ThunderState; onRefresh: () => Promise<void> }) {
+// settings, and AGORA takes off what it records being spent.
+function BalanceTile({ state }: { state: ThunderState }) {
   const { t } = useI18n();
-  const { api, data, run } = useConsole();
+  const { openSettings } = useConsole();
   const balance = state.balance ?? null;
-  const [entering, setEntering] = useState(false);
-  const [amount, setAmount] = useState('');
-  const [saving, setSaving] = useState(false);
-  const text = amount.trim();
-  const valid = AMOUNT_RULE.test(text);
-  const open = () => {
-    setAmount('');
-    setEntering(true);
-  };
-  const close = () => {
-    setEntering(false);
-    setAmount('');
-  };
-  const save = () => {
-    if (!valid || saving) return;
-    setSaving(true);
-    void run(() => api.thunderBalance(data.service.mcp_url!, Number(text)), t.cloud.balanceSaved)
-      .then((next) => {
-        if (next !== undefined) {
-          close();
-          return onRefresh().catch(() => undefined);
-        }
-        return undefined;
-      })
-      .finally(() => setSaving(false));
-  };
-  const onKey = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      save();
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      close();
-    }
-  };
-
-  if (entering) {
-    return (
-      <CloudTile
-        label={t.cloud.tileBalance}
-        value={
-          <label className={`cloud-balance-field ${text !== '' && !valid ? 'is-invalid' : ''}`}>
-            <span aria-hidden="true">$</span>
-            <input
-              type="text"
-              inputMode="decimal"
-              autoComplete="off"
-              autoFocus
-              value={amount}
-              placeholder={balance !== null ? Math.max(0, balance.estimate_usd).toFixed(2) : '0.00'}
-              aria-label={t.cloud.balanceField}
-              aria-invalid={text !== '' && !valid}
-              disabled={saving}
-              onChange={(event) => setAmount(event.target.value)}
-              onKeyDown={onKey}
-            />
-          </label>
-        }
-        sub={t.cloud.balanceKeys}
-      >
-        <div className="cloud-balance-actions">
-          <button type="button" className={`btn btn-primary btn-sm ${saving ? 'is-busy' : ''}`} disabled={!valid || saving} onClick={save}>{t.cloud.balanceSave}</button>
-          <button type="button" className="btn btn-quiet btn-sm" disabled={saving} onClick={close}>{t.common.cancel}</button>
-        </div>
-      </CloudTile>
-    );
-  }
-
+  const go = (warn: boolean, text: string) => <button type="button" className={`cloud-fold-chip hpc-go ${warn ? 'is-warn' : ''}`} onClick={() => openSettings('cloud', 'thunder')}>{text}<Icon name="down" size={12} /></button>;
   if (balance === null) {
-    return (
-      <CloudTile label={t.cloud.tileBalance} value={<span className="cloud-quiet">{'\u2014'}</span>} sub={t.cloud.balanceUnknown}>
-        <button type="button" className="cloud-fold-chip cloud-balance-add" title={t.cloud.balanceWhy} onClick={open}>
-          <Icon name="plus" size={12} />
-          {t.cloud.balanceEnter}
-        </button>
-      </CloudTile>
-    );
+    return <CloudTile label={t.cloud.tileBalance} value={<span className="cloud-quiet">{'\u2014'}</span>} sub={t.cloud.balanceUnknown}>{go(false, t.hpc.balanceSet)}</CloudTile>;
   }
 
   const perHour = state.used.per_hour_usd ?? state.used.per_hour ?? 0;
@@ -255,17 +134,14 @@ function BalanceTile({ state, onRefresh }: { state: ThunderState; onRefresh: () 
     >
       <div className="cloud-balance-foot">
         {balance.trend.length >= 3 && <CloudSpark points={balance.trend.map((value, index) => [index * 3600, value] as [number, number])} label={t.cloud.balanceTrend(money(balance.trend[0]), money(balance.estimate_usd))} />}
-        <button type="button" className="btn btn-quiet btn-sm cloud-balance-edit" title={t.cloud.balanceEnteredAt(money(balance.entered_usd), formatTime(balance.entered_at, t.dateLocale))} onClick={open}>
-          <Icon name="edit" size={12} />
-          {t.cloud.balanceUpdate}
-        </button>
+        {gone && go(true, t.hpc.balanceUpdate)}
       </div>
     </CloudTile>
   );
 }
 
 // The four figures every provider shows: spend rate, balance, machines, spend over a day.
-function Tiles({ state, onRefresh }: { state: ThunderState; onRefresh: () => Promise<void> }) {
+function Tiles({ state }: { state: ThunderState }) {
   const { t } = useI18n();
   const balance = state.balance ?? null;
   const limits = state.settings.limits;
@@ -286,7 +162,7 @@ function Tiles({ state, onRefresh }: { state: ThunderState; onRefresh: () => Pro
       >
         <CloudMeter value={perHour} max={limits.max_per_hour_usd} label={t.cloud.meterOf(money(perHour), money(limits.max_per_hour_usd))} />
       </CloudTile>
-      <BalanceTile state={state} onRefresh={onRefresh} />
+      <BalanceTile state={state} />
       <CloudTile
         label={t.cloud.tileMachines}
         value={state.used.instances}
@@ -340,7 +216,7 @@ function InstanceRow({
       if (success) notify('ok', success);
       await onRefresh();
     } catch (error) {
-      notify('danger', errorText(error, t));
+      notify('danger', thunderError(error, t));
       if (error instanceof ApiError && error.code === 'DRIVE_BUSY')
         setDriveBusy(true);
       throw error;
@@ -387,7 +263,8 @@ function InstanceRow({
   const idleAt = instance.idle_since === null ? NaN : Date.parse(instance.idle_since);
   const idle = instance.idle_since !== null;
   const idleText = Number.isFinite(idleAt) ? t.cloud.idleFor(t.running.duration(Math.max(0, Math.round((Date.now() - idleAt) / 1000)))) : t.cloud.idle;
-  const mounted = instance.drive.state !== 'none';
+  const unsent = instance.drive.state === 'unsent';
+  const mounted = instance.drive.state !== 'none' && !unsent;
   const tone: CloudTone =
     instance.status === 'RUNNING'
       ? idle ? 'warn' : 'ok'
@@ -401,10 +278,11 @@ function InstanceRow({
       name={instance.name}
       hardware={t.thunder.gpuCount(instance.display || instance.spec, instance.gpus)}
       note={
-        mounted || idle ? (
+        mounted || unsent || idle ? (
           <>
             {mounted && t.thunder.driveMounted}
-            {mounted && idle && ' \u00b7 '}
+            {unsent && t.thunder.driveUnsent}
+            {(mounted || unsent) && idle && ' \u00b7 '}
             {idle && <span className="cloud-left is-warn" title={t.cloud.idleSince(shortTime(instance.idle_since))}>{idleText}</span>}
           </>
         ) : undefined
@@ -489,7 +367,7 @@ function InstanceRow({
         onDrive={(remote) =>
           action(() =>
             api.thunderDrive(data.service.mcp_url!, instance.key, {
-              action: instance.drive.state === 'none' ? 'mount' : 'unmount',
+              action: mounted ? 'unmount' : 'mount',
               remote: remote || instance.drive.remote,
               path: instance.drive.path,
             }),
@@ -688,7 +566,7 @@ function InstanceDetails({
             onAction={() => onDrive(folder || undefined)}
             disabled={disabled}
           >
-            {instance.drive.state === 'none'
+            {instance.drive.state === 'none' || instance.drive.state === 'unsent'
               ? t.thunder.driveMount
               : t.thunder.driveUnmount}
           </ActionButton>
@@ -1011,7 +889,7 @@ function NewInstanceDialog({
       await onCreated();
       onClose();
     } catch (error) {
-      notify('danger', errorText(error, t));
+      notify('danger', thunderError(error, t));
     } finally {
       setBusy(false);
     }
@@ -1170,221 +1048,6 @@ function NewInstanceDialog({
   );
 }
 
-// Edit operator limits, idle settings, defaults, and credit alerts.
-function LimitsForm({
-  state,
-  onRefresh,
-  disabled,
-}: {
-  state: ThunderState;
-  onRefresh: () => Promise<void>;
-  disabled?: boolean;
-}) {
-  const { api, data, notify } = useConsole();
-  const { t } = useI18n();
-  const [values, setValues] = useState<ThunderSettings>(state.settings);
-  const [credit, setCredit] = useState(
-    state.credit_alert
-      ? (state.credit_alert.amount_cents / 100).toString()
-      : '',
-  );
-  const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
-  useEffect(() => setValues(state.settings), [state.settings]);
-  useEffect(
-    () =>
-      setCredit(
-        state.credit_alert
-          ? (state.credit_alert.amount_cents / 100).toString()
-          : '',
-      ),
-    [state.credit_alert],
-  );
-  const update = <K extends keyof ThunderSettings>(
-    key: K,
-    value: ThunderSettings[K],
-  ) => setValues((current) => ({ ...current, [key]: value }));
-  const save = async () => {
-    setSaving(true);
-    try {
-      await api.thunderSettings(data.service.mcp_url!, {
-        limits: values.limits,
-        idle: values.idle,
-        defaults: values.defaults,
-        ssh_user: values.ssh_user,
-      });
-      const previousCredit = state.credit_alert?.amount_cents ?? null;
-      const nextCredit =
-        credit.trim() === '' ? null : Math.round(Number(credit) * 100);
-      if (nextCredit !== previousCredit)
-        await api.thunderCreditAlert(data.service.mcp_url!, nextCredit);
-      notify('ok', t.thunder.settingsSaved);
-      setSaved(true);
-      window.setTimeout(() => setSaved(false), 2000);
-      await onRefresh();
-    } catch (error) {
-      notify('danger', errorText(error, t));
-    } finally {
-      setSaving(false);
-    }
-  };
-  const countField = (
-    label: string,
-    value: number | null,
-    max: number,
-    onChange: (value: number | null) => void,
-  ) => (
-    <label className="field">
-      <span>{label}</span>
-      <input
-        type="number"
-        min={0}
-        max={max}
-        step={1}
-        placeholder={t.thunder.unlimited}
-        value={value ?? ''}
-        onChange={(event) => onChange(event.target.value.trim() === '' ? null : Number(event.target.value))}
-      />
-    </label>
-  );
-  const field = (
-    label: string,
-    value: number,
-    min: number,
-    max: number,
-    step: number,
-    onChange: (value: number) => void,
-  ) => (
-    <label className="field">
-      <span>{label}</span>
-      <input
-        type="number"
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        onChange={(event) => onChange(Number(event.target.value))}
-      />
-    </label>
-  );
-  return (
-    <div className="thunder-limits-form" aria-disabled={disabled}>
-          {/* Empty: not counted. */}
-          {countField(t.thunder.maxInstances, values.limits.max_instances, 16, (value) =>
-            update('limits', { ...values.limits, max_instances: value }),
-          )}
-          {countField(t.thunder.maxGpus, values.limits.max_gpus, 64, (value) =>
-            update('limits', { ...values.limits, max_gpus: value }),
-          )}
-          {field(
-            t.thunder.maxPerHour,
-            values.limits.max_per_hour_usd,
-            0,
-            500,
-            0.01,
-            (value) =>
-              update('limits', { ...values.limits, max_per_hour_usd: value }),
-          )}
-          {field(
-            t.thunder.remindAfter,
-            values.idle.remind_after_hours,
-            0.25,
-            72,
-            0.25,
-            (value) =>
-              update('idle', { ...values.idle, remind_after_hours: value }),
-          )}
-          {field(
-            t.thunder.autoDeleteAfter,
-            values.idle.auto_delete_after_hours ?? 0,
-            0.25,
-            168,
-            0.25,
-            (value) =>
-              update('idle', {
-                ...values.idle,
-                auto_delete_after_hours: value || null,
-              }),
-          )}
-          {field(
-            t.thunder.idleMinutes,
-            values.idle.idle_minutes,
-            10,
-            720,
-            1,
-            (value) => update('idle', { ...values.idle, idle_minutes: value }),
-          )}
-          <label className="field">
-            <span>{t.thunder.idleAction}</span>
-            <select
-              value={values.idle.idle_action}
-              onChange={(event) =>
-                update('idle', {
-                  ...values.idle,
-                  idle_action: event.target
-                    .value as ThunderSettings['idle']['idle_action'],
-                })
-              }
-            >
-              <option value="remind">{t.thunder.idleRemind}</option>
-              <option value="delete">{t.thunder.idleDelete}</option>
-              <option value="off">{t.thunder.idleOff}</option>
-            </select>
-          </label>
-          <label className="field">
-            <span>{t.thunder.defaultTemplate}</span>
-            <input
-              value={values.defaults.template}
-              onChange={(event) =>
-                update('defaults', {
-                  ...values.defaults,
-                  template: event.target.value,
-                })
-              }
-            />
-          </label>
-          {field(
-            t.thunder.defaultDisk,
-            values.defaults.disk_gb,
-            1,
-            10000,
-            1,
-            (value) =>
-              update('defaults', { ...values.defaults, disk_gb: value }),
-          )}
-          <label className="field">
-            <span>{t.thunder.sshUser}</span>
-            <input
-              value={values.ssh_user}
-              onChange={(event) => update('ssh_user', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span>{t.thunder.creditAlert}</span>
-            <input
-              type="number"
-              min="0.01"
-              step="0.01"
-              value={credit}
-              onChange={(event) => setCredit(event.target.value)}
-            />
-            <small>{t.thunder.creditAlertHint}</small>
-          </label>
-          <ActionButton
-            className="btn btn-primary"
-            disabled={disabled || saving}
-            onAction={save}
-          >
-            {saving ? t.thunder.checking : t.thunder.saveSettings}
-          </ActionButton>
-          {saved && (
-            <span className="thunder-saved">{t.thunder.settingsSaved}</span>
-          )}
-    </div>
-  );
-}
-
-// Snapshots: what each holds and costs to keep, and its delete control.
 function SnapshotList({
   state,
   disabled,
@@ -1491,7 +1154,7 @@ export function ThunderBlock({
   failed: boolean;
   onRefresh: () => Promise<void>;
 }) {
-  const { api, data, notify, run } = useConsole();
+  const { api, data, notify, openSettings } = useConsole();
   const { t } = useI18n();
   const [newOpen, setNewOpen] = useState(false);
   const [snapshotDelete, setSnapshotDelete] = useState<ThunderSnapshot | null>(
@@ -1503,7 +1166,7 @@ export function ThunderBlock({
     try {
       await onRefresh();
     } catch (error) {
-      notify('danger', errorText(error, t));
+      notify('danger', thunderError(error, t));
     }
   };
   if (state === null)
@@ -1526,7 +1189,7 @@ export function ThunderBlock({
       notify('ok', t.thunder.deleteSnapshotTitle(snapshotDelete.name));
       await refresh();
     } catch (error) {
-      notify('danger', errorText(error, t));
+      notify('danger', thunderError(error, t));
     } finally {
       setSnapshotDelete(null);
     }
@@ -1537,16 +1200,11 @@ export function ThunderBlock({
       await api.thunderStopSandbox(data.service.mcp_url!, sandboxStop.id);
       await refresh();
     } catch (error) {
-      notify('danger', errorText(error, t));
+      notify('danger', thunderError(error, t));
     } finally {
       setSandboxStop(null);
     }
   };
-  const changeSessions = (next: boolean) =>
-    run(
-      () => api.setThunderSessions(next),
-      next ? t.thunder.sessionsOn : t.thunder.sessionsOff,
-    ).then(() => refresh());
   const sandboxes = state.sandboxes ?? [];
   const folds: CloudFold[] = [
     {
@@ -1578,24 +1236,11 @@ export function ThunderBlock({
         ]
       : []),
     {
-      id: 'limits',
-      label: t.thunder.limitsTitle,
-      content: (
-        <LimitsForm state={state} onRefresh={refresh} disabled={!ready} />
-      ),
-    },
-    {
       id: 'activity',
       label: t.thunder.activityTitle,
       count: state.recent.length,
       tone: state.recent.some((entry) => !entry.ok) ? 'warn' : undefined,
       content: <ActivityList state={state} />,
-    },
-    {
-      id: 'setup',
-      label: t.thunder.setupTitle,
-      tone: ready ? undefined : 'warn',
-      content: <SetupCard state={state} onRefresh={refresh} />,
     },
   ];
   return (
@@ -1610,19 +1255,7 @@ export function ThunderBlock({
       }
       tools={
         <>
-          <span className="cloud-switch">
-            {t.thunder.sessions}
-            <Switch
-              checked={state.settings.sessions_may_use}
-              label={
-                state.settings.sessions_may_use
-                  ? t.thunder.sessionsOn
-                  : t.thunder.sessionsOff
-              }
-              onChange={changeSessions}
-              disabled={!ready}
-            />
-          </span>
+          <button type="button" className="btn btn-quiet btn-sm hpc-icon" aria-label={t.cloud.thunderSettings} title={t.cloud.thunderSettings} onClick={() => openSettings('cloud', 'thunder')}><Icon name="sliders" size={15} /></button>
           <button
             type="button"
             className="btn btn-primary btn-sm"
@@ -1635,9 +1268,9 @@ export function ThunderBlock({
         </>
       }
     >
-      {!ready && <p className="cloud-hint">{t.thunder.errorSetup}</p>}
+      {!ready && <div className="cloud-empty hpc-begin"><span>{t.thunder.errorSetup}</span><button type="button" className="btn btn-sm" onClick={() => openSettings('cloud', 'thunder')}>{t.cloud.goToSettings}</button></div>}
       <div className={ready ? undefined : 'cloud-gated'} aria-disabled={!ready}>
-        <Tiles state={state} onRefresh={onRefresh} />
+        <Tiles state={state} />
         {state.instances.length === 0 ? (
           <p className="cloud-empty">{t.thunder.noInstances}</p>
         ) : (
@@ -1657,7 +1290,7 @@ export function ThunderBlock({
           </>
         )}
       </div>
-      <CloudFolds folds={folds} initial={ready ? null : 'setup'} />
+      <CloudFolds folds={folds} initial={null} />
       {newOpen && (
         <NewInstanceDialog
           state={state}

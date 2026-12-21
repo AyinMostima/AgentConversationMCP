@@ -417,6 +417,8 @@ select {
 .field input[aria-invalid="true"] { border-color: var(--invalid); }
 .field-row { display: flex; gap: 12px; }
 .field-narrow { flex: 0 0 150px; }
+.path-field { display: flex; gap: 8px; }
+.path-field input { flex: 1; min-width: 0; }
 .form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .form-actions > .muted { margin-right: auto; }
 .form-actions .btn { min-width: 72px; }
@@ -1289,8 +1291,6 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
 .thunder-warn {
   color: var(--stale);
 }
-.thunder-token-form,
-.thunder-token-line,
 .thunder-mcp-note,
 .thunder-actions,
 .thunder-ports {
@@ -1298,17 +1298,6 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
-}
-.thunder-token-form .field {
-  flex: 1 1 250px;
-}
-.thunder-token-form a {
-  color: var(--accent);
-  font-size: 13px;
-}
-.thunder-token-line {
-  justify-content: space-between;
-  font-size: 13px;
 }
 .thunder-disclosure {
   margin-top: 12px;
@@ -1388,10 +1377,6 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.thunder-instance {
-  padding: 8px 4px;
-  border-top: 1px solid var(--rule-subtle);
 }
 .thunder-instance-detail {
   display: grid;
@@ -1580,17 +1565,6 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
   color: var(--muted);
   font-size: 12px;
 }
-.thunder-countdown-warning {
-  color: var(--stale);
-}
-.thunder-saved-mark {
-  color: var(--canonical);
-  font-size: 12px;
-}
-.thunder-saved {
-  color: var(--canonical);
-  font-size: 12px;
-}
 .thunder-create-form fieldset {
   padding: 0;
   border: 0;
@@ -1611,15 +1585,6 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
 .thunder-estimate span {
   color: var(--muted);
   font-size: 12px;
-}
-.thunder-limits-form {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 12px;
-  margin-top: 14px;
-}
-.thunder-limits-form > .btn {
-  align-self: end;
 }
 @media (max-width: 900px) {
   .thunder-command { grid-template-columns: 1fr auto; }
@@ -1875,7 +1840,6 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
 .cloud-fold-count { opacity: 0.62; font-variant-numeric: tabular-nums; }
 .cloud-fold-chip .cloud-dot { width: 6px; height: 6px; box-shadow: none; }
 .cloud-fold-panel { padding: 0 22px 20px; animation: reveal 260ms var(--spring) both; }
-.cloud-fold-panel .thunder-limits-form { margin-top: 2px; }
 .cloud-fold-empty, .cloud-fold-note { max-width: 760px; margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .cloud-rows { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .cloud-row { display: grid; grid-template-columns: minmax(160px, 0.8fr) minmax(0, 1.6fr) auto; align-items: center; gap: 14px; min-height: 42px; font-size: 13px; }
@@ -1916,15 +1880,193 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
 
 /* Thunder balance: entered in its tile, since the API tells none. */
 .cloud-tile.is-warn .cloud-tile-sub { color: var(--stale); font-weight: 500; }
-.cloud-balance-add { align-self: flex-start; }
 .cloud-balance-field { display: flex; align-items: center; gap: 5px; height: 30px; padding: 0 10px; border: 1px solid var(--rule-strong); border-radius: 8px; background: var(--surface); font-size: 15px; font-weight: 600; letter-spacing: 0; cursor: text; transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease); animation: reveal 240ms var(--spring) both; }
 .cloud-balance-field:focus-within { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 .cloud-balance-field.is-invalid { border-color: var(--invalid); box-shadow: inset 0 0 0 1px var(--invalid); }
 .cloud-balance-field > span { color: var(--muted); font-weight: 500; }
 .cloud-balance-field input, .cloud-balance-field input:hover, .cloud-balance-field input:focus-visible { flex: 1; width: auto; min-width: 0; min-height: 0; height: 100%; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; outline: none; color: var(--ink); font: inherit; font-variant-numeric: tabular-nums; }
 .cloud-balance-field input::placeholder { font-weight: 500; }
-.cloud-balance-actions { display: flex; align-items: center; gap: 6px; }
 .cloud-balance-foot { display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; min-width: 0; min-height: 26px; }
 .cloud-balance-foot .cloud-spark { flex: 0 1 auto; min-width: 0; }
-.cloud-balance-edit { flex: none; gap: 4px; margin: 0 -8px -4px auto; color: var(--muted); font-size: 12px; }
-.cloud-balance-foot > .cloud-balance-edit:first-child { margin-left: -8px; margin-right: auto; }
+
+/* The supercomputer: rows of its own inside the shared folds. */
+.hpc-tools-rule { width: 1px; height: 16px; background: var(--rule); }
+/* A row of the settings may need its whole sentence. */
+.hpc-balance-ways { display: flex; flex-wrap: wrap; gap: 6px; }
+.hpc-read { gap: 2px; font-variant-numeric: tabular-nums; }
+.hpc-icon { width: 28px; padding: 0; color: var(--muted); }
+.hpc-row-preset { grid-template-columns: minmax(170px, 0.7fr) minmax(0, 1.5fr) 190px auto; }
+.hpc-queue-facts { min-width: 0; }
+.hpc-problem, .thunder-detail-grid .hpc-problem, .thunder-detail-grid .hpc-problem b { color: var(--destructive); }
+.hpc-preview { min-height: 54px; padding: 12px 14px; border-radius: 10px; background: var(--surface-2); font-size: 12px; }
+.hpc-preview p { margin: 8px 0 0; }
+.hpc-keep { display: flex; align-items: center; gap: 6px; margin-right: auto; }
+.hpc-keep input { width: 160px; min-height: 28px; padding: 2px 8px; font-size: 12px; }
+.hpc-every { width: auto; min-height: 30px; font-size: 12.5px; }
+.hpc-log { display: grid; gap: 4px; color: var(--muted); font-size: 11px; }
+.hpc-log .hpc-text { max-height: 220px; padding: 10px 12px; border-radius: 8px; background: var(--fill); color: var(--text-2); }
+.hpc-account-detail .thunder-detail-grid em { font-style: normal; font-size: 11px; }
+.hpc-begin { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
+.hpc-row-queue { grid-template-columns: minmax(130px, 0.6fr) minmax(0, 1.5fr) 170px 132px; }
+.hpc-free { display: grid; gap: 5px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+/* A price: one field with its sign and unit inside; quiet until it holds a figure or is pointed at. */
+.hpc-price { display: flex; align-items: center; gap: 4px; height: 28px; padding: 0 9px; border: 1px solid var(--rule-strong); border-radius: 8px; background: var(--surface); color: var(--muted); font-size: 12px; white-space: nowrap; cursor: text; transition: border-color 160ms var(--ease), background-color 160ms var(--ease), box-shadow 160ms var(--ease); }
+.hpc-price:hover { border-color: var(--disabled); }
+.hpc-price.is-empty { border-color: transparent; background: var(--fill); }
+.hpc-price.is-empty:hover { background: var(--fill-strong); }
+.hpc-price:focus-within, .hpc-price.is-empty:focus-within { border-color: var(--accent); background: var(--surface); box-shadow: 0 0 0 3px var(--ring); }
+.hpc-price input, .hpc-price input:hover, .hpc-price input:focus-visible { flex: 1; width: auto; min-width: 0; min-height: 0; height: 100%; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; outline: none; color: var(--ink); font-size: 12.5px; font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; appearance: textfield; -moz-appearance: textfield; }
+.hpc-price input::-webkit-outer-spin-button, .hpc-price input::-webkit-inner-spin-button { margin: 0; -webkit-appearance: none; }
+.hpc-price input::placeholder { font-weight: 400; }
+/* Accounts: every row on the same columns, so that states and facts stand under each other. */
+.hpc-row-account { grid-template-columns: minmax(120px, 0.6fr) 148px minmax(0, 1.5fr) minmax(88px, auto) 24px; }
+.hpc-row-account { min-height: 46px; }
+.hpc-row-act { display: flex; align-items: center; justify-content: flex-end; min-width: 0; }
+.hpc-account { position: relative; border-radius: 13px; margin: 0 -12px; padding: 0 12px; transition: background-color 160ms var(--ease); }
+.hpc-account + .hpc-account::before { content: ""; position: absolute; top: 0; left: 12px; right: 12px; height: 1px; background: var(--rule-subtle); }
+.hpc-account.is-open { background: var(--surface-2); }
+.hpc-account.is-open::before, .hpc-account.is-open + .hpc-account::before { display: none; }
+.hpc-account > .hpc-account-detail { padding: 2px 0 14px; }
+.hpc-actions { gap: 2px; margin-left: -8px; }
+.hpc-actions > .cloud-balance-field { width: 132px; margin: 0 6px 0 8px; }
+.hpc-actions-end { margin-left: auto; }
+.hpc-amount { font-weight: 600; font-variant-numeric: tabular-nums; }
+.hpc-row-relay { grid-template-columns: 190px minmax(0, 1fr) auto; margin-top: 14px; border-top: 1px solid var(--rule-subtle); }
+.hpc-foot { display: flex; margin-top: 10px; }
+.hpc-short { width: 96px; min-height: 28px; padding: 2px 8px; font-size: 12px; }
+.hpc-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; }
+.hpc-checks label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.hpc-checks .check { flex: none; }
+.hpc-ask-path { margin: 0; padding: 7px 10px; overflow: hidden; border-radius: 8px; background: var(--fill); color: var(--text-2); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.hpc-account.is-open + .hpc-account.is-open { margin-top: 2px; }
+/* Files: the path as a trail, each row its name and two facts; what can be done to it behind "...". */
+.hpc-path { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-height: 30px; margin: 0 -8px 4px; }
+.hpc-path select { width: auto; min-height: 28px; margin: 0 8px; font-size: 12.5px; }
+.hpc-path > .btn { color: var(--muted); font-variant-numeric: tabular-nums; }
+.hpc-path > .btn:last-of-type { color: var(--ink); font-weight: 600; }
+.hpc-path > .cloud-quiet { margin-left: 8px; font-size: 12px; }
+.hpc-path-tools { display: flex; gap: 2px; margin-left: auto; }
+.hpc-path-tools .btn { gap: 4px; }
+.hpc-file-list { max-height: 420px; overflow: auto; border-top: 1px solid var(--rule-subtle); }
+.hpc-row-file { grid-template-columns: minmax(0, 1fr) 80px 124px 24px; min-height: 38px; }
+.hpc-row-file > .cloud-row-time { text-align: right; }
+.hpc-file { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 4px 0; border: 0; background: none; color: var(--ink); font: inherit; text-align: left; cursor: pointer; transition: color 160ms var(--ease); }
+.hpc-file > .icon { flex: none; color: var(--muted); transition: color 160ms var(--ease); }
+.hpc-file > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hpc-file:hover, .hpc-file:hover > .icon { color: var(--accent); }
+.hpc-file:focus-visible { outline: none; border-radius: 6px; box-shadow: 0 0 0 3px var(--ring); }
+.hpc-file-tools { display: flex; grid-column: 2 / 4; justify-content: flex-end; gap: 2px; white-space: nowrap; animation: reveal 220ms var(--spring) both; }
+.hpc-text { max-height: 60vh; margin: 0; overflow: auto; font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* The shared rows drop their facts at this width; these follow, and keep what says how things stand. */
+@media (max-width: 900px) {
+  .hpc-row-queue { grid-template-columns: minmax(0, 1fr) 170px 132px; }
+  .hpc-row-queue .hpc-queue-facts { display: none; }
+  .hpc-row-preset { grid-template-columns: minmax(0, 1fr) 190px auto; }
+  .hpc-row-account { grid-template-columns: minmax(0, 1fr) 148px minmax(88px, auto) 24px; }
+  .hpc-row-relay { grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; padding: 9px 0; }
+  .hpc-row-relay > .cloud-row-facts { display: block; grid-column: 1 / -1; grid-row: 2; white-space: normal; line-height: 1.45; }
+  .hpc-row-file { grid-template-columns: minmax(0, 1fr) 24px; }
+  .hpc-row-file.is-open { grid-template-columns: minmax(0, 1fr) auto 24px; }
+  .hpc-file-tools { grid-column: 2; }
+}
+@media (max-width: 560px) {
+  .hpc-tools-rule { display: none; }
+  .hpc-row-queue { grid-template-columns: minmax(0, 1fr) 132px; }
+  .hpc-row-queue .hpc-free, .hpc-row-preset .hpc-free { display: none; }
+  .hpc-row-preset { grid-template-columns: minmax(0, 1fr) auto; }
+  .hpc-row-account { grid-template-columns: minmax(0, 1fr) auto 24px; row-gap: 2px; padding: 8px 0; }
+  .hpc-row-account > .status { grid-column: 1 / -1; grid-row: 2; }
+  .hpc-row-file.is-open { grid-template-columns: minmax(0, 1fr) 24px; row-gap: 0; padding-bottom: 6px; }
+  .hpc-row-file > .more-btn { grid-column: 2; grid-row: 1; }
+  .hpc-file-tools { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; margin-left: -8px; }
+}
+
+/* Settings in tabs; those of the supercomputer in groups of lines.
+   The tabs keep their place: the title above them, what the tab holds below. */
+.settings-page .page-inner { gap: 0; }
+.settings-tabs { position: sticky; top: 0; z-index: 3; display: flex; margin: 6px -24px 0; padding: 8px 24px; overflow-x: auto; background: var(--surface); scrollbar-width: none; }
+.settings-tabs::-webkit-scrollbar { display: none; }
+.settings-tabs .segmented { flex: none; min-width: max-content; max-width: none; }
+.settings-hint { max-width: 720px; margin: 6px 0 20px; color: var(--text-2); }
+.setting-groups { display: flex; flex-direction: column; gap: 28px; }
+/* A group's head stands on the lines' own margins: its name over their names, its tool over their controls. */
+.setting-group-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 8px; padding: 0 16px; }
+.setting-group-head > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; min-width: 0; }
+.setting-group-head h2 { font-size: 15px; line-height: 26px; letter-spacing: -0.01em; }
+.setting-group-head p { color: var(--muted); font-size: 13px; line-height: 1.45; }
+.setting-group-head > .btn, .setting-group-head > .segmented { flex: none; }
+.setting-group-head > .segmented { margin-top: -1px; }
+.setting-group-body { border-radius: 12px; background: var(--surface-2); }
+.setting-group-empty { padding: 14px 16px; color: var(--text-2); font-size: 13px; }
+/* A line: what it is on the left, its control on the right; where both do not fit, the control goes below. */
+.setting-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-height: 58px; padding: 10px 16px; }
+.setting-line + .setting-line { border-top: 1px solid var(--rule-subtle); }
+.setting-line-text { flex: 1 1 200px; min-width: 0; }
+.setting-line-text strong { font-size: 14px; }
+.setting-line-text strong > .tag { margin-left: 8px; vertical-align: 1px; }
+.setting-line-text p { margin-top: 1px; color: var(--text-2); font-size: 13px; overflow-wrap: anywhere; }
+.setting-line-act { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 10px; max-width: 100%; margin-left: auto; }
+.setting-line-act:empty { display: none; }
+/* Quiet buttons have no edge of their own: their text is what lines up with switches and filled buttons. */
+.setting-line-act > .btn-quiet + .btn-quiet { margin-left: -6px; }
+.setting-line-act > .btn-quiet:last-child { margin-right: -8px; }
+.setting-line-act > .more-btn:last-child { margin-right: -4px; }
+.setting-line-act .hpc-amount { margin-right: 2px; font-size: 14px; }
+.setting-line-marks { display: flex; flex-wrap: wrap; gap: 2px 18px; margin-top: 6px; color: var(--muted); font-size: 12.5px; }
+.setting-line-marks > span { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.setting-line-more { flex: 1 1 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); align-items: start; gap: 14px 40px; min-width: 0; padding: 4px 0 6px; animation: reveal 260ms var(--spring) both; }
+.hpc-prices h3 { margin-bottom: 2px; color: var(--muted); font-size: 12px; font-weight: 500; letter-spacing: 0.01em; }
+.hpc-prices li { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 34px; font-size: 12.5px; }
+.hpc-prices li + li { border-top: 1px solid var(--rule-subtle); }
+.hpc-prices li > .mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hpc-prices .hpc-price { flex: none; width: 132px; }
+/* What opens under a line takes the line's whole width and stands on its margins: no indent for an icon.
+   The list of entries (.setting-body) keeps its rows' own padding, so it is drawn out by that much. */
+.setting-line-below, .setting-line > .setting-body, .setting-line > .setting-drive { flex: 1 1 100%; min-width: 0; }
+.setting-line-below { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 2px 0 6px; animation: reveal 260ms var(--spring) both; }
+.setting-line-below > *, .setting-line > .setting-drive > * { max-width: min(640px, 100%); }
+.setting-line-below > p { margin: 0; line-height: 1.5; }
+.setting-line-below .facts-stack { width: 100%; gap: 6px; }
+.setting-line-below .row-actions { margin: 0 0 0 -8px; }
+.setting-line > .setting-body { margin: 0 -10px 2px -12px; }
+.setting-line > .setting-drive { display: flex; flex-direction: column; gap: 8px; padding: 2px 0 6px; }
+.setting-line > .setting-drive > form { width: 640px; }
+.setting-body .row-actions { margin-top: 0; }
+.setting-line > .setting-drive:empty { display: none; }
+.setting-drive .thunder-setup-form, .setting-drive .thunder-setup-note { margin: 0; padding: 0; }
+.setting-body .thunder-mcp-more { flex: none; padding: 0 12px; }
+.setting-body .thunder-mcp-more .thunder-mcp-note { min-width: 0; margin: 2px 0 4px; }
+.setting-body .thunder-mcp-note code { flex: 0 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.setting-body .thunder-mcp-note .btn { margin-left: -8px; }
+/* Limits: one line for each kind, its figures side by side under short names. */
+.hpc-limit-fields { display: grid; flex: none; grid-template-columns: repeat(3, 132px); gap: 10px; max-width: 100%; margin-left: auto; }
+.hpc-limit-fields > .field:first-child:nth-last-child(2) { grid-column-start: 2; }
+.hpc-limit-fields > .field:only-child { grid-column-start: 3; }
+.hpc-limit-fields .field { gap: 3px; }
+.hpc-limit-fields .field > span { overflow: hidden; color: var(--muted); font-size: 12px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+.hpc-limit-fields input, .hpc-limit-fields select { min-height: 30px; font-variant-numeric: tabular-nums; }
+.hpc-limits-save { justify-content: flex-end; min-height: 0; }
+.hpc-limits-save .btn { min-width: 72px; }
+/* On the Cloud page, what leads to these settings says so with an arrow. */
+.hpc-go { align-self: flex-start; gap: 3px; padding: 0 8px 0 12px; }
+.hpc-go > .icon { opacity: 0.55; transform: rotate(-90deg); }
+.hpc-go.is-warn { color: var(--stale); }
+.cloud-head-tools > .hpc-read + .hpc-icon { margin-left: -6px; }
+@media (max-width: 760px) {
+  .settings-tabs { margin-right: -16px; margin-left: -16px; padding-right: 16px; padding-left: 16px; }
+}
+@media (max-width: 560px) {
+  /* Four names of unequal length: each as wide as it is, so that all fit; the choice is marked in place. */
+  .settings-tabs .segmented { display: flex; flex: 1 0 auto; }
+  .settings-tabs .segmented-thumb { display: none; }
+  .settings-tabs .segmented-item { flex: 1 1 auto; padding: 0 10px; }
+  .settings-tabs .segmented-item.is-active { background: var(--thumb); box-shadow: var(--shadow-thumb); }
+  .setting-group-head, .setting-line { padding-right: 14px; padding-left: 14px; }
+  .setting-group-head { flex-wrap: wrap; align-items: center; gap: 2px 12px; }
+  .setting-group-head > div:first-child { display: contents; }
+  .setting-group-head h2 { flex: 1; min-width: 0; }
+  .setting-group-head p { flex: 1 1 100%; order: 1; }
+  .hpc-limit-fields { flex: 1 1 100%; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .hpc-limit-fields > .field:first-child:nth-last-child(2), .hpc-limit-fields > .field:only-child { grid-column-start: 1; }
+}
+.hpc-cost { font-size: 12.5px; font-variant-numeric: tabular-nums; text-align: right; }

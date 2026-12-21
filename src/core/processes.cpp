@@ -1,6 +1,7 @@
 #include "processes.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <initializer_list>
 #include <tuple>
@@ -67,11 +68,24 @@ std::string id_or_empty(std::string value) {
     return is_id(value) ? value : std::string();
 }
 
-// The word after `word`, when it is an id ("exec resume <id>").
+// The gateway puts options between resume and the conversation id.
 std::string id_after(const std::vector<std::string>& arguments, std::string_view word) {
-    for (std::size_t index = 0; index + 1 < arguments.size(); index += 1) {
-        if (arguments[index] == word && is_id(arguments[index + 1])) {
-            return arguments[index + 1];
+    auto it = std::find(arguments.begin(), arguments.end(), word);
+    while (it != arguments.end() && ++it != arguments.end()) {
+        const std::string& arg = *it;
+        if (!arg.starts_with("-")) {
+            return id_or_empty(arg);
+        }
+        if (arg == "--last") {
+            return {};
+        }
+        // Options whose value is the next word: "workspace-write" would pass for an id.
+        static constexpr std::array<std::string_view, 24> kValued = {
+            "-m", "--model", "-c", "--config", "-C", "--cd", "-i", "--image", "-o", "--output-last-message", "-s", "--sandbox",
+            "-p", "--profile", "-a", "--ask-for-approval", "--add-dir", "--output-schema", "--color", "--enable", "--disable",
+            "--local-provider", "--remote", "--remote-auth-token-env"};
+        if (std::ranges::find(kValued, std::string_view(arg)) != kValued.end() && ++it == arguments.end()) {
+            return {};
         }
     }
     return {};
@@ -164,10 +178,13 @@ ProcessKind classify_process(std::string_view program, std::string_view path, co
     // Cursor's command line is a script run by the Node it brings along.
     if ((name == "node.exe" || name == "node") && where.find("/cursor-agent/versions/") != std::string::npos) {
         kind.app = "cursor";
-        if (has(arguments, {"mcp", "worker", "login", "logout", "status", "whoami", "update", "about"})) {
+        // In print mode the prompt can itself be a command name.
+        if (has(arguments, {"-p", "--print"})) {
+            kind.role = "job";
+        } else if (has(arguments, {"mcp", "worker", "login", "logout", "status", "whoami", "update", "about"})) {
             kind.role = has(arguments, {"worker"}) ? "backend" : "helper";
         } else {
-            kind.role = has(arguments, {"-p", "--print"}) ? "job" : "terminal";
+            kind.role = "terminal";
         }
         kind.model = model_or_empty(value_of(arguments, {"--model"}));
         kind.client_session = id_or_empty(value_of(arguments, {"--resume"}));
@@ -234,7 +251,14 @@ std::string account_pool(std::string_view app, const std::map<std::string, std::
         const auto slash = folder.find_last_of('/');
         std::string last = slash == std::string::npos ? folder : folder.substr(slash + 1);
         // Pointed at the usual folder: the default account after all.
-        return last == usual ? std::string() : last.substr(0, 64);
+        if (last == usual) {
+            return {};
+        }
+        std::size_t end = 64;
+        while (end > 0 && end < last.size() && (static_cast<unsigned char>(last[end]) & 0xC0) == 0x80) {
+            --end;
+        }
+        return last.substr(0, end);
     }
     return {};
 }

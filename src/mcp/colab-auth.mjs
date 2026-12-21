@@ -144,7 +144,7 @@ export function pendingDriveLink(historyText, sinceMs, now = Date.now()) {
 
 /** The result code of a Drive sign-in: its last RESULT= line, or null when it printed none. */
 export function driveResult(out) {
-  const codes = [...String(out ?? '').matchAll(/^RESULT=([A-Z_]+)/gm)];
+  const codes = [...String(out ?? '').matchAll(/^RESULT=([A-Z_][A-Z_0-9]*)[ \t]*$/gm)];
   return codes.length > 0 ? codes.at(-1)[1] : null;
 }
 
@@ -158,7 +158,7 @@ export function vmResult(out) {
   return {
     code: last ? last[1] : null,
     why: last?.[2] ? hidden(last[2]).slice(0, 120) : undefined,
-    api: /DRIVE_API_OK/.test(text),
+    api: /^(?:\[vm-auth\] )?DRIVE_API_OK(?:\s|$)/m.test(text),
     reauth: /NEED_REAUTH_(PHONE|PASSWORD)/.exec(text)?.[1]?.toLowerCase(),
     shown: shown.slice(-3),
   };

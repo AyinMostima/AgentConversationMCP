@@ -203,27 +203,37 @@ switch (command) {
       console.error(`[ERROR] the service refused to restart (HTTP ${response.status}); check --data-dir`);
       process.exit(1);
     }
-    let wentDown = false;
-    for (let attempt = 0; attempt < 300; attempt += 1) {
-      const up = await healthy();
-      if (!up) {
-        wentDown = true;
-      } else if (wentDown) {
-        console.log('[OK] service restarted');
-        process.exit(0);
-      }
-      await new Promise((done) => setTimeout(done, 100));
+    // The gateway can hand over both ports between polls. Its replacement waits for the core.
+    const previous = (await response.json()).result.pid;
+    let replaced = false;
+    for (let attempt = 0; attempt < 300 && !replaced; attempt += 1) {
+      const pid = await fetch(`${mcpBase}/healthz`)
+        .then(async (reply) => reply.ok ? (await reply.json()).result.pid : undefined)
+        .catch(() => undefined);
+      replaced = Number.isInteger(pid) && pid !== previous;
+      if (!replaced) await new Promise((done) => setTimeout(done, 100));
     }
-    console.error(`[ERROR] the service did not come back within 30 seconds; see ${join(dataDir, 'logs', 'service.log')}`);
-    process.exit(1);
+    // Left to end by itself: on Windows an exit right after a request can crash Node.
+    if (replaced) {
+      console.log('[OK] service restarted');
+    } else {
+      console.error(`[ERROR] the service did not come back within 30 seconds; see ${join(dataDir, 'logs', 'service.log')}`);
+      process.exitCode = 1;
+    }
     break;
   }
   case 'stop': {
-    // Asks the gateway to stop itself and the control service; both exit with code 0.
+    // A reset on an old connection does not mean the listener has stopped.
+    const gone = (base) => fetch(base + '/healthz', { headers: { connection: 'close' } })
+      .then(() => false, (error) => error.cause?.code === 'ECONNREFUSED');
     let response;
     try {
       response = await fetch(`${mcpBase}/shutdown`, { method: 'POST', headers: { 'x-acm-admin-token': adminToken() } });
-    } catch {
+    } catch (error) {
+      if (error.cause?.code !== 'ECONNREFUSED' || !(await gone(coreUrl))) {
+        console.error(`[ERROR] shutdown failed at ${mcpBase}; the control service may still be running at ${coreUrl}`);
+        process.exit(1);
+      }
       console.log(`[OK] no service is running at ${mcpBase}`);
       break;
     }
@@ -232,13 +242,11 @@ switch (command) {
       process.exit(1);
     }
     for (let attempt = 0; attempt < 60; attempt += 1) {
-      try {
-        await fetch(`${coreUrl}/healthz`);
-        await new Promise((done) => setTimeout(done, 100));
-      } catch {
+      if (await gone(coreUrl) && await gone(mcpBase)) {
         console.log('[OK] service stopped');
         process.exit(0);
       }
+      await new Promise((done) => setTimeout(done, 100));
     }
     console.error('[ERROR] the service did not stop within 6 seconds');
     process.exit(1);

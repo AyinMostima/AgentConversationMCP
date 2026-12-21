@@ -160,11 +160,12 @@ export async function instancesOf(dataDir) {
       process.emitWarning = () => undefined;
       const { DatabaseSync } = await import('node:sqlite');
       database = new DatabaseSync(register, { readOnly: true });
-      for (const row of database.prepare('SELECT registry, instance_id, user_data_dir, account_id FROM instance_profiles ORDER BY registry, position LIMIT 200').all()) {
+      for (const row of database.prepare('SELECT registry, instance_id, user_data_dir, account_id FROM instance_profiles ORDER BY registry, position LIMIT 201').all()) {
         found.push({ platform: String(row.registry).replace(/_instances\.json$/, ''), instance: String(row.instance_id), folder: String(row.user_data_dir ?? ''), account_id: row.account_id === null ? '' : String(row.account_id) });
       }
-      // Read from the register itself: complete, so a folder missing from it was deleted there.
-      found.complete = true;
+      // Check for truncation before other platforms and default folders are filtered out.
+      found.complete = found.length <= 200;
+      if (!found.complete) found.pop();
       return found;
     } catch {
       found.length = 0;
@@ -317,7 +318,8 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
           }
         }
         const reading = answer === undefined ? {} : quotaOf(answer, now);
-        const problem = Object.keys(reading).length === 0 && QUOTA_READ.has(platform) ? (answer === undefined ? { problem: 'failed' } : quotaProblem(answer, now)) : {};
+        // A stale percentage must not clear a limit reported by the client.
+        const problem = QUOTA_READ.has(platform) ? quotaProblem(answer, now) : {};
         // A sound reading says when it was taken too: a client's older word that the quota was
         // used up does not stand against it.
         const readAt = Object.keys(reading).length > 0 ? timeOf(answer?.quota?.updatedAt ?? answer?.quota?.updated_at) : undefined;
@@ -347,7 +349,7 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
 /** Whether a Codex folder's config.toml has no [mcp_servers.acm] table (a missing file counts as none). */
 export function lacksAgora(folder) {
   try {
-    return !/^\s*\[mcp_servers\.acm\]\s*$/m.test(readFileSync(join(folder, 'config.toml'), 'utf8'));
+    return !/^\s*\[mcp_servers\.acm\][ \t]*(?:#.*)?$/m.test(readFileSync(join(folder, 'config.toml'), 'utf8'));
   } catch {
     return true;
   }

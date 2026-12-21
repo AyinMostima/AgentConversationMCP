@@ -118,7 +118,7 @@ describe('command-line entry and bot control', { concurrency: false }, () => {
     assert.equal(who.document.result.agent.display_name, 'Grok Bot');
     // It starts without flood limits, and its entry point reports how many tools it offers.
     assert.equal(who.document.result.rate_exempt, true);
-    assert.equal(who.document.result.bridge_tools, 36);
+    assert.equal(who.document.result.bridge_tools, 37);
     // The entry point and the control service must agree on the version of the tool contract.
     assert.equal(who.document.result.self_enrolled, true);
     assert.equal(who.document.result.bridge_contract, (await service.admin('GET', '/api/v1/bootstrap')).tool_contract);
@@ -128,7 +128,7 @@ describe('command-line entry and bot control', { concurrency: false }, () => {
     assert.equal((await cli('grok', 'call', 'get_session')).document.result.session_id, sessions.grok);
 
     const tools = (await cli('grok', 'tools')).document.result;
-    assert.equal(tools.length, 36);
+    assert.equal(tools.length, 37);
     assert.deepEqual(tools.find((tool) => tool.name === 'bot_respond').fields.filter((entry) => entry.required).map((entry) => entry.name), ['request_id', 'result']);
 
     // Long and non-ASCII text travels in a file, so no shell can mangle it.
@@ -429,6 +429,38 @@ describe('command-line entry and bot control', { concurrency: false }, () => {
     // It is not one of the tools, so no MCP client is offered it.
     assert.ok(!(await claude.listTools()).tools.some((tool) => tool.name === 'own_wake_hook'));
     note('own-trigger', { registeredBy: 'the session itself, through the command line', keyPrinted: false, provenBy: 'a run started by the signal asked for work on this machine', acceptedButSilentReportedAs: 'not working', refusedReportedWithReason: true });
+  });
+
+  it('delivers progress once when the requester listens instead of checking in', async () => {
+    const requester = (...args) => cli('progress-reader', ...args);
+    await requester('call', 'check_in');
+    const asked = await requester('call', 'bot_request', '--json', JSON.stringify({
+      action: 'ask', text: 'report progress', host_session_id: sessions.grok, idempotency_key: 'listen-progress',
+    }));
+    const id = asked.document.result.request_id;
+    assert.equal((await cli('grok', 'respond', id, '--progress', '--text', 'part one')).code, 0);
+    const heard = (await requester('listen', '--timeout', '1')).document.result;
+    assert.equal(heard.event, 'work');
+    assert.deepEqual(heard.bot_progress.map((entry) => [entry.request_id, entry.progress]), [[id, 'part one']]);
+    assert.equal((await requester('call', 'check_in')).document.result.bot_progress, undefined);
+    assert.equal((await cli('grok', 'respond', id, '--text', 'done')).code, 0);
+  });
+
+  it('leaves requests queued when a switched-off window listens', async () => {
+    const env = { ACM_CLIENT_SESSION: 'quiet-window' };
+    const host = (...args) => cliWith(env, 'quiet-host', ...args);
+    const hostId = (await host('call', 'get_session')).document.result.session_id;
+    assert.equal((await host('call', 'switch_acm', '--arg', 'on=false')).document.result.acm, 'off');
+    const asked = await callTool(claude, 'bot_request', {
+      action: 'ask', text: 'for the next shift', host_session_id: hostId, idempotency_key: 'listen-off',
+    });
+    const off = await host('listen', '--timeout', '1');
+    assert.equal(off.code, 0);
+    assert.equal(off.document.result.acm, 'off');
+    await host('call', 'switch_acm', '--arg', 'on=true');
+    const work = (await host('listen', '--timeout', '1')).document.result;
+    assert.deepEqual(work.requests.map((entry) => entry.request_id), [asked.result.request_id]);
+    assert.equal((await host('respond', asked.result.request_id, '--text', 'done')).code, 0);
   });
 
   it('keeps which Grok Bot the console prefill links open', async () => {

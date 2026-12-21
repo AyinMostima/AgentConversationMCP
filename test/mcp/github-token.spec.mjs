@@ -57,6 +57,23 @@ test('a saved token is checked: account shortened, expiry, which sources it read
   assert.equal(token.value(), TOKEN);
 });
 
+test('a replacement gets its own check while an older check is pending', async () => {
+  const replies = [];
+  const token = make({ sources: () => [], call: () => new Promise((resolve) => replies.push(resolve)) });
+  const first = token.save(TOKEN);
+  const second = token.save('ghp_wrong');
+  assert.equal(replies.length, 2);
+  replies[0]({ status: 200, text: '{}' });
+  await new Promise((done) => setImmediate(done));
+  const pending = token.check();
+  assert.equal(replies.length, 2);
+  replies[1]({ status: 401, text: '{}' });
+  await pending;
+  assert.equal((await second).state, 'invalid');
+  assert.equal((await first).state, 'invalid');
+  assert.deepEqual(token.gitEnv(), {});
+});
+
 test('git gets the token as a header for github.com only, through the environment', async () => {
   const token = make();
   await token.save(TOKEN);

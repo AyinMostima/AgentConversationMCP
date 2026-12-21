@@ -141,6 +141,59 @@ describe('client installer', { concurrency: false }, () => {
     await assert.rejects(promisify(execFile)(process.execPath, [installer, 'notepad', '--home', home]), /unknown client/);
   });
 
+  it('keeps both backups when a file changes twice in one second', async () => {
+    const profile = join(base, 'same-second');
+    const folder = join(profile, '.codex');
+    mkdirSync(folder, { recursive: true });
+    const file = join(folder, 'config.toml');
+    writeFileSync(file, codexBefore);
+    const clock = 'data:text/javascript,' + encodeURIComponent("Date.prototype.toISOString = () => '2026-12-20T12:00:00.000Z';");
+    const args = ['--import', clock, installer, 'codex', '--home', profile, '--no-hooks'];
+    await promisify(execFile)(process.execPath, args);
+    const installed = readFileSync(file, 'utf8');
+    const { stdout } = await promisify(execFile)(process.execPath, [...args, '--remove']);
+    const saved = backups(folder).map((name) => join(folder, name));
+    assert.equal(saved.length, 2);
+    assert.deepEqual(new Set(saved.map((name) => readFileSync(name, 'utf8'))), new Set([codexBefore, installed]));
+    assert.ok(stdout.includes(saved.find((name) => readFileSync(name, 'utf8') === installed)));
+  });
+
+  it('quotes paths containing apostrophes in both TOML clients', async () => {
+    const profile = join(base, 'quoted');
+    const data = join(profile, "O'Brien data");
+    for (const dir of ['.codex', '.grok']) mkdirSync(join(profile, dir), { recursive: true });
+    const args = [installer, 'codex', 'grok-build', '--home', profile, '--data-dir', data, '--no-hooks'];
+    await promisify(execFile)(process.execPath, args);
+    for (const dir of ['.codex', '.grok']) {
+      const text = readFileSync(join(profile, dir, 'config.toml'), 'utf8');
+      const argument = text.split(/\r?\n/).find((line) => line.includes("O'Brien")).trim();
+      assert.equal(argument, JSON.stringify(data) + ',');
+    }
+    const { stdout } = await promisify(execFile)(process.execPath, args);
+    assert.match(stdout, /codex: .* unchanged[\s\S]*grok-build: .* unchanged/);
+  });
+
+  it('preserves project tables whose quoted Windows paths contain brackets', async () => {
+    const profile = join(base, 'brackets');
+    const kept = [
+      "[projects.'F:\\work [one]']",
+      'trust_level = "trusted"',
+      '[projects."F:\\\\work [two]"] # keep this too',
+      'trust_level = "untrusted"',
+    ].join('\r\n');
+    for (const [client, dir] of [['codex', '.codex'], ['grok-build', '.grok']]) {
+      const folder = join(profile, dir);
+      mkdirSync(folder, { recursive: true });
+      const file = join(folder, 'config.toml');
+      writeFileSync(file, "[mcp_servers.acm]\r\ncommand = 'old'\r\n" + kept + '\r\n');
+      const args = [installer, client, '--home', profile, '--no-hooks'];
+      await promisify(execFile)(process.execPath, args);
+      assert.ok(readFileSync(file, 'utf8').startsWith(kept));
+      await promisify(execFile)(process.execPath, [...args, '--remove']);
+      assert.equal(readFileSync(file, 'utf8'), kept + '\r\n');
+    }
+  });
+
   it('gives Grok Build and Cursor an entry and hooks of their own, next to what is there', async () => {
     const grokFolder = join(home, '.grok');
     const cursorFolder = join(home, '.cursor');

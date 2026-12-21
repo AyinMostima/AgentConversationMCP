@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,8 +11,13 @@ import { balanceView, cpuOnlyReading, estimatePerHour, idleReading, shapeCatalog
 import { callTool, connectClient, freePort, repoRoot, startService } from '../support/service.mjs';
 
 const runFile = promisify(execFile);
+const ok = (answer) => {
+  assert.equal(answer.ok, true, JSON.stringify(answer));
+  return answer.result;
+};
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const scripts = ['drive-mount.sh', 'drive-unmount.sh'].map((name) => join(root, 'scripts', 'thunder', name));
+const wslOk = process.platform === 'win32' && spawnSync('wsl', ['-d', 'Ubuntu', '-e', 'true'], { timeout: 30000 }).status === 0;
 let fake;
 after(async () => fake?.close());
 
@@ -87,6 +92,18 @@ describe('Thunder test support and pure gateway helpers', () => {
     for (const script of scripts) {
       await runFile(bash, ['-n', script]);
     }
+  });
+
+  it('says which files only the cache of a mount holds', async (t) => {
+    if (process.platform !== 'win32' || !wslOk) return t.skip('needs WSL Ubuntu');
+    const at = join(root, 'scripts', 'thunder', 'drive-unmount.sh').replaceAll('\\', '/');
+    const there = `/mnt/${at[0].toLowerCase()}${at.slice(2)}`;
+    const unmount = (text) => {
+      const script = `H=$(mktemp -d); export HOME="$H"; mkdir -p "$H/.cache/rclone/vfsMeta/gdrive"; echo '${text}' > "$H/.cache/rclone/vfsMeta/gdrive/f"; sed 's/\\r$//' '${there}' > "$H/u.sh"; bash "$H/u.sh" "$H/none" 5; echo "EXIT=$?"; rm -rf "$H"`;
+      return execFileSync('wsl', ['-d', 'Ubuntu', '-e', 'bash', '-s'], { input: script, encoding: 'utf8' });
+    };
+    assert.match(unmount('{"Dirty": true}'), /DRIVE_DRAINED=NO unsent=1\nEXIT=3/);
+    assert.match(unmount('{"Dirty": false}'), /DRIVE=NONE\nEXIT=0/);
   });
 
   it('fake ssh writes argv and stdin and follows control files', async () => {
@@ -409,6 +426,68 @@ describe('Thunder gateway service contract', { concurrency: false }, () => {
     assert.equal(kept.error.code, 'JOB_RUNNING');
     const listed = await callTool(client, 'thunder_call', { op: 'delete', args: { instance: 'drive-test' } });
     assert.deepEqual(listed.result.running_jobs, [job.result.run_id]);
+  });
+
+  it('makes each machine once, within the limit, and keeps those whose answer or listing was lost', async () => {
+    const ask = (op, args) => callTool(client, 'thunder_call', { op, args });
+    const asked = () => api.calls.filter((entry) => entry.path === '/v1/instances/create').length;
+    const named = async (name) => (await callTool(client, 'thunder_status')).result.instances.find((one) => one.name === name);
+    const soon = () => new Promise((done) => setTimeout(done, 1500));
+    const make = (name) => ask('create', { name, gpu: 'h100', yes: true });
+    // 10 USD an hour, one machine of 3.2 there: of three asked for at once two fit.
+    let before = asked();
+    const three = await Promise.all(['one', 'two', 'three'].map(make));
+    assert.equal(three.filter((one) => one.ok).length, 2, JSON.stringify(three));
+    assert.equal(three.find((one) => !one.ok).error.code, 'OVER_LIMIT');
+    assert.equal(asked() - before, 2);
+    const [first, second] = three.filter((one) => one.ok).map((one) => one.result.instance);
+    ok(await ask('delete', { instance: first.id, yes: true }));
+    ok(await ask('delete', { instance: second.id, yes: true }));
+    const same = await Promise.all([make('twin'), make('twin')]);
+    assert.deepEqual(same.map((one) => (one.ok ? 'ok' : one.error.code)).sort(), ['NAME_TAKEN', 'ok']);
+    ok(await ask('delete', { instance: 'twin', yes: true }));
+    // Thunder made it and its answer never came: found, not asked for again.
+    before = asked();
+    api.loseAnswers();
+    ok(await make('no-answer'));
+    assert.equal(asked() - before, 1);
+    const found = await named('no-answer');
+    assert.equal(found.yours ?? true, true);
+    ok(await ask('run', { instance: 'no-answer', command: 'true' }));
+    // A list that cannot be read makes nothing gone; one that leaves it out for a while, not for good.
+    api.setGarbage();
+    await soon();
+    api.setGarbage(false);
+    assert.ok(await named('no-answer'));
+    api.hide([...api.instances.values()].filter((one) => one.uuid === found.uuid || one.name === 'no-answer' || String(found.id) === String(one.uuid).slice(5)).map((one) => one.uuid));
+    for (let n = 0; n < 20 && (await named('no-answer')) !== undefined; n += 1) await soon();
+    assert.equal(await named('no-answer'), undefined);
+    api.hide([]);
+    for (let n = 0; n < 20 && (await named('no-answer')) === undefined; n += 1) await soon();
+    ok(await ask('run', { instance: 'no-answer', command: 'true' }));
+  });
+
+  it('deletes no machine that holds files Drive never got, and starts nothing on one that goes', async () => {
+    const ask = (op, args) => callTool(client, 'thunder_call', { op, args });
+    // A path with a space arrives as one word.
+    ok(await ask('drive', { instance: 'no-answer', action: 'mount', path: '/content/my drive' }));
+    assert.match(readFileSync(join(fakeSshDir, 'calls.log'), 'utf8').trim().split('\n').at(-1), /"'\/content\/my drive'"/);
+    writeFileSync(join(fakeSshDir, 'unmount.out'), 'DRIVE_DRAINED=NO unsent=2\n');
+    writeFileSync(join(fakeSshDir, 'unmount.exit'), '3');
+    assert.equal(ok(await ask('drive', { instance: 'no-answer', action: 'unmount' })).state, 'unsent');
+    const kept = await ask('delete', { instance: 'no-answer', yes: true });
+    assert.equal(kept.error.code, 'DRIVE_BUSY');
+    assert.match(kept.error.message, /2 files .* never reached Drive/);
+    writeFileSync(join(fakeSshDir, 'unmount.out'), 'DRIVE_DRAINED=YES\n');
+    writeFileSync(join(fakeSshDir, 'unmount.exit'), '0');
+    writeFileSync(join(fakeSshDir, 'unmount.wait'), '2000');
+    ok(await ask('drive', { instance: 'no-answer', action: 'mount' }));
+    const going = ask('delete', { instance: 'no-answer', yes: true });
+    await new Promise((done) => setTimeout(done, 700));
+    const late = await callTool(client, 'compute_exec', { target: 'thunder:no-answer', op: 'job', args: { command: 'true', name: 'late', yes: true } });
+    assert.equal(late.error?.code, 'BEING_DELETED', JSON.stringify(late));
+    ok(await going);
+    rmSync(join(fakeSshDir, 'unmount.wait'));
   });
 
   it('rejects console access without operator credentials and records core state', async () => {

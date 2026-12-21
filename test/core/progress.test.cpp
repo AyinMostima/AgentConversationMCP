@@ -338,6 +338,21 @@ TEST_CASE("progress reports keep the reported values and their source", "[progre
     REQUIRE(f.count("progress_events") == 2);
 }
 
+TEST_CASE("a repeated artifact id is rejected before a progress report is stored", "[progress][validation]") {
+    Fixture f;
+    const json artifact = f.publish(f.claude, "out\\clean.csv", "file");
+    const std::string id = artifact.at("payload").at("artifact_id");
+    json args = {{"conversation_id", f.conversation}, {"stage", "verify"}, {"run_state", "running"},
+                 {"summary", "checking rows"}, {"artifact_ids", {id, id}}, {"idempotency_key", "verify"}};
+    REQUIRE(error_code([&] { f.progress.report_progress(f.claude, args); }) == "INVALID_ARGUMENT");
+    REQUIRE(f.count("progress_events") == 0);
+    REQUIRE(f.count("messages") == 1);
+    REQUIRE(f.count("message_artifacts") == 1);
+    args["artifact_ids"] = json::array({id});
+    REQUIRE(f.progress.report_progress(f.claude, args).at("sequence") == 2);
+    REQUIRE(f.count("message_artifacts") == 2);
+}
+
 TEST_CASE("invalid progress input and permission failures store nothing", "[progress][validation]") {
     Fixture f;
     const auto report = [&](const acm::Session& as, json extra) {

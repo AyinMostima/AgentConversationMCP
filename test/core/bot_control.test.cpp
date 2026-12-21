@@ -3,6 +3,7 @@
 // removal wording, rate limiting and host selection.
 #include "core/bot_control.hpp"
 #include "core/settings.hpp"
+#include "core/wake.hpp"
 #include "test_support.hpp"
 
 #include <set>
@@ -337,6 +338,76 @@ TEST_CASE("progress on a long request reaches the requester and keeps it from be
     // The result closes it as before.
     REQUIRE(f.bots.respond(f.grok, {{"request_id", id}, {"result", "all 5 years on Drive"}}).at("status") == "done");
     REQUIRE(f.bots.news(f.claude).at("results").at(0).at("result") == "all 5 years on Drive");
+}
+
+TEST_CASE("a pull does not take work already in a wake signal", "[bot][pull]") {
+    Fixture f;
+    acm::WakeHooks wake{f.database, f.events, f.time.clock()};
+    wake.set(f.grok.session_id, {{"url", "https://example.test/hook"}, {"key", "test"}, {"include_text", true}});
+    const std::string id = f.ask(f.claude, "check the map", "first").at("request_id");
+    const json signal = wake.claim().at("signals").at(0);
+    REQUIRE(signal.at("body").at("requests").at(0).at("request_id") == id);
+
+    SECTION("a later request can be taken while the first is on its way") {
+        f.time.advance(std::chrono::seconds(1));
+        const std::string other = f.ask(f.claude, "check the table", "second").at("request_id");
+        const json pulled = f.bots.pull(f.grok, {{"limit", 1}});
+        REQUIRE(pulled.at("requests").at(0).at("request_id") == other);
+        wake.report({{"attempt_id", signal.at("attempt_id")}, {"ok", true}});
+        const json again = f.bots.pull(f.grok, json::object());
+        REQUIRE(again.at("requests").empty());
+        REQUIRE(again.at("unfinished").size() == 2);
+    }
+    SECTION("a refusal releases the request") {
+        REQUIRE(f.bots.pull(f.grok, json::object()).at("requests").empty());
+        wake.report({{"attempt_id", signal.at("attempt_id")}, {"ok", false}});
+        REQUIRE(f.bots.pull(f.grok, json::object()).at("requests").at(0).at("request_id") == id);
+    }
+    SECTION("a lost report does not strand the request") {
+        f.time.advance(std::chrono::seconds(acm::WakeHooks::kLostAfterSeconds - 1));
+        REQUIRE(f.bots.pull(f.grok, json::object()).at("requests").empty());
+        f.time.advance(std::chrono::seconds(1));
+        REQUIRE(f.bots.pull(f.grok, json::object()).at("requests").at(0).at("request_id") == id);
+    }
+}
+
+TEST_CASE("a withdrawal follows a wake signal accepted after cancellation", "[bot][withdraw]") {
+    Fixture f;
+    acm::WakeHooks wake{f.database, f.events, f.time.clock()};
+    wake.set(f.grok.session_id, {{"url", "https://example.test/hook"}, {"key", "test"}, {"include_text", true}});
+    const std::string id = f.ask(f.claude, "check the map", "first").at("request_id");
+    const json signal = wake.claim().at("signals").at(0);
+    REQUIRE(signal.at("body").at("requests").at(0).at("request_id") == id);
+
+    SECTION("a withdrawal during delivery reaches the host once after acceptance") {
+        f.bots.request(f.claude, {{"withdraw", id}});
+        REQUIRE_FALSE(f.bots.pull(f.grok, json::object()).contains("withdrawn"));
+        wake.report({{"attempt_id", signal.at("attempt_id")}, {"ok", true}});
+        REQUIRE(f.bots.pull(f.grok, json::object()).at("withdrawn").at(0).at("request_id") == id);
+        REQUIRE_FALSE(f.bots.pull(f.grok, json::object()).contains("withdrawn"));
+    }
+    SECTION("a withdrawal during a refused delivery needs no notice") {
+        f.bots.operator_withdraw(id);
+        wake.report({{"attempt_id", signal.at("attempt_id")}, {"ok", false}});
+        REQUIRE_FALSE(f.bots.pull(f.grok, json::object()).contains("withdrawn"));
+    }
+}
+
+TEST_CASE("listing an operator withdrawal leaves only unlisted results for check-in", "[bot][withdraw]") {
+    Fixture f;
+    const std::string first = f.ask(f.claude, "check the map", "map").at("request_id");
+    f.time.advance(std::chrono::seconds(1));
+    const std::string second = f.ask(f.claude, "check the table", "table").at("request_id");
+    f.bots.pull(f.grok, json::object());
+    f.bots.operator_withdraw(first);
+    f.bots.operator_withdraw(second);
+    const json listed = f.bots.list(f.claude, {{"limit", 1}});
+    REQUIRE(listed.at("requests").at(0).at("request_id") == second);
+    REQUIRE(listed.at("requests").at(0).at("status") == "withdrawn");
+    const json news = f.bots.news(f.claude);
+    REQUIRE(news.at("results").size() == 1);
+    REQUIRE(news.at("results").at(0).at("request_id") == first);
+    REQUIRE(f.bots.pull(f.grok, json::object()).at("withdrawn").size() == 2);
 }
 
 TEST_CASE("a requester can withdraw an open request and the host is told once", "[bot][withdraw]") {

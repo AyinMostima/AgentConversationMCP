@@ -4,15 +4,17 @@
 //
 // Run: node --test test/mcp/stdio.spec.mjs
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import childProcess, { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
+import { createBridge } from '../../src/mcp/bridge.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -90,7 +92,8 @@ describe('MCP stdio bridge', { concurrency: false }, () => {
   it('exposes the same tools and reaches the same store as an HTTP client', async () => {
     const stdio = await connectStdio(['--no-autostart'], { ACM_SESSION_TOKEN: tokens.stdio });
     const names = (await stdio.listTools()).tools.map((tool) => tool.name).sort();
-    assert.equal(names.length, 36);
+    assert.equal(names.length, 37);
+    assert.ok(names.includes('code_version'));
     assert.ok(names.includes('check_in') && names.includes('update_task') && names.includes('direct_message'));
     assert.ok(names.includes('send_message') && names.includes('get_inbox'));
     assert.equal(stdio.getServerVersion().name, 'agent-conversation-mcp');
@@ -181,6 +184,36 @@ describe('MCP stdio bridge', { concurrency: false }, () => {
     assert.ok(!existsSync(join(dataDir, 'identities', 'codex.json')), 'a configured credential must not create an identity file');
   });
 
+  it('shares one identity when another bridge starts during the first write', async (t) => {
+    const options = { ...ports, client: 'together', dataDir, identityFile: join(dataDir, 'together.json'), autostart: false };
+    const make = () => createBridge(options, () => {});
+    const write = fs.writeFileSync;
+    let second;
+    let writing = false;
+    const paused = t.mock.method(fs, 'writeFileSync', (file, data, flags) => {
+      if (writing) return write(file, data, flags);
+      writing = true;
+      // The first writer has created its file but has not written the JSON yet.
+      write(file, '', flags);
+      second = make();
+      write(file, data);
+    });
+    let first;
+    try {
+      syncBuiltinESMExports();
+      first = make();
+    } finally {
+      paused.mock.restore();
+      syncBuiltinESMExports();
+    }
+    const sessions = [];
+    for (const caller of [first, second]) {
+      await caller.start();
+      sessions.push((await caller.invoke('get_session', {})).result.session_id);
+    }
+    assert.equal(sessions[0], sessions[1]);
+  });
+
   it('says how to start the service when it is down and autostart is off', async () => {
     assert.equal(await service.stop(), 0);
     const offline = await connectStdio(['--no-autostart'], { ACM_SESSION_TOKEN: tokens.stdio });
@@ -228,6 +261,40 @@ describe('a service started by a bridge', { concurrency: false }, () => {
     await rm(ownBase, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
+  it('closes the parent log handle whether the detached child starts or throws', async (t) => {
+    const previous = process.env.ACM_LAUNCH;
+    const caller = createBridge({
+      client: 'logging', dataDir: ownBase, identityFile: join(ownBase, 'logging.json'),
+      corePort: await freePort(), mcpPort: await freePort(), autostart: true,
+    }, () => {});
+    let log;
+    let up = false;
+    let fail = true;
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: up, result: { session_id: 'logging', status: 'active' } }, { status: up ? 200 : 503 }));
+    const launch = t.mock.method(childProcess, 'spawn', (file, args, options) => {
+      log = options.stdio[1];
+      assert.ok(fs.fstatSync(log).isFile());
+      if (fail) throw new Error('launch failed');
+      up = true;
+      return { unref() {} };
+    });
+    try {
+      process.env.ACM_LAUNCH = 'child';
+      syncBuiltinESMExports();
+      await assert.rejects(caller.start(), /launch failed/);
+      assert.throws(() => fs.fstatSync(log), { code: 'EBADF' });
+      fail = false;
+      await caller.start();
+      assert.equal(launch.mock.callCount(), 2);
+      assert.throws(() => fs.fstatSync(log), { code: 'EBADF' });
+    } finally {
+      launch.mock.restore();
+      syncBuiltinESMExports();
+      if (previous === undefined) delete process.env.ACM_LAUNCH;
+      else process.env.ACM_LAUNCH = previous;
+    }
+  });
+
   it('outlives the client that started it', { skip: process.platform !== 'win32' }, async () => {
     ownPorts = { mcpPort: await freePort(), corePort: await freePort() };
     const transport = new StdioClientTransport({
@@ -254,11 +321,16 @@ describe('a service started by a bridge', { concurrency: false }, () => {
     const adminToken = readFileSync(join(ownData, 'admin-token.txt'), 'utf8').trim();
     const accepted = await fetch(`http://127.0.0.1:${ownPorts.mcpPort}/restart`, { method: 'POST', headers: { 'x-acm-admin-token': adminToken, connection: 'close' } });
     assert.equal(accepted.status, 200);
+    const previous = (await accepted.json()).result.pid;
+    assert.ok(Number.isInteger(previous));
     // The replacement writes to the same log; it must be able to open it.
     const log = () => readFileSync(join(ownData, 'logs', 'service.log'), 'utf8');
     await waitUntil(() => (log().match(/acm-mcp \S+ listening/g) ?? []).length === 2, 'the replacement to listen', 300);
     assert.ok(!log().includes('[ERROR]'), log());
-    assert.ok((await fetch(`http://127.0.0.1:${ownPorts.mcpPort}/healthz`)).ok);
+    const health = await fetch(`http://127.0.0.1:${ownPorts.mcpPort}/healthz`);
+    assert.ok(health.ok);
+    const current = (await health.json()).result.pid;
+    assert.ok(Number.isInteger(current) && current !== previous);
   });
 });
 
@@ -312,6 +384,10 @@ describe('MCP stdio bridge as a relay', { concurrency: false }, () => {
         if (message.method === 'initialize') {
           reply({ protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'stand-in', version: '0' }, instructions: 'said by the running service' });
         } else if (message.method === 'tools/list') {
+          if (state.listUnavailable) {
+            answer(response, { jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'list unavailable' } });
+            return;
+          }
           reply({ tools: state.tools.map(tool) });
         } else {
           state.calls.push({ params: message.params, client: request.headers['x-acm-client'], conversation: request.headers['x-acm-client-session'] });
@@ -336,6 +412,29 @@ describe('MCP stdio bridge as a relay', { concurrency: false }, () => {
       server.close();
     }
     await rm(relayBase, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+
+  it('does not repeat a tool after the receiver took it and lost the reply', async () => {
+    const taken = [];
+    const port = await listen(async (request, response) => {
+      if (request.url === '/healthz' || request.url === '/internal/v1/enroll') {
+        answer(response, { ok: true, result: { session_id: 'ses_lost', status: 'active' } });
+        return;
+      }
+      await bodyOf(request);
+      taken.push(request.url);
+      response.destroy();
+    });
+    const caller = createBridge({
+      client: 'lost', dataDir: relayBase, identityFile: join(relayBase, 'lost.json'),
+      corePort: port, mcpPort: port, autostart: true, relays: true,
+    }, () => {});
+    await caller.start();
+    const direct = await caller.invoke('create_task', {});
+    const relayed = await caller.relay('tools/call', { name: 'create_task', arguments: {} });
+    assert.equal(direct.error.code, 'CORE_UNAVAILABLE');
+    assert.ok(relayed.unavailable);
+    assert.deepEqual(taken, ['/internal/v1/tools/create_task', '/mcp']);
   });
 
   it('gives the client the tools and the instructions of the running service', async () => {
@@ -371,6 +470,22 @@ describe('MCP stdio bridge as a relay', { concurrency: false }, () => {
     assert.equal((await client.callTool({ name: 'beta', arguments: {} })).content[0].text, 'beta ran');
     await waitUntil(() => state.enrolled.at(-1)?.bridge_contract === 908, 'the new tools to be reported');
     assert.equal(state.enrolled.at(-1).bridge_tools, 2);
+  });
+
+  it('refreshes a fallback tool list once the same service answers again', async () => {
+    let changed = false;
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => { changed = true; });
+    state.listUnavailable = true;
+    try {
+      const fallback = (await client.listTools()).tools.map((entry) => entry.name);
+      assert.equal(fallback.length, 37);
+      assert.ok(fallback.includes('check_in') && fallback.includes('code_version'));
+    } finally {
+      state.listUnavailable = false;
+    }
+    await client.callTool({ name: 'check_in', arguments: {} });
+    await waitUntil(() => changed, 'a refresh after using the local copy');
+    assert.deepEqual((await client.listTools()).tools.map((entry) => entry.name), state.tools);
   });
 });
 

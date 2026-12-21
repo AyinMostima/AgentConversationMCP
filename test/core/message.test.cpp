@@ -193,6 +193,79 @@ TEST_CASE("a directed message is invisible to the sibling session of the same ve
     REQUIRE(bodies(f.read(f.claude)) == std::vector<std::string>{marker});
 }
 
+TEST_CASE("an instant message cannot wake several sessions", "[message][instant]") {
+    Fixture f;
+    json args = {{"conversation_id", f.conversation}, {"body", "send data"}, {"instant", "data_request"},
+                 {"idempotency_key", "instant"}, {"recipient_session_ids", {f.codex_one.session_id, f.codex_two.session_id}}};
+    REQUIRE(error_code([&] { f.core->messages.send(f.claude, args); }) == "INVALID_ARGUMENT");
+    args.erase("recipient_session_ids");
+    acm::Windows windows{f.core->database, f.core->events, f.time.clock()};
+    const auto a = *windows.resolve(f.codex_one, "codex", "a", std::nullopt);
+    const auto b = *windows.resolve(f.codex_two, "codex", "b", std::nullopt);
+    REQUIRE(error_code([&] { f.core->messages.send(f.claude, args, nullptr, {a, b}); }) == "INVALID_ARGUMENT");
+    const std::string direct = f.core->conversations.direct(f.claude, f.codex_one.session_id).at("conversation_id");
+    REQUIRE(error_code([&] {
+                f.core->messages.send_as_operator({{"conversation_id", direct}, {"body", "both"}, {"instant", "colab_auth"}});
+            }) == "INVALID_ARGUMENT");
+    REQUIRE(f.message_count() == 0);
+    REQUIRE(f.core->messages.send(f.claude, args, nullptr, {a}).at("instant") == "data_request");
+}
+
+TEST_CASE("an answer must refer to a visible request and reach the asker", "[message][directed]") {
+    Fixture f;
+    acm::Windows windows{f.core->database, f.core->events, f.time.clock()};
+    const auto asker = *windows.resolve(f.claude, "claude", "asker", std::nullopt);
+    const auto other = *windows.resolve(f.claude, "claude", "other", std::nullopt);
+    const json asked = f.core->messages.send(f.claude, {{"conversation_id", f.conversation}, {"body", "report back"},
+                                                       {"idempotency_key", "question"},
+                                                       {"recipient_session_ids", {f.codex_one.session_id}}}, &asker);
+    json args = {{"conversation_id", f.conversation}, {"body", "report"}, {"idempotency_key", "answer"},
+                 {"answers", asked.at("sequence")}};
+    REQUIRE(error_code([&] { f.core->messages.send(f.codex_two, args); }) == "UNKNOWN_MESSAGE");
+    args["answers"] = asked.at("message_id");
+    REQUIRE(error_code([&] { f.core->messages.send(f.codex_two, args); }) == "UNKNOWN_MESSAGE");
+    args["recipient_session_ids"] = {f.codex_two.session_id};
+    REQUIRE(error_code([&] { f.core->messages.send(f.codex_one, args); }) == "INVALID_RECIPIENT");
+    args["recipient_session_ids"] = {f.claude.session_id};
+    REQUIRE(f.message_count() == 1);
+    // Another window of the session that asked will do.
+    args["answers"] = asked.at("sequence");
+    const json result = f.core->messages.send(f.codex_one, args, nullptr, {other});
+    REQUIRE(result.at("settled").at(0).at("message_id") == asked.at("message_id"));
+}
+
+TEST_CASE("a direct message needs a peer who can read it", "[message][directed]") {
+    Fixture f;
+    const json pair = f.core->conversations.direct(f.claude, f.codex_one.session_id);
+    f.conversation = pair.at("conversation_id").get<std::string>();
+    f.core->conversations.set_members(f.conversation,
+        {{"expected_version", pair.at("config_version")},
+         {"members", {Fixture::member(f.claude), Fixture::member(f.codex_one, false, true)}}});
+    REQUIRE(error_code([&] { f.send(f.claude, "work", "no-reader"); }) == "INVALID_RECIPIENT");
+    REQUIRE(f.message_count() == 0);
+    REQUIRE(f.send(f.codex_one, "update", "from-poster").at("sequence") == 1);
+}
+
+TEST_CASE("checking in from another window leaves a targeted direct message unread", "[message][windows]") {
+    Fixture f;
+    acm::Windows windows{f.core->database, f.core->events, f.time.clock()};
+    const auto target = *windows.resolve(f.codex_one, "codex", "worker", std::nullopt);
+    const auto other = *windows.resolve(f.codex_one, "codex", "other", std::nullopt);
+    const std::string id = f.core->conversations.direct(f.claude, f.codex_one.session_id).at("conversation_id");
+    f.core->messages.send(f.claude, {{"conversation_id", id}, {"body", "private task"}, {"idempotency_key", "target"}},
+                          nullptr, {target});
+    const json skipped = f.core->messages.unread(f.codex_one, id, 10, &other);
+    REQUIRE(skipped.at("messages").empty());
+    REQUIRE(skipped.at("for_other_windows") == 1);
+    const auto receipt = [&] {
+        const json history = f.core->messages.read_all(id, json::object());
+        return receipt_status(history.at("messages").at(0), f.codex_one);
+    };
+    REQUIRE(receipt() == "available");
+    REQUIRE(bodies(f.core->messages.unread(f.codex_one, id, 10, &target)) == std::vector<std::string>{"private task"});
+    REQUIRE(receipt() == "read");
+}
+
 TEST_CASE("a retry with the same idempotency key returns the original message", "[message][idempotency]") {
     Fixture f;
     const json first = f.send(f.claude, "handoff DATA-014", "k-retry", {f.codex_one.session_id});

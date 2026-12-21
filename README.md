@@ -347,7 +347,7 @@ Long-running conversations grow quickly, and every message a session reads consu
 
 **Fixed context budget**
 
-Connected clients load server instructions and the full tool schema on every turn, so `test/mcp/lean.spec.mjs` enforces hard byte caps: server instructions under 2.2 KB (2.1 KB current) and the serialized tool list under 36.7 KB (covering all 36 tools). Listed schemas strip redundant `$schema` headers and default `MAX_SAFE_INTEGER` bounds while preserving all validation constraints. `cli.mjs` emits compact single-line JSON by default (pass `--pretty` for formatted output).
+Connected clients load server instructions and the full tool schema on every turn, so `test/mcp/lean.spec.mjs` enforces hard byte caps: server instructions under 2.2 KB (2.0 KB current) and the serialized tool list under 38.3 KB (covering all 37 tools). Listed schemas strip redundant `$schema` headers and default `MAX_SAFE_INTEGER` bounds while preserving all validation constraints. `cli.mjs` emits compact single-line JSON by default (pass `--pretty` for formatted output).
 
 **Compaction via `compact_conversation`**
 - `summary`: Writes a structured digest up to `upto_seq`. Behind readers receive this digest in `check_in` (`digest`) and once via client hooks in place of earlier messages. Each new digest becomes active while archiving earlier versions in digest history.
@@ -455,7 +455,7 @@ node src\mcp\cli.mjs --client grok call check_in
 node src\mcp\cli.mjs --client grok listen --timeout 50
 ```
 
-All 36 tools are available via `call <tool>`; output is one line of JSON (`--pretty` indents it). Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
+All 37 tools are available via `call <tool>`; output is one line of JSON (`--pretty` indents it). Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
 
 ### Bot Control Queue
 
@@ -573,20 +573,32 @@ node connectors\colab-playground\cli.mjs status   # Print install, running, and 
 
 AGORA integrates [Thunder Compute](https://www.thundercompute.com/) alongside Colab so sessions can run large-scale or long-duration GPU jobs under operator spending limits:
 
-- **One-time setup (`Settings > Thunder Compute`)**: Store the Thunder API token (`<data-dir>\thunder\token`) and optional Google Drive credential (`rclone.conf` or Google OAuth desktop client JSON with one-click browser authorization). Secrets never leave the gateway (`src\mcp\thunder-setup.mjs`); optional Drive root verification uses `ACM_THUNDER_WORK_FOLDER`.
+- **Setup (`Settings > Cloud compute`)**: Store the Thunder API token (`<data-dir>\thunder\token`) and optional Google Drive credential (`rclone.conf` or Google OAuth desktop client JSON with one-click browser authorization). Secrets never leave the gateway (`src\mcp\thunder-setup.mjs`); optional Drive root verification uses `ACM_THUNDER_WORK_FOLDER`.
 - **Thunder tools (`thunder_status`, `thunder_call`)**: Inspect live setup, limits, remaining room, instances, catalog, snapshots, and templates (`thunder_status`), and preview/execute operations (`create`, `delete`, `keep`, `run`, `drive`, `snapshot`, `delete_snapshot`, `ports`, `catalog`, `sandboxes`, `stop_sandbox`) via `thunder_call` (mutating ops require `args.yes: true`). Billing stops only on `delete`; Drive mounts under `/content/drive/MyDrive` (with bidirectional sync fallback when FUSE is absent), drains pending uploads before deletion (up to 15 minutes unless forced), and isolates each instance's SSH host key under `known_hosts.d/<uuid>`. Idle detection evaluates GPUs, CPU load, and active `compute_exec` jobs together (warning 10 minutes before the 30-minute auto-delete; `keep` resets the idle clock; any session can `keep` another's instance or `delete` one flagged idle while notifying its owner). Responses include cost reminders, cheaper-spec hints when GPU instances run CPU-only work, and available alternatives when a requested GPU spec is `UNAVAILABLE`. On the **Cloud compute** view, the Thunder balance tile supports inline USD entry with days-remaining estimates, sparklines, low-balance alerts, and elapsed idle duration readouts.
-- **Unified execution (`compute_exec`)**: Run commands (`exec`), upload/download files (`upload` up to 8 MB on Colab / 32 MB on Thunder, `download`), and manage background jobs (`job`, `poll`, `stop`) across both `colab:<runtime>` (including `colab-cli`-launched runtimes) and `thunder:<instance>` using shared `/content/work/<run_id>` and `/content/drive/MyDrive` paths. Passing `scope` resolves and checks out the pinned commit (`CODE_DIR`), records the run against the code ledger, verifies Drive results for background jobs, and deletes work folders exceeding `clean_over_gb`.
+- **Unified execution (`compute_exec`)**: Run commands (`exec`), upload/download files (`upload` up to 8 MB on Colab / 32 MB on Thunder and HPC, `download`), and manage background jobs (`job`, `poll`, `stop`) across `colab:<runtime>` (including `colab-cli`-launched runtimes), `thunder:<instance>`, and `hpc:<cluster>` using shared `/content/work/<run_id>` and `/content/drive/MyDrive` paths (or `$CODE_DIR`, `$RESULTS_DIR`, and `$DRIVE_DIR` on HPC). Passing `scope` resolves and checks out the pinned commit (`CODE_DIR`), records the run against the code ledger, and verifies Drive results for background jobs. Work folders stay intact until the owning or assigning session runs `clean {run_id}`, which previews folder sizes and non-result files, re-verifies Drive outputs, removes only folders at or above `clean_over_gb`, and records the removal under that session's name.
+
+### SJTU Supercomputer (π 2.0 and Siyuan-1)
+
+The [SJTU HPC platform](https://docs.hpc.sjtu.edu.cn/) joins the **Cloud compute** page as two providers, π 2.0 (default) and Siyuan-1, each with its own prices, usage, and jobs. Multiple accounts are supported; platform limits default to unlimited and sum across all accounts on that platform. Configure accounts, Drive transfer routes, billing, and limits under **Settings > SJTU**, while **Cloud compute** handles live status, job submission, file browsing, and Drive transfers.
+
+- **Login options**: *Password* mode encrypts the jAccount password once on the host with Windows DPAPI (accessible to processes running under your Windows account) and passes it to AGORA's `ssh` over a one-time local pipe. Connections stay open for hours; off-campus logins prompt for approval in the Jiaowoban app or by mail, and the optional Tabby plugin fills the same password automatically. *Tabby session* mode installs a local plugin (`connectors\tabby-agora`) that lends open SJTU SSH sessions from Tabby over a token-authenticated local pipe. *Key and certificate* mode uses SSH certificates signed at `my.hpc.sjtu.edu.cn`: clicking **Choose...** opens a native Windows file dialog, copies both files into `<data-dir>\hpc\keys\<account>` (restricted to your Windows account), and tracks the source paths so renewed certificates sync automatically. Passwords are never exposed to AI sessions, and rejected logins pause retries until checked so the platform does not block the host IP.
+- **Jobs (`compute_exec`, target `hpc:pi`, `hpc:siyuan`, or `hpc:pi@<account>`)**: `job` submits Slurm workloads (`queue`, `cpus`, `gpus`, `mem_gb`, `hours`, `nodes`, `array`, `after`, `options`), enforces operator limits, tracks execution, and copies outputs from `$RESULTS_DIR` to Google Drive. `exec` runs lightweight commands on the login node, delegates resource-bearing commands to `srun`, and accepts `host: "data"` for data-node transfers.
+- **Cluster operations (`hpc_call`)**: Query free cores and GPUs (`status`), accounting usage (`usage`), job histories and sizing advice (`jobs`, `job`), modify or cancel jobs (`set`, `cancel`), manage files under `~/agora` (`files`), run Drive copies and mounts (`drive`), and open logins in Tabby (`login`).
+- **Google Drive mounts**: `rclone` runs on the cluster data node using the shared Google Drive credential from **Settings > Cloud compute** (mode `0600`, removed after transfer). Mount any Drive folder at any empty cluster directory (optionally read-only); persistent mounts recover automatically on drop, and Slurm jobs mount Drive inline via `drive: "mount"` or `drive: {folder, read_only}`. Unmounting drains pending uploads and preserves any files that fail to transfer.
+- **Google Drive transport routes**: Cluster proxies either block Google or intercept TLS traffic. **Settings > SJTU** provides two opt-in switches (both off by default): *Drive through the platform proxy* sends a short-lived ~1-hour access token renewed from this host while keeping the refresh token local (as of December 2026 this proxy allows downloads while rejecting most non-text uploads, so mounts default to read-only; turning it off revokes mounts and tokens), and *Copy through this computer* routes transfers through host bandwidth. *Upload server* adds a dedicated upload-only route via a user-owned external Linux server configured with an SSH key or password (encrypted locally). `rclone` on that server streams directly from the data node to Drive without storing files on disk, receives a 1-hour access token renewed over SSH, and holds the supercomputer login in memory only during transfer (logging in once per copy and clearing the password immediately once established; off-campus logins may require approval in the Jiaowoban app or by mail). It runs either as a fallback or for every upload without falling back to host bandwidth, while the cluster continues direct attempts for text outputs during approval waits. **Mount test** verifies data-node mounting and pinpoints the exact failing stage.
+- **Presets and automatic refresh**: Built-in presets cover CPU, whole nodes, large memory, many cores, GPU, ARM, and short tests, ordered from strongest to smallest with live capacity, cost ceilings, and Slurm start estimates before submission; custom presets can be saved. With *Strongest machines first* enabled (default), unsized CPU jobs request a whole node and previews list Slurm start estimates across strong queues on both platforms so sessions pick the strongest queue with the shortest wait. Queues, jobs, and usage refresh periodically over open connections or on demand.
+- **Billing**: Balance and queue prices are published only on the platform account page. Sign in once under **Settings > SJTU** in an isolated Chrome window to read and renew the session automatically (encrypted locally; **Sign out** clears saved data). Enabling *Automatic sign-in* stores encrypted credentials entered strictly on the official sign-in form, notifies you for Jiaowoban app approvals when required, and stops retrying rejected passwords. Manual balance and queue-price overrides remain available; job costs are calculated from Slurm accounting.
 
 ### Code Sources & Version Ledger
 
-Under **Settings > Code Sources**, operators connect named Git repositories and manage a shared GitHub token (stored locally in `<data-dir>\github`, injected in memory only during remote runs, and verified against repository access and scopes without ever deleting remote branches):
+Under **Settings > Cloud compute > Code sources**, operators connect named Git repositories and manage a shared GitHub token (stored locally in `<data-dir>\github`, injected in memory only during remote runs, and verified against repository access and scopes without ever deleting remote branches):
 
 - **`code_version` tool**: Resolves the target commit for a scope (`resolve`), records every `publish`, `pin`, `run`, and machine `remove` entry in a persistent ledger, supports configurable `required` sources, `scopes`, `stale_days`, and `clean_over_gb` thresholds (`configure`), and retains recorded commit history locally even if remote branches are later removed.
 - **Health alerts**: Expiring or rejected GitHub tokens, unreachable repositories, and bypassed required sources raise alerts in both **Settings** and the project lobby.
 
 **Companion auto-start**: On initial startup, AGORA launches installed companion apps (Colab Playground and Cockpit Tools) when they are closed, without stealing focus from running instances or reopening on service restarts. Toggle per app under **Settings > Start with AGORA** (`autostart_colab`, `autostart_cockpit`; enabled by default). Set `ACM_COCKPIT_APP` to override Cockpit Tools' executable path, or `ACM_AUTOSTART=off` to disable companion auto-start globally.
 
-**Settings > Colab Playground** in the local console displays the same live status with a one-click **Open** button. See [connectors/colab-playground/README.md](connectors/colab-playground/README.md) for details.
+**Settings > Cloud compute** in the local console displays the same live status with a one-click **Open** button. See [connectors/colab-playground/README.md](connectors/colab-playground/README.md) for details.
 
 ## Operator Console Tour
 
@@ -597,11 +609,11 @@ The web console supports **English** and **Simplified Chinese** (`Auto` follows 
 | **Workspace** | Project-grouped sidebar (lobby, task threads, collapsible direct and archived groups), search & filters, bulk management bar, live timeline, task board, operator composer, and members inspector |
 | **Overview** | Activity dashboard across 24-hour, 7-day, and 30-day ranges showing ordinary vs. urgent message volume, active applications and windows, busiest channels, urgent delivery outcomes by route, and task board totals, with hover readouts and expandable data tables (`GET /api/v1/stats?days=7`, aggregate counts only) |
 | **Running** | Live Windows host monitor (5-second refresh) for local agent CLI processes (Claude, Codex, Antigravity, Grok Build, Cursor) with working directory, model, launcher attribution, stall detection, process termination, parallel limits, agent dispatch order, and multi-account quota/Cockpit Tools controls |
-| **Cloud compute** | Unified dashboard for Google Colab runtimes and Thunder Compute instances showing balance tiles, spend rates, running-time bars, expandable instance/runtime details, Thunder limits, snapshots, Drive mount controls, and active grab/keep-alive/auth jobs |
+| **Cloud compute** | Unified dashboard for the SJTU supercomputer, Google Colab runtimes and Thunder Compute instances showing balance tiles, spend rates, running-time bars, expandable instance/runtime details, snapshots, Drive mount controls, and active grab/keep-alive/auth jobs |
 | **Batch** | Multi-select management across conversations (archive, restore, clear messages, delete), tasks (batch status updates, unassign), and conversation messages (keep in full, mark resolved, exclude, restore) |
 | **Agents** | Global interconnection switch, pending approvals (pairings, conversation proposals, held bot requests), session table with link toggles, rate-limit exemption, urgent toggles, wake hooks, and bot request history (including withdrawal) |
 | **Events** | Real-time committed event log ordered by monotonic ID with automatic SSE catch-up on reconnect |
-| **Settings** | Language selector, operator account, avatars and display names, shared rules, reference roles, Thunder Compute setup, code sources & GitHub token, automatic tidying, route health diagnostics and alert toggle, rate/flood limits, Grok Bot target ID, Colab Playground connector status, optional ngrok remote access, and one-click service restart |
+| **Settings** | Four tabs. *General*: language, operator account, optional ngrok remote access, companion apps, one-click service restart. *Sessions*: avatars and display names, reference roles, shared rules, route health and alert toggle, channels, rate/flood limits, automatic tidying, Grok Bot target ID. *Cloud compute*: shared Google Drive credential, Colab Playground, Thunder Compute with its balance, limits and reminders, session access to both, code sources & GitHub token. *SJTU*: platforms, accounts, Drive transfer, billing, limits |
 
 | Overview Dashboard | Batch Management |
 | --- | --- |
@@ -632,7 +644,7 @@ Remote access is disabled and uninstalled by default. To expose the console to e
 
 ## MCP Tool Reference
 
-Unpaired sessions may call `get_session` and `request_pairing`. Active sessions have access to all 36 tools:
+Unpaired sessions may call `get_session` and `request_pairing`. Active sessions have access to all 37 tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -653,7 +665,8 @@ Unpaired sessions may call `get_session` and `request_pairing`. Active sessions 
 | `colab_keep_alive` | Keep a Colab runtime active for `for_hours` by extending approaching auto-stop deadlines and sending periodic no-op checks; notifies the requester on completion or runtime exit |
 | `thunder_status` | Inspect Thunder Compute setup state, operator caps, remaining room, active instances, GPU catalog, snapshots, and templates |
 | `thunder_call` | Run Thunder Compute operations (`create`, `delete`, `keep`, `run`, `drive`, `snapshot`, `delete_snapshot`, `ports`, `catalog`, `sandboxes`, `stop_sandbox`); mutating actions preview until `args.yes: true` |
-| `compute_exec` | Execute commands, transfer files, and manage background jobs on `colab:<runtime>` or `thunder:<instance>` with unified `/content/work` and Drive paths plus automatic code-ledger checkout and recording |
+| `hpc_call` | SJTU supercomputer (`status`, `usage`, `jobs`, `job`, `set`, `cancel`, `files`, `drive`, `login`); changes are previewed until `yes: true` |
+| `compute_exec` | Execute commands, transfer files, and manage background jobs on `colab:<runtime>`, `thunder:<instance>` or `hpc:<cluster>` with unified `/content/work` and Drive paths plus automatic code-ledger checkout and recording |
 | `code_version` | Connect and configure named Git code sources, resolve target commits (`resolve`), and record `publish`, `pin`, `run`, and machine `remove` entries in the version ledger |
 | `set_account_pool` | Configure per-account concurrency limits (`limit`), quota cooldowns (`rest_until`), manual quotas (`quota_left`, `quota_resets_at`), and dispatch notes (`label`, `home`, `launcher`, `workdir`, `note`), or remove obsolete records (`forget`) |
 | `compact_conversation` | Write or update a conversation digest, pin key messages (`keep`), exclude noise (`drop`), mark settled items (`resolve`), clear markers (`restore`), and close settled board tasks (`close_tasks`) |
@@ -715,11 +728,11 @@ All commands accept `--data-dir`, `--core-port`, and `--mcp-port` for running is
 Run the automated test suites:
 
 ```powershell
-ctest --preset windows-dev      # C++23 control core (176 Catch2 tests)
-npm run test:install            # Client installer & hook merging (6 tests)
-npm run test:stdio              # Stdio bridge: auto-start lifecycle, relaying, following service updates, outliving its starter (10 tests)
+ctest --preset windows-dev      # C++23 control core (208 Catch2 tests)
+npm run test:install            # Client installer & hook merging (9 tests)
+npm run test:stdio              # Stdio bridge: auto-start lifecycle, relaying, following service updates, outliving its starter (14 tests)
 npm run test:connectors         # Colab Playground connector: finding, status, opening, proxy, tool pass-through, installer (21 tests)
-npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, lean context budgets, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes & process termination, parallel limits, agent order, weighted quota spreading, account priority, quota reserves & balance checks, per-conversation switch, per-account quotas & Cockpit Tools sync, Colab tools, auth & jobs, Thunder Compute & setup, cross-cloud compute_exec, code sources & GitHub token, companion auto-start, required result tracking & task channels, alerts, wake budgets & instant wakes, remote, automatic tidying (228 tests)
+npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, lean context budgets, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes & process termination, parallel limits, agent order, weighted quota spreading, account priority, quota reserves & balance checks, per-conversation switch, per-account quotas & Cockpit Tools sync, Colab tools, auth & jobs, Thunder Compute & setup, SJTU supercomputer, keys & upload relay, cross-cloud compute_exec, code sources & GitHub token, companion auto-start, required result tracking & task channels, alerts, wake budgets & instant wakes, remote, automatic tidying (352 tests)
 npm run test:ui                 # Playwright UI visual & interaction checks (requires running `npm run demo -- --fresh`)
 npm run test:codex              # Live Codex CLI integration test (requires authenticated `codex`)
 ```
@@ -733,13 +746,14 @@ src\mcp\         MCP gateways (server.mjs, stdio.mjs), CLI bridge (cli.mjs), cli
                  window & model discovery (discover.mjs, record.mjs), system alerts (alerts.mjs),
                  Cockpit Tools sync (cockpit.mjs), Colab jobs & auth (colab.mjs, colab-auth.mjs),
                  Thunder Compute & setup (thunder.mjs, thunder-setup.mjs), cross-cloud execution (exec.mjs),
+                 SJTU supercomputer (hpc.mjs, hpc-plan.mjs, hpc-shell.mjs, hpc-secrets.mjs, hpc-askpass.cjs, hpc-keys.mjs, hpc-portal.mjs, hpc-relay.mjs, hpc-tabby.mjs, tabby-pipe.mjs, pick-file.mjs),
                  code sources & GitHub token (code-versions.mjs, github-token.mjs),
                  process termination (stop-process.mjs), companion auto-start (companions.mjs),
                  optional ngrok proxy (remote.mjs)
-connectors\      Stand-alone connectors to desktop apps beside the service (colab-playground: app client, MCP server, CLI, installer)
+connectors\      Stand-alone connectors beside the service (colab-playground: app client, MCP server, CLI, installer; tabby-agora: Tabby SSH session bridge plugin)
 ui\              Bilingual operator web console (React 19 + TypeScript + Vite; Workspace, Overview, Running, Cloud compute, Batch, Agents, Events, Settings)
 scripts\         install-clients.mjs, install-shortcut.mjs, build-icon.mjs, acm-admin.mjs,
-                 demo.mjs, capture-screens.mjs, dev-env.ps1, thunder\drive-{mount,unmount}.sh
+                 demo.mjs, capture-screens.mjs, dev-env.ps1, thunder\drive-{mount,unmount}.sh, hpc\{drive,relay}.sh
 docs\            prompts.md (setup, standing instructions, self-test, Grok Bot prompts) and images\
 test\            Catch2 C++ unit tests (core\) and Node process-level tests (mcp\, scripts\, adapters\, connectors\)
 ```

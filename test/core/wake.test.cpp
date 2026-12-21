@@ -284,6 +284,53 @@ TEST_CASE("with delivery switched on the signal carries the instructions and tak
     REQUIRE_FALSE(plain.at(0).at("body").contains("requests"));
 }
 
+TEST_CASE("removing a hook in flight keeps the receipt for the work it carried", "[wake][delivery]") {
+    Fixture f;
+    const auto& host = f.grok.session_id;
+    f.wake.set(host, {{"url", kUrl}, {"key", kKey}, {"include_text", true}});
+    f.queue_work();
+    const json due = f.signals();
+    REQUIRE(due.at(0).at("body").at("requests").size() == 1);
+    f.wake.remove(host);
+    REQUIRE_NOTHROW(f.accept(due));
+    REQUIRE(f.wake.find(host).is_null());
+    REQUIRE(f.bots.list(f.claude, json::object()).at("requests").at(0).at("status") == "taken");
+    f.pass(acm::WakeHooks::kLostAfterSeconds + 1);
+    REQUIRE(f.wake.set(host, {{"url", kUrl}, {"key", kKey}}).at("sent_last_hour") == 1);
+    REQUIRE(f.signals().empty());
+}
+
+TEST_CASE("only work the recipient can still act on wakes it", "[wake][due]") {
+    Fixture f;
+    acm::Conversations conversations{f.database, f.events, f.time.clock()};
+    acm::Messages messages{f.database, f.events, conversations, f.time.clock()};
+    const auto& host = f.grok.session_id;
+    f.wake.set(host, {{"url", kUrl}, {"key", kKey}});
+    const json pair = conversations.direct(f.claude, host);
+    const std::string id = pair.at("conversation_id");
+    const json sent = messages.send(f.claude, {{"conversation_id", id}, {"body", "check this"},
+                                               {"urgent", true}, {"idempotency_key", "check"}});
+    SECTION("withdrawn before the first signal") {
+        messages.acknowledge(f.claude, {{"message_id", sent.at("message_id")}});
+    }
+    SECTION("resolved before the first signal") {
+        conversations.compact(nullptr, {{"conversation_id", id}, {"resolve", {1}}}, "operator");
+    }
+    SECTION("the reader lost membership before the reminder") {
+        messages.unread(f.grok, id, 10);
+        conversations.set_members(id, {{"expected_version", pair.at("config_version")},
+                                        {"members", {{{"session_id", f.claude.session_id}}}}});
+    }
+    SECTION("the recipient lost read access") {
+        conversations.set_members(id, {{"expected_version", pair.at("config_version")},
+                                        {"members", {{{"session_id", f.claude.session_id}},
+                                                     {{"session_id", host}, {"can_read", false}, {"can_write", true}}}}});
+    }
+    REQUIRE(f.signals().empty());
+    f.pass(acm::WakeHooks::kOwedAfterSeconds + 1);
+    REQUIRE(f.signals().empty());
+}
+
 TEST_CASE("a session that owes results is signalled until they are there", "[wake][owed]") {
     Fixture f;
     acm::Conversations conversations{f.database, f.events, f.time.clock()};

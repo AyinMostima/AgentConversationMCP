@@ -6,8 +6,9 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -66,8 +67,46 @@ describe('starting the service', { concurrency: false }, () => {
     assert.equal(service.child.exitCode, null);
     const still = await service.admin('GET', '/api/v1/bootstrap');
     assert.equal(still.event_watermark, before.event_watermark);
-    assert.ok((await fetch(`${service.mcpBase}/healthz`)).ok);
+    const health = await fetch(`${service.mcpBase}/healthz`);
+    assert.ok(health.ok);
+    assert.equal((await health.json()).result.pid, service.child.pid);
     assert.ok(!service.output.join('').includes('exited unexpectedly'));
+  });
+
+  it('recognizes a replacement even when every restart poll gets a healthy reply', async () => {
+    const dataDir = mkdtempSync(join(base, 'restart-'));
+    writeFileSync(join(dataDir, 'admin-token.txt'), 'test-only');
+    let polls = 0;
+    const server = createServer((request, response) => {
+      // The old gateway answers once more while it stops. The next poll reaches its replacement.
+      const result = request.url === '/restart' ? { restarting: true, pid: 41 } : { status: 'ok', pid: ++polls === 1 ? 41 : 42 };
+      response.end(JSON.stringify({ ok: true, result }));
+    });
+    await new Promise((done, fail) => server.once('error', fail).listen(0, '127.0.0.1', done));
+    try {
+      const port = String(server.address().port);
+      const args = [join(repoRoot, 'scripts', 'acm-admin.mjs'), 'restart', '--data-dir', dataDir, '--core-port', port, '--mcp-port', port];
+      const { stdout } = await promisify(execFile)(process.execPath, args, { timeout: 10000 });
+      assert.match(stdout, /service restarted/);
+      assert.equal(polls, 2);
+    } finally {
+      await new Promise((done) => server.close(done));
+    }
+  });
+
+  it('does not report a stopped service when only the gateway is unreachable', async () => {
+    const dataDir = join(base, 'missing-gateway');
+    const ports = { mcpPort: await freePort(), corePort: await freePort() };
+    const service = await startService({ dataDir, ...ports });
+    cleanup.push(() => service.stop());
+    const args = [join(repoRoot, 'scripts', 'acm-admin.mjs'), 'stop', '--data-dir', dataDir,
+      '--core-port', String(ports.corePort), '--mcp-port', String(await freePort())];
+    await assert.rejects(promisify(execFile)(process.execPath, args), (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /control service.*still be running/);
+      return true;
+    });
+    assert.ok((await fetch(service.coreUrl + '/healthz')).ok);
   });
 
   it('clients that start it in the same instant end up with one service', async () => {

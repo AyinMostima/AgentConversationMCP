@@ -6,7 +6,7 @@
 // removed, recorded. Skipped where WSL Ubuntu is not installed.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -47,7 +47,10 @@ const thunder = {
   instance: (key) => ({ name: key }),
   async sh(instance, script, { input = '' } = {}) {
     calls.push({ kind: 'thunder', script, input });
+    const starts = stall !== undefined && script.includes('.agora/command.sh');
+    if (starts && stall === 'before') return new Promise(() => undefined);
     const result = await wsl(`${input}${script}\n`);
+    if (starts) return new Promise(() => undefined);
     return { code: result.code, stdout: result.out, stderr: '' };
   },
   ensureDrive: async () => ({ state: 'fuse', path: `${root}/content/drive/MyDrive`, remote: 'gdrive:' }),
@@ -95,6 +98,10 @@ const github = { state: () => ({ state: 'ok' }), value: () => TOKEN, gitEnv: () 
 const callCore = async (token, tool, args) => ({ ok: true, result: { session_id: session, label: 'tester', window: 'claude-test', conversation_id: null, asked: { tool, args } } });
 
 let exec;
+let options;
+// The start of a job whose answer never comes: after the machine did it, or before.
+let stall;
+let dropReceipt = 0;
 const call = (target, op, args) => exec.handle('t', 'compute_exec', { target, op, args });
 const local = (path) => join(machine, ...path.slice(root.length).split('/').filter(Boolean));
 
@@ -138,7 +145,7 @@ esac
   execFileSync('git', ['-c', 'core.autocrlf=false', 'add', '.'], { cwd: repo });
   execFileSync('git', ['-c', 'core.autocrlf=false', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'attributes'], { cwd: repo });
   commits.three = git('rev-parse', 'HEAD');
-  exec = startExec({
+  options = {
     dataDir: join(base, 'data'),
     callCore,
     thunder,
@@ -160,9 +167,14 @@ esac
       if (!existsSync(at)) return { entries: [] };
       const entries = readdirSync(at, { recursive: true }).map((name) => ({ name, info: statSync(join(at, name)) })).filter(({ info }) => info.isFile())
         .map(({ name, info }) => ({ Path: name.replaceAll('\\', '/'), Size: info.size, ModTime: info.mtime.toISOString(), Hashes: { sha256: createHash('sha256').update(readFileSync(join(at, name))).digest('hex') } }));
+      if (dropReceipt > 0) {
+        dropReceipt -= 1;
+        return { entries };
+      }
       return { entries, ...(existsSync(join(at, 'RECEIPT.json')) ? { receipt: readFileSync(join(at, 'RECEIPT.json'), 'utf8') } : {}) };
     },
-  });
+  };
+  exec = startExec(options);
 });
 
 after(async () => {
@@ -270,7 +282,7 @@ test('a job writes results to Drive, is checked there, and a small work folder i
   assert.equal(readFileSync(join(drive, 'WORK_DRIVE', '40_RUNS', 't1', 'run.log'), 'utf8').trim(), 'logged');
 });
 
-test('over clean_over_gb the work folder is removed after the check, and that is recorded', { skip }, async () => {
+test('a large work folder stays until a session decides: shown first, checked on Drive anew, recorded under its name', { skip }, async () => {
   cleanOver = 0;
   const started = await call('thunder:box', 'job', { command: 'mkdir -p "$RESULTS_DIR"; head -c 2048 /dev/urandom > "$RESULTS_DIR/r.bin"; cd "$RESULTS_DIR" && python3 -c "import hashlib,json; json.dump({\'files\': {\'r.bin\': hashlib.sha256(open(\'r.bin\',\'rb\').read()).hexdigest()}}, open(\'RECEIPT.json\',\'w\'))"', scope: 'paper-x', results: 'WORK_DRIVE/40_RUNS/t2', yes: true });
   assert.equal(started.ok, true, JSON.stringify(started));
@@ -278,8 +290,24 @@ test('over clean_over_gb the work folder is removed after the check, and that is
   assert.equal(done.check.verified, true, JSON.stringify(done));
   assert.equal(done.check.checked_by, 'drive');
   assert.match(done.check.receipt, /^ok \(1 of 1 confirmed by Drive's sha256\)/);
-  assert.equal(done.cleanup.removed, true);
+  assert.equal(done.cleanup.removed, false);
+  assert.match(done.cleanup.why, /still there: .*compute_exec clean/);
+  const asked = { run_id: started.result.run_id };
+  writeFileSync(join(local(started.result.run_dir), 'only here.tmp'), 'x'.repeat(5000));
+  const { preview } = (await call('thunder:box', 'clean', asked)).result;
+  assert.deepEqual([preview.would_remove.map((one) => one.path), preview.not_in_results.files, preview.not_in_results.largest], [[started.result.run_dir], 1, ['only here.tmp (0 MB)']]);
+  assert.ok(existsSync(local(started.result.run_dir)), 'a preview removes nothing');
+  assert.equal((await call('colab:rt', 'clean', { ...asked, yes: true })).error.code, 'INVALID_ARGUMENT');
+  // Gone from Drive meanwhile: the copy on the machine is the last one.
+  const there = join(drive, 'WORK_DRIVE', '40_RUNS', 't2');
+  renameSync(there, `${there}-away`);
+  assert.equal((await call('thunder:box', 'clean', { ...asked, yes: true })).error.code, 'NOT_VERIFIED');
+  assert.ok(existsSync(local(started.result.run_dir)));
+  renameSync(`${there}-away`, there);
+  const gone = await call('thunder:box', 'clean', { ...asked, yes: true });
+  assert.equal(gone.result?.removed, true, JSON.stringify(gone));
   assert.ok(!existsSync(local(started.result.run_dir)));
+  assert.match((await call('thunder:box', 'clean', asked)).result.why, /nothing of it is there/);
   const removal = records.at(-1).entry;
   assert.equal(removal.kind, 'remove');
   assert.equal(removal.run_id, started.result.run_id);
@@ -294,6 +322,7 @@ test('a receipt that does not match keeps everything', { skip }, async () => {
   assert.equal(done.check.verified, false);
   assert.match(done.check.receipt, /^bad \(0 of 1/);
   assert.equal(done.cleanup.removed, false);
+  assert.equal((await call('thunder:box', 'clean', { run_id: started.result.run_id, yes: true })).error.code, 'NOT_VERIFIED');
   assert.ok(existsSync(local(started.result.run_dir)));
   cleanOver = 1;
 });
@@ -391,6 +420,52 @@ test('a runtime Playground cannot reach is worked through the colab command line
   const once = await call('colab:cli-rt', 'exec', { command: 'echo once', yes: true });
   assert.equal(once.result.exit, null);
   assert.match(once.result.error, /shell ended before the command did/);
+});
+
+test('a receipt that is there and did not come is read again, and is never taken for none', { skip }, async () => {
+  const command = 'mkdir -p "$RESULTS_DIR"; echo r > "$RESULTS_DIR/r.txt"; cd "$RESULTS_DIR" && python3 -c "import hashlib,json; json.dump({\'files\': {\'r.txt\': hashlib.sha256(open(\'r.txt\',\'rb\').read()).hexdigest()}}, open(\'RECEIPT.json\',\'w\'))"';
+  dropReceipt = 2;
+  const again = await call('colab:rt', 'exec', { command, results: 'WORK_DRIVE/receipt-1', yes: true });
+  assert.equal(again.result.check.verified, true, JSON.stringify(again));
+  assert.match(again.result.check.receipt, /^ok/);
+  dropReceipt = 99;
+  const never = await call('colab:rt', 'exec', { command, results: 'WORK_DRIVE/receipt-2', yes: true });
+  dropReceipt = 0;
+  assert.deepEqual([never.result.check.verified, never.result.check.receipt], [false, 'is there and could not be read']);
+});
+
+test('a file too large to bring here is not read through first', { skip }, async () => {
+  await wsl(`truncate -s 3G ${root}/content/huge.bin`);
+  const before = calls.length;
+  const answer = await call('thunder:box', 'download', { from: `${root}/content/huge.bin`, to: join(base, 'huge.bin'), yes: true });
+  await wsl(`rm -f ${root}/content/huge.bin`);
+  assert.equal(answer.error.code, 'TOO_LARGE');
+  assert.ok(!calls.slice(before).some((entry) => entry.script.includes('sha256sum')));
+});
+
+test('a job that was being started when the service stopped is asked for, not given up and not started again', { skip }, async () => {
+  for (const when of ['after', 'before']) {
+    const mark = `${root}/content/ran-${when}`;
+    stall = when;
+    void call('thunder:box', 'job', { command: `echo ran >> ${mark}; sleep 2`, name: `cut-${when}`, yes: true });
+    const file = join(base, 'data', 'exec', 'jobs.json');
+    const entry = () => JSON.parse(readFileSync(file, 'utf8')).find((one) => one.name === `cut-${when}`);
+    const there = join(machine, 'content', `ran-${when}`);
+    for (let n = 0; n < 60 && (entry()?.phase !== 'starting' || (when === 'after' && !existsSync(there))); n += 1) await new Promise((done) => setTimeout(done, 250));
+    const { run_id } = entry();
+    await exec.stop();
+    stall = undefined;
+    exec = startExec({ ...options, tickMs: 300, pollMs: 300 });
+    const seen = await until('thunder:box', run_id);
+    if (when === 'after') {
+      assert.deepEqual([seen.state, seen.exit], ['done', 0], JSON.stringify(seen));
+      assert.equal(readFileSync(there, 'utf8'), 'ran\n');
+    } else {
+      assert.equal(seen.state, 'failed', JSON.stringify(seen));
+      assert.match(seen.error, /restarted before the job started/);
+      assert.equal(existsSync(there), false);
+    }
+  }
 });
 
 test('unknown runs and ops are refused plainly', { skip }, async () => {

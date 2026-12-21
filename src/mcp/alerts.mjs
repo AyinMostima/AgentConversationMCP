@@ -96,7 +96,7 @@ export function findProblems(state, now = Date.now()) {
       } else if (age(hook.last_ok_at) > LOST_FOR_MS && age(hook.last_attempt_at) < 2 * LOST_FOR_MS) {
         problems.push({ key: `wake-lost:${session.session_id}`, title: `AGORA: Wake trigger unreachable for ${name(session)}`, text: refusal(hook.last_detail) });
       }
-    } else if (hook !== undefined && hook.last_status === 'ok' && waiting.length > 0 && age(hook.last_ok_at) > SILENT_AFTER_MS && (session.host_seen_at === null || session.host_seen_at < hook.last_ok_at)) {
+    } else if (hook !== undefined && hook.last_status === 'ok' && age(hook.last_ok_at) > SILENT_AFTER_MS && waiting.some((entry) => entry.created_at <= (hook.last_attempt_at ?? hook.last_ok_at)) && (session.host_seen_at === null || session.host_seen_at < hook.last_ok_at)) {
       problems.push({ key: `wake-silent:${session.session_id}`, title: `AGORA: ${name(session)} did not pull queued work`, text: `The wake signal succeeded, while ${waiting.length} request(s) remain queued. Check that the client app is running and connected to this machine.` });
     } else if (hook === undefined && waiting.length > 0 && age(session.host_seen_at) > LISTENING_MS && Math.max(...waiting.map((entry) => age(entry.created_at))) > UNATTENDED_AFTER_MS) {
       problems.push({ key: `no-trigger:${session.session_id}`, title: `AGORA: ${waiting.length} queued bot request(s) waiting`, text: `${name(session)} is offline with no wake hook configured. Run the auto-trigger setup prompt once.` });
@@ -201,29 +201,39 @@ export function startAlerts({ coreUrl, adminToken, dataDir, intervalMs = 30000, 
         }
       }
       for (const problem of problems) {
-        const last = announced.get(problem.key);
-        if (last !== undefined && Date.now() - last < REMIND_AFTER_MS) {
-          continue;
+        let notice = announced.get(problem.key);
+        if (notice === undefined || Date.now() - notice.at >= REMIND_AFTER_MS) {
+          notice = { at: Date.now() };
+          announced.set(problem.key, notice);
+          try {
+            mkdirSync(join(dataDir, 'logs'), { recursive: true });
+            appendFileSync(join(dataDir, 'logs', 'alerts.log'), `${new Date().toISOString()} ${problem.title}: ${problem.text}\n`);
+          } catch {
+            // The log is a convenience.
+          }
+          say(`alert: ${problem.key}`);
+          if (envelope.result.settings.alerts_enabled !== false) {
+            notify(problem);
+          }
+          if (problem.lobby) {
+            // A lost reply must retry the same message with the same key.
+            notice.pending = JSON.stringify({ body: `[AGORA] ${problem.title.replace(/^AGORA: /, '')}. ${problem.text}`.slice(0, 1000), idempotency_key: `alert-${problem.key}-${notice.at}`.slice(0, 128) });
+          }
         }
-        announced.set(problem.key, Date.now());
-        try {
-          mkdirSync(join(dataDir, 'logs'), { recursive: true });
-          appendFileSync(join(dataDir, 'logs', 'alerts.log'), `${new Date().toISOString()} ${problem.title}: ${problem.text}\n`);
-        } catch {
-          // The log is a convenience.
-        }
-        say(`alert: ${problem.key}`);
-        if (problem.lobby && lobby !== undefined) {
-          // The sessions act on these: said once in the lobby, the same as the notification.
-          await fetch(`${coreUrl}/api/v1/conversations/${encodeURIComponent(lobby)}/messages`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
-            body: JSON.stringify({ body: `[AGORA] ${problem.title.replace(/^AGORA: /, '')}. ${problem.text}`.slice(0, 1000), idempotency_key: `alert-${problem.key}-${announced.get(problem.key)}`.slice(0, 128) }),
-            signal: AbortSignal.timeout(10_000),
-          }).catch(() => undefined);
-        }
-        if (envelope.result.settings.alerts_enabled !== false) {
-          notify(problem);
+        if (notice.pending && lobby !== undefined) {
+          try {
+            const posted = await fetch(`${coreUrl}/api/v1/conversations/${encodeURIComponent(lobby)}/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
+              body: notice.pending,
+              signal: AbortSignal.timeout(10_000),
+            });
+            const answer = await posted.json();
+            if (posted.ok && answer.ok) delete notice.pending;
+            else say(`lobby alert failed: ${problem.key} (HTTP ${posted.status})`);
+          } catch (error) {
+            say(`lobby alert failed: ${problem.key}: ${error.message}`);
+          }
         }
       }
     } catch {

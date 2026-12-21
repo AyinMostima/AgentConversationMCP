@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
-import { codexQuota, dispatchRoutes, proxyEnv, retryTime } from '../../src/mcp/dispatch.mjs';
+import { codexQuota, dispatchRoutes, proxyEnv, retryTime, startDispatcher } from '../../src/mcp/dispatch.mjs';
 
 const runId = randomBytes(4).toString('hex');
 const base = mkdtempSync(join(tmpdir(), `acm-dispatch-${runId}-`));
@@ -101,6 +101,34 @@ function hook(client, event, input) {
 const lines = (file) => (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : []);
 const hooksOf = async (client) => (await service.admin('GET', '/api/v1/bootstrap')).client_hooks.find((entry) => entry.session_id === sessions[client]);
 
+// Claim one batch without waiting for real windows to become idle.
+async function dispatchBatch(t, jobs, routes, stopOnClaim = false) {
+  const reports = [];
+  const limits = [];
+  let claimed = false;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = JSON.parse(options.body);
+    let result = {};
+    if (url.endsWith('/claim')) {
+      result = { jobs: claimed ? [] : jobs.map((job, i) => ({
+        client: 'codex', client_session: 'thread-' + i, delivery_id: i + 1, window_id: 'win_' + i, window: 'test', text: 'request', ...job,
+      })) };
+      claimed = true;
+      if (stopOnClaim) await stop();
+    }
+    if (url.endsWith('/report')) reports.push(body);
+    if (url.endsWith('/limit')) limits.push(body);
+    return { json: async () => ({ ok: true, result }) };
+  });
+  const stop = startDispatcher({ coreUrl: 'http://dispatcher.invalid', adminToken: () => 'test', intervalMs: 10, routes, checkCodexQuota: false, say: () => {} });
+  try {
+    await waitFor(() => reports.length === jobs.length, 10000, 'the batch reports');
+    return { reports, limits };
+  } finally {
+    await stop();
+  }
+}
+
 describe('idle dispatch through the clients\' command lines', { concurrency: false }, () => {
   before(async () => {
     const ports = { mcpPort: await freePort(), corePort: await freePort() };
@@ -184,6 +212,95 @@ describe('idle dispatch through the clients\' command lines', { concurrency: fal
     assert.deepEqual(dispatchRoutes({ USERPROFILE: home, APPDATA: join(home, 'AppData', 'Roaming'), LOCALAPPDATA: join(home, 'AppData', 'Local'), ACM_DISPATCH_BUILTIN: 'off' }), {});
   });
 
+  it('never launches a named account under the default home or inherits a foreign home', async (t) => {
+    const log = join(base, 'homes.jsonl');
+    const previous = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = join(base, 'foreign');
+    try {
+      const script = "require('node:fs').appendFileSync(process.argv[1], JSON.stringify(process.env.CODEX_HOME ?? null) + '\\n')";
+      const routes = dispatchRoutes({ ACM_DISPATCH_BUILTIN: 'off', ACM_DISPATCH_COMMANDS: JSON.stringify({ codex: [process.execPath, '-e', script, log] }) });
+      const { reports } = await dispatchBatch(t, [{ account: 'missing', home: null }, { account: null }, { account: 'mine', home: base }], routes);
+      assert.equal(reports[0].postponed, true);
+      assert.deepEqual(lines(log), [null, base]);
+    } finally {
+      if (previous === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previous;
+    }
+  });
+
+  it('checks Cursor chat history in the account used for the wake', { skip: process.platform !== 'win32' }, () => {
+    const home = join(base, 'cursor-home');
+    const folder = join(home, 'cursor-agent', 'versions', '2026.11.22-abcd');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'node.exe'), '');
+    writeFileSync(join(folder, 'index.js'), '');
+    const id = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const other = join(home, 'other');
+    mkdirSync(join(other, 'chats', 'workspace', id), { recursive: true });
+    const [route] = dispatchRoutes({ LOCALAPPDATA: home, USERPROFILE: home, APPDATA: home }).cursor;
+    const job = { client_session: id, text: 'do it' };
+    assert.ok(route.command({ ...job, home: other }));
+    assert.equal(route.command(job), undefined);
+    mkdirSync(join(home, '.cursor', 'chats', 'workspace', id), { recursive: true });
+    assert.equal(route.command({ ...job, home: join(home, 'empty') }), undefined);
+    assert.ok(route.command(job));
+  });
+
+  it('does not run in the gateway directory when the window directory disappeared', async (t) => {
+    const log = join(base, 'missing-cwd.jsonl');
+    const routes = dispatchRoutes({ ACM_DISPATCH_BUILTIN: 'off', ACM_DISPATCH_COMMANDS: JSON.stringify({ codex: [{ command: [process.execPath, noting, log], long: true }] }) });
+    const { reports } = await dispatchBatch(t, [{ cwd: join(base, 'missing') }, { cwd: base }], routes);
+    assert.deepEqual(reports.map((report) => report.ok), [false, true]);
+    assert.deepEqual(lines(log).map(([thread]) => thread), ['thread-1']);
+  });
+
+  it('keeps a command quota limit until a newer successful turn or the reset', () => {
+    const home = join(base, 'command-limit');
+    const now = new Date('2026-11-22T12:00:00Z');
+    const limit = { at: '2026-11-22T11:00:00Z', until: '2026-11-22T13:00:00Z', detail: 'quota exceeded' };
+    assert.deepEqual(codexQuota(home, now, limit), limit);
+    const day = join(home, '.codex', 'sessions', String(now.getFullYear()), '11', String(now.getDate()).padStart(2, '0'));
+    mkdirSync(day, { recursive: true });
+    const turn = (timestamp, error) => writeFileSync(join(day, 'rollout.jsonl'), JSON.stringify({ timestamp, payload: { type: 'task_complete', error } }));
+    turn('2026-11-22T10:00:00Z');
+    assert.deepEqual(codexQuota(home, now, limit), limit);
+    turn('2026-11-22T11:30:00Z', { message: 'connection lost' });
+    assert.deepEqual(codexQuota(home, now, limit), limit);
+    assert.equal(codexQuota(home, new Date(limit.until), limit), undefined);
+    turn('2026-11-22T11:30:00Z');
+    assert.equal(codexQuota(home, now, limit), undefined);
+  });
+
+  it('stops retries and sibling windows of the exhausted account in the claimed batch', async (t) => {
+    const log = join(base, 'quota-routes.jsonl');
+    const script = "console.error('usage_limit_exceeded ' + 'x'.repeat(900)); process.exitCode = 1";
+    const routes = dispatchRoutes({ ACM_DISPATCH_BUILTIN: 'off', ACM_DISPATCH_COMMANDS: JSON.stringify({
+      codex: [[process.execPath, '-e', script], [process.execPath, noting, log]],
+    }) });
+    const { reports, limits } = await dispatchBatch(t, [{}, {}], routes);
+    assert.equal(reports[0].quota, true);
+    assert.equal(reports[1].postponed, true);
+    assert.equal(limits.length, 1);
+    assert.deepEqual(lines(log), []);
+  });
+
+  it('keeps non-ASCII reports within the core byte limits', async (t) => {
+    const script = "console.error('quota exceeded ' + String.fromCharCode(0x4e2d).repeat(250)); process.exitCode = 1";
+    const routes = dispatchRoutes({ ACM_DISPATCH_BUILTIN: 'off', ACM_DISPATCH_COMMANDS: JSON.stringify({ codex: [process.execPath, '-e', script] }) });
+    const { reports, limits } = await dispatchBatch(t, [{}], routes);
+    assert.ok(Buffer.byteLength(reports[0].detail) <= 500);
+    assert.ok(Buffer.byteLength(limits[0].detail) <= 400);
+    assert.doesNotMatch(reports[0].detail + limits[0].detail, /\uFFFD/);
+  });
+
+  it('does not launch work returned by a claim after shutdown', async (t) => {
+    const log = join(base, 'after-stop.jsonl');
+    const routes = dispatchRoutes({ ACM_DISPATCH_BUILTIN: 'off', ACM_DISPATCH_COMMANDS: JSON.stringify({ codex: [process.execPath, noting, log] }) });
+    const { reports } = await dispatchBatch(t, [{}], routes, true);
+    assert.equal(reports[0].postponed, true);
+    assert.deepEqual(lines(log), []);
+  });
+
   it('reads from the record Codex keeps when its quota is used up, and until when', () => {
     const home = join(base, 'quota-home');
     const now = new Date('2026-11-22T12:00:00Z');
@@ -249,6 +366,10 @@ ${turn('2026-11-22T04:00:41Z', limit)}
     assert.ok(allowed.every((rule) => /^mcp\(acm\/[a-z_]+\)$/.test(rule)));
 
     // The Codex thread itself received the message: its next prompt does not repeat it.
+    // What went to everybody was not handed over with it: that comes now, and once.
+    const next = await hook('codex', 'prompt', { session_id: 'thread-a' });
+    assert.match(next, /everybody: start the nightly build/);
+    assert.doesNotMatch(next, /codex: start the nightly build/);
     assert.equal(await hook('codex', 'prompt', { session_id: 'thread-a' }), '');
     // The Antigravity desktop conversation did not (a stand-in did the work): its next prompt shows it.
     const shown = JSON.parse(await hook('antigravity', 'prompt', { conversationId: 'agy-desktop-1' }));

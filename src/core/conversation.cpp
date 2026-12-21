@@ -195,7 +195,9 @@ json Conversations::compact(const Session* session, const json& args, const std:
     const auto conversation_id = require_string(args, "conversation_id", 96);
     const auto summary = optional_string(args, "summary", 6000);
     if (session != nullptr) {
-        require_writer(*session, conversation_id);
+        if (!require_writer(*session, conversation_id).can_read) {
+            fail("READ_DENIED", "compacting messages requires read access");
+        }
         if (text_setting(database_, "agent_compact").value_or("1") != "1") {
             fail("COMPACT_DISABLED", "the operator has switched off compacting by agents; it is done at the console");
         }
@@ -250,7 +252,7 @@ json Conversations::compact(const Session* session, const json& args, const std:
             Statement range = database_.query(
                 "SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND seq > ? AND seq <= ?", conversation_id, previous, upto);
             range.step();
-            if (upto != previous && range.integer(0) < kDigestMinMessages) {
+            if ((previous == 0 || upto != previous) && range.integer(0) < kDigestMinMessages) {
                 fail("DIGEST_NOT_NEEDED",
                      std::format("the last digest covers this conversation up to message {}; a new one needs at least "
                                  "{} messages after that (keep, drop and restore work at any time)",
@@ -268,8 +270,12 @@ json Conversations::compact(const Session* session, const json& args, const std:
         }
         const auto mark = [&](const std::vector<std::int64_t>& list, std::int64_t value) {
             for (const auto seq : list) {
-                Statement found = database_.query("SELECT sender_kind FROM messages WHERE conversation_id = ? AND seq = ?",
-                                                  conversation_id, seq);
+                // A sequence number does not give a member access to somebody else's message.
+                Statement found = database_.query(
+                    "SELECT sender_kind FROM messages m WHERE conversation_id = ?1 AND seq = ?2 "
+                    "AND (?3 IS NULL OR directed = 0 OR sender_session_id = ?3 OR EXISTS "
+                    "(SELECT 1 FROM message_recipients r WHERE r.message_id = m.message_id AND r.session_id = ?3))",
+                    conversation_id, seq, session != nullptr ? std::optional<std::string>(session->session_id) : std::nullopt);
                 if (!found.step()) {
                     fail("NOT_FOUND", std::format("this conversation has no message {}", seq), {{"sequence", seq}});
                 }
@@ -388,7 +394,7 @@ json Conversations::use_digest(std::string_view conversation_id, std::int64_t di
 std::optional<Conversations::DigestOwed> Conversations::digest_owed(std::string_view conversation_id) {
     // What the store still holds after the digest: what tidying archived is not asked to be summed up.
     Statement row = database_.query(
-        "SELECT COUNT(*) FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
+        "SELECT COUNT(*), MAX(c.digest_seq) FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
         "WHERE c.conversation_id = ? AND m.seq > c.digest_seq",
         conversation_id);
     if (!row.step() || row.integer(0) < kDigestDueMessages) {
@@ -403,6 +409,8 @@ std::optional<Conversations::DigestOwed> Conversations::digest_owed(std::string_
     Statement writers = database_.query(
         "SELECT m.sender_session_id, m.author_window_id, COALESCE(w.name, s.label) FROM messages m "
         "JOIN agent_sessions s ON s.session_id = m.sender_session_id AND s.status = 'active' "
+        "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.session_id = s.session_id "
+        "AND cm.removed_at IS NULL AND cm.can_read = 1 AND cm.can_write = 1 "
         "LEFT JOIN windows w ON w.window_id = m.author_window_id "
         "WHERE m.conversation_id = ?1 AND m.seq > ?2 AND m.sender_session_id IS NOT NULL "
         // A writer whose window is not known is its session: any of its windows will do.
@@ -692,6 +700,9 @@ json Conversations::list_for_session(const Session& session) {
 json Conversations::get_for_session(const Session& session, std::string_view conversation_id) {
     const Access access = require_member(session, conversation_id);
     json view = conversation_row(conversation_id);
+    if (!access.can_read) {
+        view["digest"] = nullptr;
+    }
     view["your_access"] = {{"role", access.role}, {"can_read", access.can_read}, {"can_write", access.can_write}};
     return view;
 }
@@ -737,8 +748,9 @@ Access Conversations::require_writer(const Session& session, std::string_view co
 std::vector<std::string> Conversations::readers(std::string_view conversation_id) {
     std::vector<std::string> sessions;
     Statement rows = database_.query(
-        "SELECT session_id FROM conversation_members WHERE conversation_id = ? AND removed_at IS NULL "
-        "AND can_read = 1 ORDER BY session_id",
+        "SELECT m.session_id FROM conversation_members m JOIN agent_sessions s ON s.session_id = m.session_id "
+        "WHERE m.conversation_id = ? AND m.removed_at IS NULL AND m.can_read = 1 "
+        "AND s.status NOT IN ('revoked', 'expired') ORDER BY m.session_id",
         conversation_id);
     while (rows.step()) {
         sessions.push_back(rows.text(0));

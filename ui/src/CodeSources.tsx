@@ -2,20 +2,22 @@
 // for each (the commit each project or paper is pinned to, how far behind, its runs).
 // Sessions record versions with the code_version tool; here the operator connects, configures
 // and removes. Every change is written down; branches are never deleted from here.
-// A settings entry: one row with the count, the repositories behind "...".
+// A group of the settings: one line with the count, the repositories behind "...".
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { useCached } from './cached';
 import type { CodeCleanup, CodeSourceSummary, GithubTokenState } from './api';
 import { ConfirmDialog, useConsole } from './App';
 import { ActionButton, Icon, MoreButton, Pill, SubmitButton, formatTime, useBusy } from './format';
 import { useI18n } from './i18n';
+import { Group, Row } from './SettingParts';
 
 const EMPTY = { name: '', url: '', ref: '', note: '' };
 
 // owner/repo out of an address, for the line; the full address is in the title.
 const shortUrl = (url: string) => url.replace(/^https:\/\/[^/]+\//, '').replace(/\.git$/, '');
 
-export function CodeSources() {
+/** The same sources for every platform: `hint` says what they mean where they are shown. */
+export function CodeSources({ hint }: { hint?: string }) {
   const { api, data, run } = useConsole();
   const { t } = useI18n();
   const s = t.codeSources;
@@ -47,17 +49,9 @@ export function CodeSources() {
 
   // The row every state shares; what cannot be managed here says why in its summary line.
   const entry = (summary: ReactNode, tools?: ReactNode, body?: ReactNode) => (
-    <section className="setting setting-stack">
-      <div className="setting-row">
-        <Icon name="folder" size={18} />
-        <div>
-          <strong>{s.title}</strong>
-          <p>{summary}</p>
-        </div>
-        {tools}
-      </div>
-      {body}
-    </section>
+    <Group id="code" title={s.title} hint={hint ?? s.hint}>
+      <Row title={s.repositories} note={summary} below={body}>{tools}</Row>
+    </Group>
   );
   if (!local || mcpUrl === undefined) {
     return entry(s.localOnly);
@@ -152,7 +146,7 @@ export function CodeSources() {
     <>
       <MoreButton open={expanded} onToggle={() => setExpanded((value) => !value)} label={s.title} />
       {/* Opens the entry on the connect form. */}
-      {!(expanded && adding) && <button type="button" className="btn" onClick={() => { setExpanded(true); setAdding(true); }}>{s.connect}</button>}
+      {!(expanded && adding) && <button type="button" className="btn btn-sm" onClick={() => { setExpanded(true); setAdding(true); }}>{s.connect}</button>}
     </>,
     <>
       {expanded && (

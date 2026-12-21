@@ -161,7 +161,7 @@ private:
     };
     // Messages for window `window_id` of `session_id` after row `floor`.
     std::vector<Pending> pending(std::string_view session_id, std::string_view window_id, std::int64_t floor,
-                                 bool urgent_only, std::int64_t limit);
+                                 bool urgent_only, std::int64_t limit, std::int64_t* earlier = nullptr);
     // The urgent ones among them that interrupt this window: an urgent message
     // interrupts the windows it names. One that names no window but is for a
     // session alone (it is the only reader named, or it is that session's direct

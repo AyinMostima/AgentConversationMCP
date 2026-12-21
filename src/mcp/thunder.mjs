@@ -336,6 +336,9 @@ export function startThunder({
       try {
         data = JSON.parse(response.text);
       } catch {
+        // Nothing readable is not "nothing": of a list that would be no machine at all.
+        if (method === 'GET' && response.status >= 200 && response.status < 300)
+          throw new Refusal('THUNDER_BUSY', 'Thunder gave an answer that cannot be read', {}, 503);
         data = {};
       }
       if (response.status >= 200 && response.status < 300) return data;
@@ -351,7 +354,7 @@ export function startThunder({
       throw new Refusal(
         'THUNDER_BUSY',
         scrub(error.message, secrets()),
-        {},
+        error.sent === true ? { unsure: true } : {},
         503,
       );
     }
@@ -369,6 +372,8 @@ export function startThunder({
   async function listInstances(force = false) {
     if (!force && Date.now() - listedAt < 15000) return listed;
     const raw = await api('/v1/instances/list');
+    if (raw === null || typeof raw !== 'object')
+      throw new Refusal('THUNDER_BUSY', 'Thunder gave a list that cannot be read', {}, 503);
     listed = Object.fromEntries(
       Object.entries(raw ?? {}).map(([id, item]) => [
         id,
@@ -462,8 +467,14 @@ export function startThunder({
     )
       throw new Refusal('INVALID_ARGUMENT', 'ssh_user is invalid');
   }
+  // Machines being asked for right now, and those whose answer was lost: they take room as well.
+  const creating = new Set();
+  const nameFree = (name) => {
+    if ([...Object.values(registry).filter((x) => !x.ended_at), ...Object.values(listed), ...creating].some((x) => x.name === name))
+      throw new Refusal('NAME_TAKEN', `an instance named ${name} already exists`);
+  };
   function stateView(shortForm = false) {
-    const values = Object.values(registry).filter((x) => !x.ended_at);
+    const values = [...Object.values(registry).filter((x) => !x.ended_at), ...creating];
     const gpus = values.reduce(
       (n, x) => n + Number(x.gpus ?? x.spec?.match(/_x(\d+)/)?.[1] ?? 1),
       0,
@@ -687,6 +698,9 @@ export function startThunder({
     }
     return existsSync(pub) ? readFileSync(pub, 'utf8').trim() : null;
   }
+  const unsentOf = (text) => Number(/DRIVE_DRAINED=NO unsent=(\d+)/.exec(text)?.[1] ?? 0);
+  // ssh joins the words with spaces and a shell there takes them apart again.
+  const word = (text) => (/^[\w@%+=:,./-]+$/.test(text) ? text : `'${String(text).replaceAll("'", "'\\''")}'`);
   async function ssh(
     instance,
     script,
@@ -721,7 +735,7 @@ export function startThunder({
       '-l',
       '-s',
       '--',
-      ...remoteArgs,
+      ...remoteArgs.map(word),
     ];
     const command = executable.toLowerCase().endsWith('.mjs')
       ? process.execPath
@@ -763,6 +777,8 @@ export function startThunder({
     if (action === 'mount' && result.code === 0)
       i.drive = { state: 'fuse', remote, path, at: new Date().toISOString() };
     else if (action === 'unmount' && result.code === 0) i.drive = { state: 'none' };
+    // Not mounted any more, and not all of it in Drive: mounted again, the rest is sent.
+    else if (action === 'unmount' && unsentOf(result.stdout)) i.drive = { state: 'unsent', remote, path };
     saveRegistry();
     const out = scrub(result.stdout, secrets());
     return {
@@ -781,14 +797,7 @@ export function startThunder({
         'NAME_REQUIRED',
         'name is required and must describe the instance',
       );
-    if (
-      Object.values(registry).some((x) => !x.ended_at && x.name === name) ||
-      Object.values(listed).some((x) => x.name === name)
-    )
-      throw new Refusal(
-        'NAME_TAKEN',
-        `an instance named ${name} already exists`,
-      );
+    nameFree(name);
     await loadCatalog();
     const gpu = String(args.gpu ?? args.spec ?? '');
     const spec = gpu.includes('_x')
@@ -878,32 +887,9 @@ export function startThunder({
       warnings,
     };
     if (args.yes !== true) return preview;
-    const pub = await ensureKey();
-    const body = {
-      cpu_cores: vcpus,
-      disk_size_gb: disk,
-      gpu_type: spec.replace(/_x\d+$/, ''),
-      num_gpus: item.gpuCount,
-      template: snapshot?.name ?? args.template ?? config.defaults.template,
-      ...(pub ? { public_key: pub } : {}),
-    };
-    let created;
-    try {
-      created = await api('/v1/instances/create', { method: 'POST', body });
-    } catch (error) {
-      // Thunder had no free GPU of the kind after all: say which ones it has.
-      if (error instanceof Refusal && /capacity|no (?:available|free)|unavailable|out of stock|insufficient/i.test(error.message)) {
-        await loadCatalog(true).catch(() => undefined);
-        throw new Refusal('UNAVAILABLE', `${spec} could not be had now (${short(error.message, 120)}); alternatives lists specs that are free`, {
-          alternatives: availableSpecs(vcpus, disk).filter((entry) => entry.spec !== spec).slice(0, 5),
-        }, 409);
-      }
-      throw error;
-    }
-    const uuid = String(created.uuid);
+    // Nothing is awaited between the look at the limits and this: two at once see each other.
+    nameFree(name);
     const entry = {
-      uuid,
-      id: String(created.identifier),
       name,
       spec,
       gpus: item.gpuCount,
@@ -931,6 +917,61 @@ export function startThunder({
           : null,
       drive: { state: 'none' },
     };
+    creating.add(entry);
+    try {
+      return await make(entry, { item, snapshot, args, who, operator });
+    } finally {
+      // One whose answer was lost keeps its room until it is found or given up.
+      if (!entry.expected_until) creating.delete(entry);
+    }
+  }
+  /** The entry of a machine that was asked for without an answer, when one like it turns up. */
+  function expected(item, spec) {
+    for (const entry of creating) {
+      if (!entry.expected_until || entry.spec !== spec || entry.vcpus !== Number(item.cpuCores)) continue;
+      creating.delete(entry);
+      delete entry.expected_until;
+      return Object.assign(entry, { uuid: item.uuid });
+    }
+    return undefined;
+  }
+  async function make(entry, { item, snapshot, args, who, operator }) {
+    const { name, spec, vcpus, disk_gb: disk, per_hour: per } = entry;
+    const pub = await ensureKey();
+    const body = {
+      cpu_cores: vcpus,
+      disk_size_gb: disk,
+      gpu_type: spec.replace(/_x\d+$/, ''),
+      num_gpus: item.gpuCount,
+      template: snapshot?.name ?? args.template ?? config.defaults.template,
+      ...(pub ? { public_key: pub } : {}),
+    };
+    let created;
+    try {
+      created = await api('/v1/instances/create', { method: 'POST', body });
+    } catch (error) {
+      // Thunder had no free GPU of the kind after all: say which ones it has.
+      if (error instanceof Refusal && /capacity|no (?:available|free)|unavailable|out of stock|insufficient/i.test(error.message)) {
+        await loadCatalog(true).catch(() => undefined);
+        throw new Refusal('UNAVAILABLE', `${spec} could not be had now (${short(error.message, 120)}); alternatives lists specs that are free`, {
+          alternatives: availableSpecs(vcpus, disk).filter((entry) => entry.spec !== spec).slice(0, 5),
+        }, 409);
+      }
+      if (error.details?.unsure !== true) throw error;
+      // The request went out and no answer came: Thunder may have made the machine. It is looked
+      // for, now and by every later sync, and never asked for again.
+      entry.expected_until = Date.now() + 10 * 60_000;
+      for (let n = 0; n < 4 && !stopped; n += 1) {
+        await sync();
+        if (entry.uuid) {
+          return { instance: { id: entry.id, uuid: entry.uuid, name, status: entry.status ?? 'CREATING' }, per_hour: per, note: 'Thunder did not answer, and the machine is there.' };
+        }
+        await new Promise((go) => setTimeout(go, Math.min(5000, intervalMs)));
+      }
+      throw new Refusal('CREATE_UNSURE', `Thunder did not answer, and ${name} is not in its list yet. Do not ask again: if it appears within ten minutes it is yours under that name (thunder_status)`, {}, 502);
+    }
+    const uuid = String(created.uuid);
+    Object.assign(entry, { uuid, id: String(created.identifier) });
     if (!pub && typeof created.key === 'string' && created.key !== '') {
       const keyDir = join(dir, 'keys');
       mkdirSync(keyDir, { recursive: true });
@@ -938,6 +979,10 @@ export function startThunder({
       atomicText(keyFile, created.key, 0o600);
       entry.key_file = keyFile;
     }
+    // Written down before anything else is waited for: a restart must not make it nobody's.
+    registry[uuid] = entry;
+    creating.delete(entry);
+    saveRegistry();
     try {
       const refreshed = await listInstances(true);
       Object.assign(entry, refreshed[entry.id] ?? {});
@@ -950,7 +995,6 @@ export function startThunder({
         `[WARN] Thunder instance refresh failed: ${scrub(error.message, secrets())}`,
       );
     }
-    registry[uuid] = entry;
     saveRegistry();
     addRecent(`create ${name} ${spec}`, operator ? 'operator' : who.label);
     await postState();
@@ -967,7 +1011,20 @@ export function startThunder({
   }
   // Jobs that compute_exec still runs on an instance (set by the exec layer).
   let jobsOn = () => [];
+  // Instances being deleted: no new work goes to them.
+  const deleting = new Set();
   async function remove(args, who, operator = false) {
+    const { uuid } = resolveInstance(args.instance);
+    if (args.yes !== true) return removeNow(args, who, operator);
+    if (deleting.has(uuid)) throw new Refusal('BEING_DELETED', 'it is being deleted already', {}, 409);
+    deleting.add(uuid);
+    try {
+      return await removeNow(args, who, operator);
+    } finally {
+      deleting.delete(uuid);
+    }
+  }
+  async function removeNow(args, who, operator = false) {
     const instance = resolveInstance(args.instance);
     const forOther = !operator && ensureMine(instance, who, 'delete');
     const running = jobsOn(instance);
@@ -997,12 +1054,21 @@ export function startThunder({
         15 * 60_000,
         instance.drive.path ? [instance.drive.path] : [],
       );
-      if (result.code !== 0)
+      if (result.code !== 0) {
+        const unsent = unsentOf(result.stdout);
+        if (unsent) instance.drive = { ...instance.drive, state: 'unsent' };
         throw new Refusal(
           'DRIVE_BUSY',
-          'Drive uploads are still pending. Retry later or pass force true to lose pending uploads.',
+          unsent
+            ? `${unsent} files written there never reached Drive: mount Drive again (op drive) to send them, or pass force true to lose them.`
+            : 'Drive uploads are still pending. Retry later or pass force true to lose pending uploads.',
         );
+      }
       instance.drive = { state: 'none' };
+      // That may have taken minutes, and a job may have begun just before.
+      const late = jobsOn(instance);
+      if (late.length > 0)
+        throw new Refusal('JOB_RUNNING', `jobs run there (${late.join(', ')}): stop them (compute_exec stop) or pass force true`, { run_ids: late }, 409);
     }
     try {
       await api(`/v1/instances/${encodeURIComponent(instance.id)}/delete`, {
@@ -1235,7 +1301,13 @@ export function startThunder({
       const present = new Set();
       for (const [id, item] of Object.entries(listed)) {
       const spec = `${String(item.gpuType ?? '').toLowerCase()}_x${Number(item.numGpus ?? 1)}`;
-        const existing = registry[item.uuid];
+        const existing = registry[item.uuid] ?? expected(item, spec);
+        // Given up for gone because lists did not name it, and there all the same: it is billed.
+        if (existing?.gone) {
+          delete existing.gone;
+          delete existing.ended_at;
+          await tell(existing, `${existing.name} is listed again and still billed.`, true);
+        }
         const entry = existing ?? {
           uuid: item.uuid,
           by: 'elsewhere',
@@ -1277,11 +1349,13 @@ export function startThunder({
         registry[item.uuid] = entry;
         present.add(item.uuid);
       }
+      for (const entry of creating) if (entry.expected_until < Date.now()) creating.delete(entry);
       for (const entry of Object.values(registry)) {
         if (!entry.ended_at && !present.has(entry.uuid)) {
           entry.missing_lists = Number(entry.missing_lists || 0) + 1;
           if (entry.missing_lists >= 2) {
             entry.ended_at = new Date().toISOString();
+            entry.gone = true;
             forgetHost(entry);
             await tell(
               entry,
@@ -1430,22 +1504,6 @@ export function startThunder({
       tickBusy = false;
     }
   }
-  async function sessionsMayUse() {
-    try {
-      const response = await fetchImpl(`${coreUrl}/api/v1/settings`, {
-        headers: { 'x-acm-admin-token': adminToken() },
-        signal: AbortSignal.timeout(5000),
-      });
-      const envelope = await response.json();
-      const value =
-        envelope.result?.settings?.thunder_sessions ??
-        envelope.settings?.thunder_sessions ??
-        true;
-      return value !== false && value !== '0';
-    } catch {
-      return true;
-    }
-  }
   // The console view (full) adds what its rows act on and show; sessions get the short form.
   function shapeInstance(item, ownerSessionId, full = false) {
     const entry = registry[item.uuid];
@@ -1545,10 +1603,7 @@ export function startThunder({
     }
     return {
         setup,
-        settings: {
-          ...publicConfig(),
-          sessions_may_use: await sessionsMayUse(),
-        },
+        settings: publicConfig(),
         used,
         room: used.room,
         instances: Object.values(listed).map((item) => shapeInstance(item, undefined, true)),
@@ -1761,7 +1816,10 @@ export function startThunder({
     exec: {
       instance(key, who) {
         const i = resolveInstance(key);
-        if (who !== 'operator') ensureMine(i, who);
+        if (who !== 'operator') {
+          ensureMine(i, who);
+          if (deleting.has(i.uuid)) throw new Refusal('BEING_DELETED', `${i.name} is being deleted`, {}, 409);
+        }
         if (!i.ip || !i.port) throw new Refusal('SSH_UNAVAILABLE', `${i.name} has no SSH address yet`, {}, 503);
         return i;
       },

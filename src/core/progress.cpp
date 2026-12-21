@@ -6,6 +6,7 @@
 #include <cctype>
 #include <filesystem>
 #include <format>
+#include <set>
 
 namespace acm {
 
@@ -101,7 +102,11 @@ json Progress::report_progress(const Session& session, const json& args) {
         fail("INVALID_ARGUMENT", "count_done cannot exceed count_total");
     }
     const auto artifact_ids = optional_string_list(args, "artifact_ids");
+    std::set<std::string_view> seen;
     for (const auto& artifact_id : artifact_ids) {
+        if (!seen.insert(artifact_id).second) {
+            fail("INVALID_ARGUMENT", "artifact_ids contains a duplicate");
+        }
         Statement row = database_.query("SELECT conversation_id FROM artifact_refs WHERE artifact_id = ?", artifact_id);
         if (!row.step() || row.text(0) != draft.conversation_id) {
             fail("NOT_FOUND", std::format("artifact {} does not belong to this conversation", artifact_id));

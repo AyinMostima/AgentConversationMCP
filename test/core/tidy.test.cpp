@@ -202,6 +202,20 @@ TEST_CASE("a message for one reader stays until it is read", "[tidy][archive][un
     REQUIRE(f.status_of(direct) == "archived");
 }
 
+TEST_CASE("unread personal progress and artifact messages stay until read", "[tidy][archive][unread]") {
+    Fixture f;
+    f.owes(f.codex);
+    const std::string direct = f.conversations.direct(f.claude, f.codex.session_id).at("conversation_id");
+    f.say(f.claude, direct, "still running", {{"kind", "progress"}});
+    f.say(f.claude, f.lobby, "map ready", {{"kind", "artifact"}, {"recipient_session_ids", {f.codex.session_id}}});
+    f.pass_days(2 * acm::Tidy::kDefaultDays + 1);
+    REQUIRE(f.tidy.run(true).at("archived_messages") == 0);
+    REQUIRE(f.status_of(direct) == "open");
+    f.messages.unread(f.codex, direct, 20);
+    f.messages.unread(f.codex, f.lobby, 20);
+    REQUIRE(f.tidy.run(true).at("archived_messages") == 2);
+}
+
 TEST_CASE("a run goes a batch at a time, and text that is not UTF-8 is kept exactly", "[tidy][archive][batch]") {
     Fixture f;
     for (int i = 0; i < 5; ++i) {
@@ -241,6 +255,43 @@ TEST_CASE("two runs in the same second never write the same file", "[tidy][archi
         ids.insert(line.at("message_id").get<std::string>());
     }
     REQUIRE(ids.size() == 4);
+}
+
+TEST_CASE("an interrupted archive batch is retried without a second copy", "[tidy][archive][batch]") {
+    Fixture f;
+    for (int i = 0; i < 3; ++i) {
+        f.say(f.claude, f.lobby, "line " + std::to_string(i));
+    }
+    f.pass_days(2 * acm::Tidy::kDefaultDays + 1);
+    std::string stamp;
+    SECTION("the first batch stopped before committing") {
+        stamp = "20261205T000000Z-abcdef-1";
+        std::filesystem::create_directories(f.archive / f.lobby);
+    }
+    SECTION("the second batch stopped before committing") {
+        const json first = f.small.run(true);
+        REQUIRE(first.at("more") == true);
+        stamp = first.at("run").get<std::string>() + "-2";
+    }
+    acm::store_text_setting(f.database, "tidy_pending", stamp);
+    {
+        std::ofstream partial(f.archive / f.lobby / (stamp + ".jsonl"));
+        REQUIRE(partial.is_open());
+        partial << "{";
+    }
+    acm::Tidy again{f.database, f.events, f.conversations, f.archive, f.time.clock(), 2};
+    json step = again.run(false);
+    if (step.value("more", false)) {
+        step = again.run(false, true);
+    }
+    REQUIRE(step.at("archived_messages") == 3);
+    REQUIRE(f.bodies(f.lobby).empty());
+    const auto archived = f.archived(f.lobby);
+    REQUIRE(archived.size() == 3);
+    for (std::size_t i = 0; i < archived.size(); ++i) {
+        REQUIRE(archived.at(i).at("body") == "line " + std::to_string(i));
+    }
+    REQUIRE_FALSE(acm::text_setting(f.database, "tidy_pending").has_value());
 }
 
 TEST_CASE("a run that has more to do goes on after a restart", "[tidy][archive][batch]") {

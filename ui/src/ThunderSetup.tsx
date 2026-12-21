@@ -1,18 +1,20 @@
-// Thunder Compute setup: the API token and the Google Drive credential, entered once.
+// What is entered once for the cloud: Thunder's API token, and the Google Drive credential that
+// Thunder and the supercomputer share (`part`).
 // The gateway keeps them in <dataDir>/thunder and answers with states and names only.
-// A settings entry: one row saying whether it is ready, the rows to enter things behind "...".
+// One line of the settings saying whether it is ready, the rows to enter things behind "...".
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import type { ThunderSetupState } from './api';
 import { ConfirmDialog, useConsole } from './App';
-import { ActionButton, Icon, MoreButton, Pill, SubmitButton, formatTime, useBusy } from './format';
+import { ActionButton, MoreButton, Pill, SubmitButton, formatTime, useBusy } from './format';
 import { useI18n } from './i18n';
+import { Row } from './SettingParts';
 
 type Editing = 'token' | 'drive' | null;
 
 const TOKEN_TONE: Record<string, string> = { ok: 'ok', missing: 'warn', unchecked: 'muted', invalid: 'danger', unreachable: 'warn' };
 const DRIVE_TONE: Record<string, string> = { ok: 'ok', none: 'muted', client: 'warn', unchecked: 'muted', reauthorise: 'danger', unreachable: 'warn' };
 
-export function ThunderSetup({ onChange }: { onChange?: () => void } = {}) {
+export function ThunderSetup({ onChange, part = 'token', children }: { onChange?: () => void; part?: 'token' | 'drive'; /** Shown last among the details of the token. */ children?: ReactNode } = {}) {
   const { api, data, run } = useConsole();
   const { t } = useI18n();
   const s = t.thunderSetup;
@@ -64,19 +66,8 @@ export function ThunderSetup({ onChange }: { onChange?: () => void } = {}) {
   }, [waiting, settling, read]);
 
   // The row every state shares; what cannot be set up here says why in its summary line.
-  const entry = (summary: ReactNode, tools?: ReactNode, body?: ReactNode) => (
-    <section className="setting setting-stack">
-      <div className="setting-row">
-        <Icon name="terminal" size={18} />
-        <div>
-          <strong>{s.title}</strong>
-          <p>{summary}</p>
-        </div>
-        {tools}
-      </div>
-      {body}
-    </section>
-  );
+  const title = part === 'drive' ? s.driveAccess : s.tokenLabel;
+  const entry = (summary: ReactNode, tools?: ReactNode, body?: ReactNode) => <Row title={title} note={summary} below={body}>{tools}</Row>;
   if (!local || mcpUrl === undefined) {
     return entry(s.localOnly);
   }
@@ -122,8 +113,60 @@ export function ThunderSetup({ onChange }: { onChange?: () => void } = {}) {
   ].filter(Boolean).join(' · ');
   const canAuthorise = drive.client && drive.client_kind !== 'web' && tools.rclone.found;
   const toolLine = (['rclone', 'tnr'] as const).map((name) => (tools[name].found ? `${name} ${tools[name].version ?? ''}`.trim() : s.toolMissing(name))).join(' · ');
-  // Beside the pill: the instance count once the token is valid, and where Drive stands.
-  const brief = [token.state === 'ok' && token.instances != null ? s.instances(token.instances) : null, `${s.driveLabel} ${s.driveState[drive.state] ?? drive.state}`].filter(Boolean).join(' · ');
+  // Beside the pill: the instance count once the token is valid.
+  const brief = token.state === 'ok' && token.instances != null ? s.instances(token.instances) : '';
+
+  const confirm = removing !== null && (
+        <ConfirmDialog
+          title={removing === 'token' ? s.removeTokenTitle : s.removeDriveTitle}
+          message={removing === 'token' ? s.removeTokenMsg : s.removeDriveMsg}
+          confirmLabel={s.remove}
+          onClose={() => setRemoving(null)}
+          onConfirm={() => act(removing === 'token' ? 'token/remove' : 'drive/remove', undefined, s.removed)}
+        />
+      );
+  const driveActions = (
+    <>
+          {drive.client && !waiting && (drive.state === 'client' || drive.state === 'reauthorise') && (
+            <ActionButton className="btn btn-primary btn-sm" disabled={!canAuthorise} onAction={() => act('drive/authorise')}>{drive.state === 'client' ? (state.auto_consent ? s.authoriseAuto : s.authorise) : s.reauthorise}</ActionButton>
+          )}
+          <button type="button" className={`btn btn-sm ${drive.state === 'none' ? '' : 'btn-quiet'} ${editing === 'drive' ? 'is-open' : ''}`} aria-expanded={editing === 'drive'} onClick={() => open('drive')}>{drive.state === 'none' ? s.enter : s.replace}</button>
+          {drive.state !== 'none' && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setRemoving('drive')}>{s.remove}</button>}
+    </>
+  );
+  // Under the head line: what the consent is doing, and the field while it is open.
+  const driveMore = (
+    <>
+      {waiting && authorising !== null && (
+        <p className="thunder-setup-note">
+          <span className="thunder-setup-pulse" aria-hidden="true" />
+          <span>{authorising.step === 'needs_user' ? s.authNeedsUser(authorising.result ?? '') : authorising.mode === 'auto' ? s.authorisingAuto : s.authorising}</span>
+          {authorising.url !== null && (authorising.mode !== 'auto' || authorising.step === 'needs_user') && <a href={authorising.url} target="_blank" rel="noreferrer">{s.authLink}</a>}
+          <ActionButton className="btn btn-quiet btn-sm" onAction={() => act('drive/authorise/cancel')}>{t.common.cancel}</ActionButton>
+        </p>
+      )}
+      {authorising?.state === 'failed' && <p className="thunder-setup-note is-warn">{s.authFailed(authorising.detail ?? '')}</p>}
+      {drive.client_kind === 'web' && <p className="thunder-setup-note is-warn">{s.webClient}</p>}
+      {drive.elsewhere && <p className="thunder-setup-note is-warn">{s.elsewhere}</p>}
+      {editing === 'drive' && (
+        <form className="thunder-setup-form" onSubmit={submit}>
+          <textarea className="mono" rows={5} spellCheck={false} autoFocus placeholder={s.drivePlaceholder} value={text} onChange={(event) => setText(event.target.value)} />
+          <p className="thunder-setup-hint">{s.driveHint}</p>
+          <div className="thunder-setup-foot">
+            <SubmitButton busy={busy} disabled={text.trim() === ''}>{t.common.save}</SubmitButton>
+            <button type="button" className="btn btn-quiet" onClick={() => file.current?.click()}>{s.pickFile}</button>
+            <button type="button" className="btn btn-quiet" onClick={() => setEditing(null)}>{t.common.cancel}</button>
+            <input ref={file} type="file" accept=".conf,.json,.txt" hidden onChange={pick} />
+          </div>
+        </form>
+      )}
+      {confirm}
+    </>
+  );
+  if (part === 'drive') {
+    const pill = <Pill tone={DRIVE_TONE[drive.state] ?? 'muted'}>{s.driveState[drive.state] ?? drive.state}</Pill>;
+    return entry(<>{pill}<span className="setting-brief">{driveFacts}</span></>, driveActions, <div className="setting-drive">{driveMore}</div>);
+  }
 
   return entry(
     <><Pill tone={state.ready ? 'ok' : 'warn'}>{state.ready ? s.ready : s.needsToken}</Pill><span className="setting-brief">{brief}</span></>,
@@ -131,7 +174,7 @@ export function ThunderSetup({ onChange }: { onChange?: () => void } = {}) {
       <MoreButton open={expanded} onToggle={() => setExpanded((value) => !value)} label={s.title} />
       {/* Nothing entered yet: the one next step, which opens the entry on the token field. */}
       {token.state === 'missing' && !(expanded && editing === 'token') && (
-        <button type="button" className="btn" onClick={() => { setExpanded(true); setText(''); setEditing('token'); }}>{s.enter}</button>
+        <button type="button" className="btn btn-sm" onClick={() => { setExpanded(true); setText(''); setEditing('token'); }}>{s.enter}</button>
       )}
     </>,
     <>
@@ -162,45 +205,6 @@ export function ThunderSetup({ onChange }: { onChange?: () => void } = {}) {
               </form>
             )}
           </li>
-          <li className={`thunder-setup-item${editing === 'drive' ? ' is-open' : ''}`}>
-            <div className="thunder-setup-line">
-              <span className="thunder-setup-name">{s.driveLabel}</span>
-              <span className="thunder-setup-state">
-                <Pill tone={DRIVE_TONE[drive.state] ?? 'muted'}>{s.driveState[drive.state] ?? drive.state}</Pill>
-                {driveFacts !== '' && <span className="thunder-setup-facts">{driveFacts}</span>}
-              </span>
-              <span className="thunder-setup-actions">
-                {drive.client && !waiting && (drive.state === 'client' || drive.state === 'reauthorise') && (
-                  <ActionButton className="btn btn-primary btn-sm" disabled={!canAuthorise} onAction={() => act('drive/authorise')}>{drive.state === 'client' ? (state.auto_consent ? s.authoriseAuto : s.authorise) : s.reauthorise}</ActionButton>
-                )}
-                <button type="button" className={`btn btn-sm ${drive.state === 'none' ? '' : 'btn-quiet'} ${editing === 'drive' ? 'is-open' : ''}`} aria-expanded={editing === 'drive'} onClick={() => open('drive')}>{drive.state === 'none' ? s.enter : s.replace}</button>
-                {drive.state !== 'none' && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setRemoving('drive')}>{s.remove}</button>}
-              </span>
-            </div>
-            {waiting && authorising !== null && (
-              <p className="thunder-setup-note">
-                <span className="thunder-setup-pulse" aria-hidden="true" />
-                <span>{authorising.step === 'needs_user' ? s.authNeedsUser(authorising.result ?? '') : authorising.mode === 'auto' ? s.authorisingAuto : s.authorising}</span>
-                {authorising.url !== null && (authorising.mode !== 'auto' || authorising.step === 'needs_user') && <a href={authorising.url} target="_blank" rel="noreferrer">{s.authLink}</a>}
-                <ActionButton className="btn btn-quiet btn-sm" onAction={() => act('drive/authorise/cancel')}>{t.common.cancel}</ActionButton>
-              </p>
-            )}
-            {authorising?.state === 'failed' && <p className="thunder-setup-note is-warn">{s.authFailed(authorising.detail ?? '')}</p>}
-            {drive.client_kind === 'web' && <p className="thunder-setup-note is-warn">{s.webClient}</p>}
-            {drive.elsewhere && <p className="thunder-setup-note is-warn">{s.elsewhere}</p>}
-            {editing === 'drive' && (
-              <form className="thunder-setup-form" onSubmit={submit}>
-                <textarea className="mono" rows={5} spellCheck={false} autoFocus placeholder={s.drivePlaceholder} value={text} onChange={(event) => setText(event.target.value)} />
-                <p className="thunder-setup-hint">{s.driveHint}</p>
-                <div className="thunder-setup-foot">
-                  <SubmitButton busy={busy} disabled={text.trim() === ''}>{t.common.save}</SubmitButton>
-                  <button type="button" className="btn btn-quiet" onClick={() => file.current?.click()}>{s.pickFile}</button>
-                  <button type="button" className="btn btn-quiet" onClick={() => setEditing(null)}>{t.common.cancel}</button>
-                  <input ref={file} type="file" accept=".conf,.json,.txt" hidden onChange={pick} />
-                </div>
-              </form>
-            )}
-          </li>
           <li className={`thunder-setup-item${more ? ' is-open' : ''}`}>
             <div className="thunder-setup-line">
               <span className="thunder-setup-name">{s.toolsLabel}</span>
@@ -217,20 +221,13 @@ export function ThunderSetup({ onChange }: { onChange?: () => void } = {}) {
           </li>
         </ul>
         <p className="muted small setting-body-note">{s.where(state.dir)} {s.use}</p>
+        {children}
         <div className="row-actions setting-body-actions">
-          <ActionButton className="btn btn-quiet" onAction={() => act('check', undefined, s.checked)}>{s.check}</ActionButton>
+          <ActionButton className="btn btn-quiet btn-sm" onAction={() => act('check', undefined, s.checked)}>{s.check}</ActionButton>
         </div>
       </div>
       )}
-      {removing !== null && (
-        <ConfirmDialog
-          title={removing === 'token' ? s.removeTokenTitle : s.removeDriveTitle}
-          message={removing === 'token' ? s.removeTokenMsg : s.removeDriveMsg}
-          confirmLabel={s.remove}
-          onClose={() => setRemoving(null)}
-          onConfirm={() => act(removing === 'token' ? 'token/remove' : 'drive/remove', undefined, s.removed)}
-        />
-      )}
+      {confirm}
     </>,
   );
 }

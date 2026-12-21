@@ -47,18 +47,14 @@ bool says_gone(std::string_view detail) {
 }  // namespace
 
 std::vector<Delivery::Pending> Delivery::pending(std::string_view session_id, std::string_view window_id,
-                                                 std::int64_t floor, bool urgent_only, std::int64_t limit) {
+                                                 std::int64_t floor, bool urgent_only, std::int64_t limit,
+                                                 std::int64_t* earlier) {
     std::vector<Pending> found;
     // What this window has not read, counted from its own place (see Windows::resolve
     // for where that starts). Not what it wrote
     // itself; what another window of its session wrote only when the two can be
     // told apart. With target windows, only when it is one of them.
-    Statement rows = database_.query(
-        "SELECT m.rowid, m.message_id, m.body, m.urgent, m.created_at, m.sender_kind, a.display_name, s.label, "
-        "c.kind, c.title, aw.name, "
-        "EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id AND t.window_id = ?2), "
-        "m.directed, EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id), "
-        "COALESCE(m.sender_session_id, '') = ?1, m.conversation_id "
+    constexpr std::string_view unread =
         "FROM messages m "
         "JOIN conversations c ON c.conversation_id = m.conversation_id AND c.status = 'open' "
         "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.session_id = ?1 "
@@ -99,14 +95,22 @@ std::vector<Delivery::Pending> Delivery::pending(std::string_view session_id, st
         "     AND (c.kind = 'direct' OR NOT EXISTS (SELECT 1 FROM message_windows t JOIN messages o ON o.message_id = "
         "          t.message_id JOIN windows tw ON tw.window_id = t.window_id "
         "          WHERE o.conversation_id = m.conversation_id AND tw.session_id = ?1)))) "
-        // Not what an urgent route already put in front of this window (or is handing to
-        // its client this moment): each such delivery covered the urgent messages of a range.
+        // An interruption may skip a peer broadcast inside its range. Only the messages
+        // handed over count as shown. Older deliveries recorded just the range.
         "AND NOT (m.urgent = 1 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.window_id = ?2 "
         " AND d.route IN ('stop', 'watch', 'command', 'tool') AND d.status IN ('running', 'ok') AND d.stand_in = 0 "
-        " AND d.from_rowid IS NOT NULL AND m.rowid > d.from_rowid AND m.rowid <= d.upto_rowid)) "
-        "ORDER BY m.rowid LIMIT ?5",
-        session_id, window_id, floor, urgent_only, limit,
-        static_cast<std::int64_t>(text_setting(database_, "quiet_lobby").value_or("0") == "1" ? 1 : 0));
+        " AND d.from_rowid IS NOT NULL AND m.rowid > d.from_rowid AND m.rowid <= d.upto_rowid "
+        " AND (d.message_ids IS NULL OR EXISTS (SELECT 1 FROM json_each(d.message_ids) j WHERE j.value = m.message_id)))) ";
+    const bool quiet = text_setting(database_, "quiet_lobby").value_or("0") == "1";
+    // Interruptions work forward. A prompt skips to the newest messages before applying the limit.
+    const auto sql = std::format(
+        "SELECT m.rowid, m.message_id, m.body, m.urgent, m.created_at, m.sender_kind, a.display_name, s.label, "
+        "c.kind, c.title, aw.name, "
+        "EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id AND t.window_id = ?2), "
+        "m.directed, EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id), "
+        "COALESCE(m.sender_session_id, '') = ?1, m.conversation_id "
+        "{}ORDER BY m.rowid {} LIMIT ?5", unread, urgent_only ? "ASC" : "DESC");
+    Statement rows = database_.query(sql, session_id, window_id, floor, urgent_only, limit, quiet);
     while (rows.step()) {
         std::string from;
         if (rows.text(5) == "operator") {
@@ -128,6 +132,16 @@ std::vector<Delivery::Pending> Delivery::pending(std::string_view session_id, st
                          rows.integer(13) == 0 && (rows.integer(12) != 0 || kind == "direct" ||
                                                    (rows.text(5) == "operator" && rows.integer(3) != 0)),
                          rows.integer(14) != 0, rows.text(15)});
+    }
+    if (!urgent_only) {
+        std::ranges::reverse(found);
+        // Count the rest with the same visibility rules, without loading their bodies.
+        if (earlier != nullptr && static_cast<std::int64_t>(found.size()) == limit) {
+            Statement count = database_.query(std::format("SELECT COUNT(*) {}AND m.rowid < ?5", unread),
+                                              session_id, window_id, floor, urgent_only, found.front().rowid, quiet);
+            count.step();
+            *earlier = count.integer(0);
+        }
     }
     return found;
 }
@@ -344,22 +358,14 @@ json Delivery::hook(const Session& session, const json& args) {
         // that in front of it already. Until it is read, check_in still reports it.
         const std::int64_t floor = urgent_only ? urgent_mark : shown;
         // An urgent route interrupts: only for what names this window (see interrupting).
+        std::int64_t more = 0;
         std::vector<Pending> listed = urgent_only
                                           ? interrupting(session.session_id, window.window_id, floor)
-                                          : pending(session.session_id, window.window_id, floor, false, 1000);
-        bool cut = static_cast<std::int64_t>(listed.size()) > kMaxListed;
-        std::int64_t more = 0;
-        if (cut && urgent_only) {
+                                          : pending(session.session_id, window.window_id, floor, false, kMaxListed, &more);
+        const bool cut = urgent_only && static_cast<std::int64_t>(listed.size()) > kMaxListed;
+        if (cut) {
             more = static_cast<std::int64_t>(listed.size()) - kMaxListed;
             listed.resize(static_cast<std::size_t>(kMaxListed));
-        } else if (cut) {
-            // A window that is far behind is shown the newest, not its backlog from the oldest
-            // end, prompt after prompt: what is old is history by now, and check_in has it as a
-            // digest. Everything counts as looked at; what was addressed to the window and is
-            // not among the newest comes back as a reminder until it is answered.
-            more = static_cast<std::int64_t>(listed.size()) - kMaxListed;
-            listed.erase(listed.begin(), listed.end() - kMaxListed);
-            cut = false;
         }
         const auto urgent = std::ranges::count_if(listed, [](const Pending& entry) { return entry.urgent; });
         json messages = json::array();
@@ -448,7 +454,7 @@ json Delivery::hook(const Session& session, const json& args) {
                     "(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.conversation_id AND m.seq > c.digest_seq) AS behind "
                     "FROM conversations c "
                     "JOIN conversation_members cm ON cm.conversation_id = c.conversation_id AND cm.session_id = ? "
-                    "AND cm.removed_at IS NULL AND cm.can_write = 1 "
+                    "AND cm.removed_at IS NULL AND cm.can_read = 1 AND cm.can_write = 1 "
                     "WHERE c.status = 'open' AND c.next_seq - 1 - c.digest_seq >= ?2) WHERE behind >= ?2 ORDER BY 4 DESC LIMIT 4",
                     session.session_id, Conversations::kDigestDueMessages);
                 while (late.step()) {

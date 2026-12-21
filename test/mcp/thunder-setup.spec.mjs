@@ -2,10 +2,11 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import { classifyDrive, parseRcloneConf, scrub, thunderSetup } from '../../src/mcp/thunder-setup.mjs';
+import { classifyDrive, httpCall, parseRcloneConf, scrub, thunderSetup } from '../../src/mcp/thunder-setup.mjs';
 
 const TOKEN = 'tnr_test_token_0123456789abcdef';
 const SECRET = 'GOCSPX-test-secret-abcdef';
@@ -268,6 +269,17 @@ describe('Thunder Compute setup', () => {
     await assert.rejects(thunder.saveDrive('{"type":"service_account"}'), { code: 'NOT_RECOGNISED' });
     await assert.rejects(thunder.saveDrive('[s3]\ntype = s3\n'), { code: 'NOT_RECOGNISED' });
     await assert.rejects(thunder.authorise(), { code: 'NO_CLIENT' });
+  });
+
+  it('tells a request that went out from one that never left', async () => {
+    let seen = 0;
+    const server = createServer((request) => { seen += 1; request.socket.destroy(); });
+    await new Promise((done) => { server.listen(0, '127.0.0.1', done); });
+    const url = `http://127.0.0.1:${server.address().port}/v1/instances/create`;
+    await assert.rejects(httpCall(url, { method: 'POST', body: '{}' }), (error) => error.sent === true);
+    assert.equal(seen, 1);
+    await new Promise((done) => { server.close(done); });
+    await assert.rejects(httpCall(url, { method: 'POST', body: '{}' }), (error) => error.sent === false);
   });
 
   it('reads the pieces it is given', () => {

@@ -61,8 +61,8 @@ export function recordedModel(path, { maxBytes = RECORD_TAIL_BYTES } = {}) {
       }
       const lines = whole.toString('utf8').split('\n');
       for (let index = lines.length - 1; index >= 0; index -= 1) {
-        // Inside a quoted text the quotes are escaped, so this only meets a real field.
-        if (!lines[index].includes('"model":"') && !lines[index].includes('"model_id":"')) {
+        // Leave any spaces around the colon to the JSON parser.
+        if (!lines[index].includes('"model"') && !lines[index].includes('"model_id"')) {
           continue;
         }
         let entry;

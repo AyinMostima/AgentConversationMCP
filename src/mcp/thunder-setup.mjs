@@ -134,7 +134,8 @@ export function httpCall(url, { method = 'GET', headers = {}, body, proxy, timeo
   const secure = target.protocol === 'https:';
   const port = Number(target.port || (secure ? 443 : 80));
   return new Promise((done, fail) => {
-    const timer = setTimeout(() => fail(Object.assign(new Error('no answer in time'), { code: 'ETIMEDOUT' })), timeoutMs);
+    let unsure = () => false;
+    const timer = setTimeout(() => fail(Object.assign(new Error('no answer in time'), { code: 'ETIMEDOUT', sent: unsure() })), timeoutMs);
     const finish = (action) => (value) => {
       clearTimeout(timer);
       action(value);
@@ -144,12 +145,16 @@ export function httpCall(url, { method = 'GET', headers = {}, body, proxy, timeo
       if (socket !== undefined) {
         options.createConnection = () => socket;
       }
+      let sent = socket !== undefined;
       const call = (secure && socket === undefined ? httpsRequest : httpRequest)(options, (response) => {
         const chunks = [];
         response.on('data', (chunk) => chunks.push(chunk));
         response.on('end', () => finish(done)({ status: response.statusCode, text: Buffer.concat(chunks).toString('utf8'), location: response.headers.location, headers: response.headers }));
       });
-      call.on('error', finish(fail));
+      // Once it is connected the request goes out: whether it was carried out is then not known.
+      call.on('socket', (own) => (own.connecting || (secure && socket === undefined) ? own.once(secure && socket === undefined ? 'secureConnect' : 'connect', () => { sent = true; }) : (sent = true)));
+      unsure = () => sent;
+      call.on('error', (error) => finish(fail)(Object.assign(error, { sent })));
       call.end(body);
     };
     if (proxy === undefined) {
@@ -260,6 +265,8 @@ export function thunderSetup({ dataDir, env = process.env, call = httpCall, run 
         return await call(url, { method, headers: requestHeaders, body, proxy: route, timeoutMs });
       } catch (error) {
         last = error;
+        // A machine asked for twice is two machines: what may have been carried out is not sent again.
+        if (method !== 'GET' && error.sent === true) break;
       }
     }
     throw last ?? new Error('Thunder API call failed');

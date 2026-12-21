@@ -73,7 +73,7 @@ public:
     // Version of the tool contract: raised whenever a tool is added or removed or
     // the parameters of one change. Must equal TOOL_CONTRACT in src/mcp/tools.mjs;
     // a bridge that reports another number was started before the change.
-    static constexpr int kToolContract = 22;
+    static constexpr int kToolContract = 23;
     // How many requests that wait for a result are counted for one session in the operator's
     // overview, and how many of the oldest are listed there.
     static constexpr std::int64_t kOwedCounted = 50;
@@ -157,6 +157,8 @@ private:
     json colab_use(const Session& session, const Window* window, const json& args);
     // Gateway, with a session's own credential: may this session operate Thunder Compute.
     json thunder_use(const Session& session, const Window* window, const json& args);
+    /** The same for the supercomputer (hpc_call, compute_exec on hpc:<cluster>). */
+    json hpc_use(const Session& session, const Window* window, const json& args);
     // Gateway: how Colab stands (app, units, accounts, runtimes, jobs), kept in memory for
     // kColabSeconds and bounded in size whatever is handed in.
     json colab_state(const json& args);

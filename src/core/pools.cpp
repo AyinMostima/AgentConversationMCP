@@ -59,6 +59,13 @@ bool looks_like_time(std::string_view text) {
             return false;
         }
     }
+    const auto two = [text](std::size_t offset) {
+        return (text[offset] - '0') * 10 + (text[offset + 1] - '0');
+    };
+    const auto date = std::chrono::year{two(0) * 100 + two(2)} / two(5) / two(8);
+    if (!date.ok() || two(11) > 23 || two(14) > 59 || two(17) > 59) {
+        return false;
+    }
     const std::string_view rest = text.substr(shape.size(), text.size() - shape.size() - 1);
     return rest.empty() ||
            (rest.size() >= 2 && rest.front() == '.' &&
@@ -608,9 +615,16 @@ AccountPools::Pool AccountPools::change(const json& args, std::string_view by, s
 }
 
 std::string AccountPools::shortened(std::string_view name) {
+    const auto bounded = [](std::string_view text) {
+        std::size_t end = std::min(text.size(), kMaxAccountBytes);
+        while (end > 0 && end < text.size() && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+            --end;
+        }
+        return std::string(text.substr(0, end));
+    };
     const std::size_t at = name.find('@');
     if (at == std::string_view::npos || name.find("...") != std::string_view::npos) {
-        return std::string(name.substr(0, kMaxAccountBytes));
+        return bounded(name);
     }
     // Whole characters only: a name may be written in more than one byte per letter.
     std::size_t keep = 0;
@@ -620,7 +634,7 @@ std::string AccountPools::shortened(std::string_view name) {
             keep += 1;
         }
     }
-    return std::format("{}...{}", name.substr(0, keep), name.substr(at)).substr(0, kMaxAccountBytes);
+    return bounded(std::format("{}...{}", name.substr(0, keep), name.substr(at)));
 }
 
 bool AccountPools::fresh() const {
@@ -718,10 +732,14 @@ json AccountPools::link(const json& args) {
         }
         // Deleted in the tool and gone from the disk: nothing can run there any more, and
         // what was written down about it is about nothing.
-        std::error_code missing;
-        if (dropped(pool) && !std::filesystem::exists(std::filesystem::path(pool.home), missing) && !missing) {
-            erase_setting(database_, key);
-            known_.erase(key);
+        if (dropped(pool)) {
+            // The gateway sends UTF-8 even when Windows uses another code page.
+            const std::filesystem::path home(std::u8string(pool.home.begin(), pool.home.end()));
+            std::error_code missing;
+            if (!std::filesystem::exists(home, missing) && !missing) {
+                erase_setting(database_, key);
+                known_.erase(key);
+            }
         }
     }
     for (const auto& [key, home] : homes) {

@@ -5,13 +5,16 @@
 //
 // Run: node --test test/mcp/companions.spec.mjs
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import { cockpitState, companionsState, startCompanions } from '../../src/mcp/companions.mjs';
+import { cockpitLook, cockpitState, companionsState, startCompanions } from '../../src/mcp/companions.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
 const base = mkdtempSync(join(tmpdir(), `acm-companions-${randomBytes(4).toString('hex')}-`));
@@ -80,6 +83,50 @@ describe('programs beside the service', { concurrency: false }, () => {
     assert.match(lines[0], /Colab Playground could not be started.*no such file/);
 
     assert.deepEqual(await companionsState({ deps: programs({ installed: true, running: null }, { installed: true, running: true }) }), { colab: { installed: true, running: false }, cockpit: { installed: true, running: true } });
+  });
+
+  it('reports a failed Cockpit launch when the child emits an error', async (t) => {
+    const lines = [];
+    const deps = { cockpit: { state: async () => ({ installed: true, running: false, exe: 'X:/cockpit-tools.exe' }) } };
+    const launch = t.mock.method(childProcess, 'spawn', () => {
+      const child = new EventEmitter();
+      child.unref = () => {};
+      queueMicrotask(() => child.emit('error', new Error('launch denied')));
+      return child;
+    });
+    try {
+      syncBuiltinESMExports();
+      const started = await startCompanions({ settings: { autostart_colab: false }, deps, say: (line) => lines.push(line) });
+      assert.deepEqual(started, []);
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], /Cockpit Tools could not be started.*launch denied/);
+    } finally {
+      launch.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it('reads non-ASCII Cockpit paths even when PowerShell starts with ASCII output', { skip: process.platform !== 'win32' }, async (t) => {
+    const folder = join(base, '\u4e2d\u6587 Tools');
+    const program = join(folder, 'cockpit-tools.exe');
+    const run = childProcess.execFile;
+    const query = t.mock.method(childProcess, 'execFile', (file, args, options, done) => {
+      // Supply both Windows answers without consulting the machine's installation.
+      const setup = [
+        '[Console]::OutputEncoding = [Text.Encoding]::ASCII',
+        'function Get-Process { [pscustomobject]@{ Path = $env:TEST_PROGRAM } }',
+        "function Get-ItemProperty { [pscustomobject]@{ DisplayName = 'Cockpit Tools'; InstallLocation = $env:TEST_FOLDER } }",
+      ];
+      const script = [...setup, args.at(-1)].join('\n');
+      return run(file, [...args.slice(0, -1), script], { ...options, env: { ...process.env, TEST_PROGRAM: program, TEST_FOLDER: folder } }, done);
+    });
+    try {
+      syncBuiltinESMExports();
+      assert.deepEqual(await cockpitLook(), { running: program, installed: program });
+    } finally {
+      query.mock.restore();
+      syncBuiltinESMExports();
+    }
   });
 
   it('finds Cockpit Tools where it is named, runs, was registered, or was found before', async () => {

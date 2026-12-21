@@ -168,6 +168,17 @@ describe('client hooks and urgent delivery', { concurrency: false }, () => {
     note('hook-formats', { claude: 'hookSpecificOutput.additionalContext', codex: 'hookSpecificOutput.additionalContext', antigravity: 'injectSteps[].systemMessage', nonAsciiIntact: true, shownOnce: true, notMarkedRead: true });
   });
 
+  it('does not deliver pending messages to a malformed hook input', async () => {
+    await say('codex', 'wait for a complete prompt');
+    const before = (await hooksOf('claude')).runs;
+    for (const input of [null, [], 'half a prompt']) {
+      assert.deepEqual(await hook('claude', 'prompt', input), { code: 0, stdout: '', stderr: '' });
+    }
+    assert.equal((await hooksOf('claude')).runs, before);
+    const valid = await hook('claude', 'prompt', { session_id: 'claude-conv-1' });
+    assert.match(valid.stdout, /wait for a complete prompt/);
+  });
+
   it('continues a finished turn only for urgent messages', async (t) => {
     // Only the turn's end is under test: an idle Codex thread could otherwise be started by the
     // dispatcher first when the steps below take longer than the settling time.

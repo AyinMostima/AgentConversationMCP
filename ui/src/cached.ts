@@ -5,6 +5,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 const store = new Map<string, { value: unknown; at: number }>();
 const PREFIX = 'acm.cached.';
+// The name of this build's script: what another version of the console kept may lack what this one
+// reads, so it is not shown.
+const BUILD = import.meta.url.split('/').pop()?.split('?')[0] ?? '';
 // Large answers are kept in memory only, so the browser's storage stays small.
 const MAX_SAVED = 400_000;
 
@@ -19,7 +22,11 @@ function recall(key: string): { value: unknown; at: number } | undefined {
     if (text === null) {
       return undefined;
     }
-    const saved = JSON.parse(text) as { value: unknown; at: number };
+    const saved = JSON.parse(text) as { value: unknown; at: number; build?: string };
+    if (saved.build !== BUILD) {
+      window.localStorage.removeItem(PREFIX + key);
+      return undefined;
+    }
     store.set(key, saved);
     return saved;
   } catch {
@@ -30,7 +37,7 @@ function recall(key: string): { value: unknown; at: number } | undefined {
 function keep(key: string, entry: { value: unknown; at: number }) {
   store.set(key, entry);
   try {
-    const text = JSON.stringify(entry);
+    const text = JSON.stringify({ ...entry, build: BUILD });
     if (text.length <= MAX_SAVED) {
       window.localStorage.setItem(PREFIX + key, text);
     } else {
@@ -38,6 +45,18 @@ function keep(key: string, entry: { value: unknown; at: number }) {
     }
   } catch {
     // Storage full or switched off: memory still holds it.
+  }
+}
+
+/** Forgets every kept answer, here and in the browser. */
+export function forgetCached() {
+  store.clear();
+  try {
+    for (const key of Object.keys(window.localStorage).filter((one) => one.startsWith(PREFIX))) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Storage switched off: nothing is kept there.
   }
 }
 

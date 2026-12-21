@@ -1,0 +1,9 @@
+{
+  "name": "tabby-agora",
+  "version": "1.0.0",
+  "description": "Lets AGORA on this computer work on the SJTU supercomputer through the sessions you are logged in to",
+  "keywords": ["tabby-plugin"],
+  "author": "AGORA",
+  "main": "index.js",
+  "private": true
+}

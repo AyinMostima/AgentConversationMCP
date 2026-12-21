@@ -12,9 +12,11 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { startConsoleProxy } from '../../src/mcp/remote.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
 process.env.ACM_TUNNEL_STUB = '1';
@@ -65,6 +67,26 @@ describe('remote access to the console', { concurrency: false }, () => {
     mkdirSync(join(repoRoot, 'test-output', 'reports'), { recursive: true });
     writeFileSync(join(repoRoot, 'test-output', 'reports', 'mcp-remote.json'), `${JSON.stringify(evidence, null, 2)}\n`);
     await rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+
+  it('ends an open event stream when the core drops its response', async (t) => {
+    let stream;
+    const core = createServer((request, response) => {
+      stream = response;
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write('data: first\n\n');
+    });
+    await new Promise((done) => core.listen(0, '127.0.0.1', done));
+    t.after(() => { core.close(); core.closeAllConnections(); });
+    const proxy = await startConsoleProxy({ coreUrl: 'http://127.0.0.1:' + core.address().port });
+    t.after(() => { proxy.close(); proxy.closeAllConnections(); });
+    const signal = AbortSignal.timeout(5000);
+    const response = await fetch('http://127.0.0.1:' + proxy.address().port + '/api/v1/events', { signal });
+    const reader = response.body.getReader();
+    assert.equal((await reader.read()).done, false);
+    stream.destroy();
+    await assert.rejects(reader.read());
+    assert.equal(signal.aborted, false, 'the proxy must close the stream before the client gives up');
   });
 
   it('is off until the operator enters a tunnel credential and switches it on', async () => {

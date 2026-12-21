@@ -15,6 +15,7 @@ import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 import { antigravityConversations, codexThreads } from '../../src/mcp/discover.mjs';
+import { recordedModel } from '../../src/mcp/record.mjs';
 
 const runId = randomBytes(4).toString('hex');
 const base = mkdtempSync(join(tmpdir(), `acm-discover-${runId}-`));
@@ -103,6 +104,55 @@ describe('conversations a client has on record', { concurrency: false }, () => {
   after(async () => {
     await service.stop();
     await rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+
+  it('keeps the latest model and its switch time when JSON fields have spaces', () => {
+    const file = join(base, 'models.jsonl');
+    const since = '2026-11-20T11:00:00Z';
+    for (const entry of [
+      '"type":"turn_context","payload":{"model" : "new"}',
+      '"type":"assistant","message":{"model": "new"}',
+      '"type":"assistant","model_id"\t:\t"new"',
+    ]) {
+      writeFileSync(file, [
+        '{"type":"assistant","message":{"model":"old"}}',
+        `{"timestamp":"${since}",${entry}}`,
+        `{"timestamp":"2026-11-20T12:00:00Z",${entry}}`,
+      ].join('\r\n'));
+      assert.deepEqual(recordedModel(file), { model: 'new', since });
+    }
+  });
+
+  it('keeps a long title or an empty folder from rejecting the whole import', () => {
+    const home = join(base, 'metadata-home');
+    const sessions = join(home, 'sessions');
+    mkdirSync(sessions, { recursive: true });
+    const title = 'x' + '\u4e2d'.repeat(100);
+    const entries = [
+      { id: 'first', cwd: '', thread_name: title },
+      { id: 'second', cwd: 'x'.repeat(1025), thread_name: '' },
+      { id: 'third', cwd: base, thread_name: 'normal' },
+    ];
+    for (const { id, cwd } of entries) {
+      writeFileSync(join(sessions, 'rollout-' + id + '.jsonl'), JSON.stringify({ payload: { id, cwd, source: 'vscode' } }) + '\n');
+    }
+    writeFileSync(join(home, 'session_index.jsonl'), entries.map((entry) => JSON.stringify(entry)).join('\n'));
+    const { windows } = codexThreads({ env: { CODEX_HOME: home } });
+    assert.deepEqual(windows.map((w) => [w.client_session, w.title, w.cwd]).sort(), [
+      ['first', title.slice(0, -1), undefined], ['second', undefined, undefined], ['third', 'normal', base],
+    ]);
+  });
+
+  it('finds a rollout whose first line was unfinished at the previous scan', () => {
+    const home = join(base, 'writing-home');
+    const options = { env: { CODEX_HOME: home }, known: new Map() };
+    mkdirSync(join(home, 'sessions'), { recursive: true });
+    const file = join(home, 'sessions', 'rollout-writing.jsonl');
+    const line = JSON.stringify({ payload: { id: 'writing', source: 'vscode' } });
+    writeFileSync(file, line.slice(0, -1));
+    assert.deepEqual(codexThreads(options), { windows: [], notWindows: [] });
+    writeFileSync(file, line + '\n');
+    assert.deepEqual(codexThreads(options).windows.map((w) => w.client_session), ['writing']);
   });
 
   it('reads which threads there are, and nothing of what was said in them', () => {

@@ -19,6 +19,13 @@ LOG="$HOME/.cache/agora-rclone-mount.log"
 cap_note() {
   if grep -qi "upload limit\|uploadLimitExceeded" "$LOG" 2>/dev/null; then echo " upload_cap=reached"; fi
 }
+# Files written there that never reached Drive (an upload failed, or rclone was killed): they are
+# only in its cache, and are sent when the same folder is mounted again.
+all_sent() {
+  local N
+  N=$(grep -rlE '"Dirty": *true' "$HOME/.cache/rclone/vfsMeta" 2>/dev/null | wc -l)
+  [ "$N" -eq 0 ] || { echo "DRIVE_DRAINED=NO unsent=$N"; return 1; }
+}
 read_upload_stats() {
   local stats
   stats="$(rclone rc vfs/stats --url "http://127.0.0.1:$RC_PORT" 2>/dev/null)" || return 1
@@ -81,6 +88,7 @@ EOF
       fi
       # The credential leaves with the mount: nothing of it stays on the instance.
       rm -f "$CONF"
+      all_sent || exit 3
       echo "DRIVE_DRAINED=YES"
       exit 0
     fi
@@ -92,5 +100,6 @@ EOF
   done
 fi
 rm -f "$CONF"
+all_sent || exit 3
 echo "DRIVE=NONE"
 exit 0

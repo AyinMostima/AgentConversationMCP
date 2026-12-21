@@ -157,11 +157,11 @@ export function CloudMachine({ tone, status, name, hardware, note, cost, costNot
 }
 
 /** The names of the columns of the machine list, once per list. */
-export function CloudMachineHead() {
+export function CloudMachineHead({ first }: { /** What a row is, where it is not a machine. */ first?: string } = {}) {
   const { t } = useI18n();
   return (
     <div className="cloud-machine-line cloud-machine-head" aria-hidden="true">
-      <span>{t.cloud.colMachine}</span>
+      <span>{first ?? t.cloud.colMachine}</span>
       <span>{t.cloud.colCost}</span>
       <span>{t.cloud.colTime}</span>
       <span>{t.cloud.colOwner}</span>

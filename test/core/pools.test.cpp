@@ -166,7 +166,8 @@ TEST_CASE("an account rests until a time, and the rest ends by itself", "[pools]
     REQUIRE(pool.rest_until == "2026-11-20T05:00:00.000Z");
     REQUIRE(f.find("codex", "cli-a")->rest_until == "2026-11-20T05:00:00.000Z");
     // Not in the past, not further than a week, and a time in the form the service itself writes.
-    for (const char* bad : {"2026-11-19T23:00:00Z", "2026-11-20T00:00:00Z", "2026-11-27T00:00:01Z", "tomorrow", "2026-11-20 05:00:00", "2026-11-20T05:00:00+08:00"}) {
+    for (const char* bad : {"2026-11-19T23:00:00Z", "2026-11-20T00:00:00Z", "2026-11-27T00:00:01Z", "tomorrow", "2026-11-20 05:00:00", "2026-11-20T05:00:00+08:00",
+                            "2026-11-20T24:00:00Z", "2026-11-20T00:60:00Z", "2026-11-20T00:00:60Z"}) {
         CAPTURE(bad);
         REQUIRE(error_code([&] { f.change({{"app", "codex"}, {"pool", "cli-a"}, {"rest_until", bad}}); }) == "INVALID_ARGUMENT");
     }
@@ -178,6 +179,13 @@ TEST_CASE("an account rests until a time, and the rest ends by itself", "[pools]
     REQUIRE_FALSE(f.find("codex", "cli-b")->rest_until.empty());
     // Ended by hand.
     REQUIRE(f.change({{"app", "codex"}, {"pool", "cli-b"}, {"rest_until", nullptr}}).rest_until.empty());
+
+    // The next week crosses the end of November.
+    f.time.advance(std::chrono::days(10));
+    REQUIRE(error_code([&] {
+        f.change({{"app", "codex"}, {"quota_left", 0}, {"quota_resets_at", "2026-11-31T05:00:00Z"}});
+    }) == "INVALID_ARGUMENT");
+    REQUIRE(f.change({{"app", "codex"}, {"rest_until", "2026-12-01T05:00:00Z"}}).rest_until == "2026-12-01T05:00:00.000Z");
 }
 
 TEST_CASE("an account that is gone is forgotten, and everything is put back at once", "[pools]") {
@@ -220,6 +228,14 @@ TEST_CASE("what a multi-account tool says about an account is kept beside its re
     REQUIRE(acm::AccountPools::shortened("ab@example.com") == "ab...@example.com");
     REQUIRE(acm::AccountPools::shortened("fir...@example.com") == "fir...@example.com");
     REQUIRE(acm::AccountPools::shortened("API key 12ab34") == "API key 12ab34");
+    const std::string letter = "\xE4\xB8\xAD";
+    std::string prefix = "ab";
+    for (int i = 0; i < 15; ++i) {
+        prefix += letter;
+    }
+    REQUIRE(acm::AccountPools::shortened(prefix + letter) == prefix);
+    const std::string domain(40, 'x');
+    REQUIRE(acm::AccountPools::shortened("person@" + domain + letter) == "per...@" + domain);
     const json told = {{"source", "cockpit"},
                        {"accounts",
                         json::array({{{"app", "codex"},
@@ -621,6 +637,11 @@ TEST_CASE("a folder deleted in the tool takes no new task, and its record goes o
     }
     f.pools.seen("codex", "own-folder", "D:\\own");
     f.change({{"app", "codex"}, {"pool", "own-folder"}, {"note", "started by hand"}}, "operator");
+    const auto named = root / "codex" / u8"\u4e2d\u6587";
+    fs::create_directories(named);
+    const auto utf8 = named.u8string();
+    f.pools.seen("codex", "named", std::string(utf8.begin(), utf8.end()));
+    f.change({{"app", "codex"}, {"pool", "named"}, {"limit", 8}}, "operator");
     const auto told = [&](bool with_root) {
         json args = {{"source", "cockpit"},
                      {"known", json::array({{{"app", "codex"}, {"key", "aaa111"}, {"account", "one"}}})},
@@ -642,6 +663,8 @@ TEST_CASE("a folder deleted in the tool takes no new task, and its record goes o
     REQUIRE_FALSE(f.find("codex", "gone-from-disk"));
     // Gone from the tool, still on the disk: kept, and known as deleted there.
     REQUIRE(f.pools.dropped(*f.find("codex", "kept-on-disk")));
+    REQUIRE(f.find("codex", "named"));
+    REQUIRE(f.find("codex", "named")->limit == 8);
     // Still the tool's, and a folder outside its folder of instances: as before.
     REQUIRE_FALSE(f.pools.dropped(*f.find("codex", "still-there")));
     REQUIRE_FALSE(f.pools.dropped(*f.find("codex", "own-folder")));

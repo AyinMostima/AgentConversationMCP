@@ -1,5 +1,6 @@
 #include "identity.hpp"
 
+#include "conversation.hpp"
 #include "crypto.hpp"
 #include "settings.hpp"
 
@@ -153,14 +154,18 @@ json Identity::remove_agent(std::string_view agent_id) {
                      {{"agent_id", agent_id}, {"kept_in", trace.table}});
             }
         }
+        // An empty window list means everybody. Keep the addresses until the message goes.
+        if (database_.query("SELECT 1 FROM message_windows t JOIN windows w ON w.window_id = t.window_id "
+                            "JOIN agent_sessions s ON s.session_id = w.session_id WHERE s.agent_id = ?",
+                            agent_id).step()) {
+            fail("AGENT_IN_USE", std::format("a message still names a window of agent {}", agent_id),
+                 {{"agent_id", agent_id}, {"kept_in", "message_windows"}});
+        }
         // The rest is bookkeeping about sessions that are closed: where they were members, what
         // reached them and whether they read it, their windows. Anything this list does not
         // know refers to a session, so the store refuses the removal and nothing is changed.
-        for (const char* table : {"window_cursors", "message_windows"}) {
-            const std::string sql = std::format(
-                "DELETE FROM {} WHERE window_id IN (SELECT window_id FROM windows WHERE session_id IN {})", table, kOwn);
-            database_.execute(sql, agent_id);
-        }
+        database_.execute(std::format("DELETE FROM window_cursors WHERE window_id IN "
+                                      "(SELECT window_id FROM windows WHERE session_id IN {})", kOwn), agent_id);
         for (const char* table :
              {"windows", "deliveries", "client_hooks", "wake_attempts", "wake_hooks", "message_recipients",
               "conversation_members"}) {
@@ -506,6 +511,8 @@ json Identity::set_linked(std::string_view session_id, bool linked) {
         if ((row.integer(1) != 0) != linked) {
             const auto project_id = row.text(0);
             database_.execute("UPDATE agent_sessions SET linked = ? WHERE session_id = ?", linked, session_id);
+            // A restart must not leave the old memberships behind the new switch.
+            Conversations(database_, events_, clock_).apply_link(session_id, linked);
             events_.append("session.link_changed", {.project_id = project_id}, session_id,
                            {{"session_id", session_id}, {"linked", linked}});
         }

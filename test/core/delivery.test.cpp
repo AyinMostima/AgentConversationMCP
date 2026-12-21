@@ -175,6 +175,27 @@ TEST_CASE("a long list shows its newest end and a long text is clipped at a char
     REQUIRE(f.messages.unread(f.claude, f.lobby, 15).at("messages").size() == 11);
 }
 
+TEST_CASE("a prompt shows the newest eight even past a thousand unread messages", "[delivery][hook]") {
+    Fixture f;
+    acm::set_message_limits(f.database, {.per_minute = 0, .per_hour = 0, .duplicate_window_seconds = 0});
+    f.hook(f.claude, "start");
+    f.database.transaction([&] {
+        for (int i = 1; i <= 1001; ++i) {
+            f.say(f.codex, "report " + std::to_string(i));
+        }
+    });
+    f.say(f.codex, "for another reader", false, json::array({f.antigravity.session_id}));
+    const json shown = f.hook(f.claude, "prompt");
+    REQUIRE(shown.at("count") == 8);
+    REQUIRE(shown.at("more") == 993);
+    const std::string text = shown.at("text");
+    REQUIRE_FALSE(text.contains("report 993"));
+    REQUIRE(text.contains("report 1001"));
+    REQUIRE(text.find("report 994") < text.find("report 1001"));
+    REQUIRE_FALSE(text.contains("for another reader"));
+    REQUIRE(f.hook(f.claude, "prompt").at("count") == 0);
+}
+
 TEST_CASE("one hook run keeps to a size however long its messages are", "[delivery][hook][bounds]") {
     Fixture f;
     acm::set_message_limits(f.database, {.per_minute = 0, .per_hour = 0, .duplicate_window_seconds = 0, .urgent_per_hour = 0});
@@ -229,6 +250,20 @@ TEST_CASE("the end of a turn continues only for urgent messages, once", "[delive
     const json view = f.delivery.list().at(0);
     REQUIRE(view.at("last_urgent").at("route") == "stop");
     REQUIRE(view.at("last_urgent").at("status") == "ok");
+}
+
+TEST_CASE("an urgent interruption leaves a peer broadcast for the next prompt", "[delivery][urgent]") {
+    Fixture f;
+    f.hook(f.claude, "prompt");
+    const json broadcast = f.say(f.codex, "news for everyone", true, json::array());
+    const json request = f.say(f.antigravity, "stop now", true, json::array({f.claude.session_id}));
+    const json stop = f.hook(f.claude, "stop");
+    REQUIRE(stop.at("count") == 1);
+    REQUIRE(stop.at("messages").at(0).at("message_id") == request.at("message_id"));
+    const json prompt = f.hook(f.claude, "prompt");
+    REQUIRE(prompt.at("count") == 1);
+    REQUIRE(prompt.at("messages").at(0).at("message_id") == broadcast.at("message_id"));
+    REQUIRE(f.hook(f.claude, "prompt").at("count") == 0);
 }
 
 TEST_CASE("what is addressed to a window comes first, and it is reminded of what waits for its answer",

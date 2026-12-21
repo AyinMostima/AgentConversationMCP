@@ -96,14 +96,15 @@ function option(name, fallback) {
  * its own way; a hook started without input simply has none.
  */
 export function readInput(client, raw, event) {
-  let input = {};
+  let input;
   try {
-    const parsed = JSON.parse(raw.replace(/^﻿/, ''));
-    if (parsed !== null && typeof parsed === 'object') {
-      input = parsed;
-    }
+    // Some clients hand nothing over; broken input is another matter.
+    input = raw.trim() === '' ? {} : JSON.parse(raw.replace(/^\uFEFF/, ''));
   } catch {
-    // No input, or not JSON: nothing is known about the conversation.
+    return undefined;
+  }
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    return undefined;
   }
   const text = (value) => (typeof value === 'string' && value !== '' ? value.slice(0, 250) : undefined);
   // Which model runs the conversation. The client says so in its input (Codex with
@@ -363,6 +364,12 @@ async function main() {
   }
 
   const input = readInput(client, raw, event);
+  if (input === undefined) {
+    // A broken pipe must not count as delivery to the client's unnamed window.
+    note('invalid hook input');
+    process.stdout.write(render(client, event, '').stdout);
+    return;
+  }
   // A line of the prompt may switch the service off or on for this conversation.
   const wanted = event === 'prompt' ? switchOf(raw) : undefined;
 

@@ -586,6 +586,113 @@ export interface CodeCleanup {
   removed_gb: number;
 }
 
+/** The SJTU supercomputer as the gateway shows it (GET /connectors/hpc). A place is one account on one cluster, "pi@name". */
+export interface HpcLimits { max_jobs: number | null; max_cpus: number | null; max_gpus: number | null; max_hours: number | null; month_core_hours: number | null; month_gpu_hours: number | null; month_yuan: number | null }
+export interface HpcUsed { jobs: number; running: number; pending: number; cpus: number; gpus: number; yuan_per_hour: number; unpriced: boolean }
+export interface HpcUsage { core_hours: number; gpu_hours: number; yuan: number; unpriced: string[] }
+export interface HpcQuota { used_gb: number; limit_gb: number | null; files: number; max_files: number | null; at: string | null }
+export interface HpcPlace {
+  place: string;
+  id: string;
+  label: string;
+  via: 'password' | 'tabby' | 'certificate';
+  login: { state: string; at: string | null; detail: string | null };
+  /** Which logins are open in Tabby; null for an account with a certificate. */
+  tabby: { login: boolean; data: boolean } | null;
+  read_at: string | null;
+  home: string | null;
+  storage_gb: number | null;
+  drive_reach: string | null;
+  /** A connection stands, so that a look costs no login. */
+  connected: boolean;
+  /** Being read at this moment. */
+  reading: boolean;
+  quota: { group?: HpcQuota; user?: HpcQuota; cold?: HpcQuota } | null;
+  /** The account in Slurm's books. `arrears`: the platform took its compute nodes away. */
+  assoc: { account: string; qos: string[]; max_jobs: number | null; max_submit: number | null; max_gpus: number | null; arrears: boolean; fair_share?: number } | null;
+  /** When quota and account were last read: less often than the queues. */
+  details_at: string | null;
+  used: HpcUsed;
+  month: HpcUsage;
+  balance: { entered_yuan: number; entered_at: string; /** Read from the account page, or entered. */ from: 'page' | 'entered'; estimate_yuan: number; hours_left: number | null; unpriced: string[] } | null;
+  mount: { at: string; since: string } | null;
+  drive_check: HpcDriveCheck | null;
+  /** Drive folders mounted on the data node, put back when they are gone. */
+  node_mounts: { at: string; drive: string; read_only: boolean; since: string }[];
+}
+/** Whether Drive can be mounted there, tried out. `step`: where it failed. */
+export interface HpcDriveCheck { at: string; way: string; works: boolean; step?: 'way' | 'fuse' | 'mount'; node?: string; detail?: string; entries?: number; mounted?: boolean; /** `text`: the platform's proxy refuses most uploads of other files. */ uploads?: 'all' | 'text' | 'unknown' }
+/** The platform's account page, read with the operator's own sign-in. */
+export interface HpcPortal {
+  url: string; state: 'none' | 'signing_in' | 'ok' | 'signed_out'; reading: boolean; at: string | null; problem: string | null;
+  /** The account it signs in with by itself. `held`: turned down, so not tried again. */
+  auto: { user: string; held: boolean; said: string | null } | null;
+  /** The sign-in waits for the operator to allow it in the app of the university. */
+  allow: boolean;
+  read: { at: string; account: string; balance: number; status: string | null; storage_gb?: number; prices: Record<string, { yuan: number; per: 'core' | 'gpu' }>; storage: Record<string, number> } | null;
+}
+export interface HpcQueue { queue: string; cores: number; per_core_gb: number | null; gpus: number; gpu: string | null; max_hours: number; nodes: number | null; idle_cpus: number | null; total_cpus: number | null; idle_gpus: number | null; total_gpus: number | null; up: boolean | null; price: number | null; /** By the operator; else it is the account page's. */ price_entered: boolean; /** Nodes by what they do. */ states: { idle?: number; mixed?: number; full?: number; out?: number } | null; /** Jobs waiting, everybody's. */ waiting: number | null; test_only: boolean; arm: boolean }
+export interface HpcJob { key: string; cluster: string; job_id: string; queue: string; state: string; name: string; cpus: number; gpus: number; nodes: number; mem_gb: number | null; mem_used_gb: number | null; hours: number | null; submitted_at: string | null; starts_at: string | null; reason: string | null; yuan_per_hour: number | null; by: string | null; window: string | null; run_id: string | null }
+export interface HpcJobDetail {
+  job: string; state: string; used?: { mem_gb?: number; cpu_percent?: number }; run_dir?: string; parts?: { asked: number; failed: number; completed: number };
+  node_list?: string; qos?: string; submitted_at?: string; started_at?: string; ended_at?: string; ends_by?: string; waiting_for?: string; expected_start?: string; ran_hours?: number;
+  cards?: { percent?: number; used_gb: number; of_gb: number }[]; log_tail?: string;
+}
+/** A ready-made job size; `problem` when its queue no longer takes it. */
+export interface HpcPreset { name: string; own: boolean; builtin: boolean; problem?: string; queue?: string; nodes?: number; cpus?: number; gpus?: number; gpu?: string | null; mem_gb?: number; hours?: number }
+/** The answer to a job handed in from the console: first a preview, with `yes` the job. */
+export interface HpcSubmitted {
+  preview?: { plan: { queue: string; nodes: number; cpus: number; gpus: number; mem_gb: number; hours: number }; at_most: { core_hours?: number; gpu_hours?: number; yuan: number | null }; slurm_would_start_at?: string; slurm_refuses?: string; /** The same work elsewhere, the strongest first. */ choices?: { target: string; queue: string; size: string; starts_at: string }[] };
+  job_id?: string;
+}
+export interface HpcCopy { id: string; cluster: string; direction: 'to_drive' | 'from_drive'; there: string; drive: string; state: string; by?: string; /** What it passed, when not straight from the cluster: this computer, or the operator's server. */ through?: string; progress?: string; error?: string }
+export interface HpcFiles { path: string; home: string; items: { name: string; kind: 'dir' | 'file' | 'link'; bytes?: number; changed_at: string }[]; total: number }
+export interface HpcPlatform {
+  name: 'pi' | 'siyuan';
+  title: string;
+  enabled: boolean;
+  /** The account work goes to when none is named; null: the first that is logged in. */
+  account: string | null;
+  /** Which account that is at the moment. */
+  used_by_default: string | null;
+  default_hours: number;
+  limits: HpcLimits;
+  accounts: HpcPlace[];
+  /** The newest reading of its accounts. */
+  read_at: string | null;
+  queues: HpcQueue[];
+  presets: HpcPreset[];
+  used: HpcUsed;
+  usage: { month: HpcUsage; day: HpcUsage };
+  jobs: HpcJob[];
+  copies: HpcCopy[];
+}
+export interface HpcState {
+  accounts: { id: string; label: string; via: 'password' | 'tabby' | 'certificate'; password_saved: boolean; clusters: Record<string, boolean>; key_file: string; cert_file: string; certificate: { state: string; valid_to?: string } }[];
+  platforms: HpcPlatform[];
+  /** The plugin that lends open logins: in place, up to date, and answering. */
+  tabby: { found: boolean; installed: boolean; current: boolean; answers: boolean };
+  portal: HpcPortal;
+  /** Where AGORA keeps its copies of keys and certificates. */
+  keys_folder: string;
+  settings: { relay_here: boolean; /** Cost is no criterion: the strongest machines first. */ prefer_best: boolean; /** Null: none set up. */ upload_relay: HpcUploadRelay | null; /** Drive through the platform's proxy that opens the encryption. */ drive_opened: boolean; /** Switched off, and not all taken back yet. */ drive_closing: boolean; /** Minutes between readings; 0: by hand only. */ refresh_minutes: number };
+  winfsp: boolean;
+  recent: { at: string; what: string; by: string; ok: boolean; code?: string }[];
+}
+export interface HpcRelayProbe { at: string; ok: boolean; detail: string | null; mb_per_sec?: number; /** late: nobody allowed the login in time; refused: the platform said no. */ why?: 'late' | 'refused' }
+/** A server of the operator's that carries uploads from the supercomputer to Google Drive. */
+export interface HpcUploadRelay {
+  enabled: boolean;
+  /** `fallback`: only what the cluster cannot upload by itself. */
+  mode: 'fallback' | 'always';
+  host: string; port: number; user: string; via: 'key' | 'password'; key_file: string; transfers: number; chunk_mb: number;
+  password_saved: boolean; passphrase_saved: boolean;
+  status: { state: string; checked_at: string | null; detail: string | null; rclone_version: string | null; shm_ok: boolean | null; shm_avail_mb: number | null; google_ok: boolean | null; tunnel_ok: boolean | null; hpc_probes: Record<string, HpcRelayProbe> };
+}
+/** Empty password or passphrase: the saved one stays. */
+export interface HpcUploadRelayInput { host: string; port: number; user: string; via: 'key' | 'password'; key_file: string; password: string; passphrase: string; mode: 'fallback' | 'always'; transfers: number; chunk_mb: number }
+export interface HpcAccountInput { user: string; label: string; via: 'password' | 'tabby' | 'certificate'; key_file: string; cert_file: string; /** Empty: the saved one stays. */ password: string; clusters: Record<string, boolean> }
+
 /** What is entered once for Thunder Compute, as the gateway keeps it in <dataDir>/thunder. No secrets. */
 export interface ThunderSetupState {
   dir: string;
@@ -788,7 +895,6 @@ export interface ThunderSettings {
   idle: ThunderIdle;
   ssh_user: string;
   defaults: ThunderDefaults;
-  sessions_may_use: boolean;
 }
 
 export interface ThunderUsage {
@@ -940,7 +1046,7 @@ export interface Bootstrap {
   conversations: Conversation[];
   sessions: Session[];
   proposals: Proposal[];
-  settings: { open_mode: boolean; message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number; shared_rules: string; shared_rules_at: string; avatars_enabled: boolean; operator_name: string; alerts_enabled: boolean; grok_bot_id: string; autostart_colab?: boolean; autostart_cockpit?: boolean; quiet_lobby?: boolean; agent_channels?: boolean; tidy?: TidyState };
+  settings: { open_mode: boolean; message_rate_per_minute: number; message_rate_per_hour: number; duplicate_window_seconds: number; urgent_per_hour: number; shared_rules: string; shared_rules_at: string; avatars_enabled: boolean; operator_name: string; alerts_enabled: boolean; grok_bot_id: string; autostart_colab?: boolean; autostart_cockpit?: boolean; quiet_lobby?: boolean; agent_channels?: boolean; /** Whether sessions may work with Colab, Thunder and the supercomputer. */ colab_sessions?: boolean; thunder_sessions?: boolean; hpc_sessions?: boolean; tidy?: TidyState };
   /** Sessions that owe results, with the oldest of what they were asked and have not delivered. */
   owed_results?: OwedResults[];
   bot_requests: BotRequest[];
@@ -1128,7 +1234,7 @@ export interface Api {
   colabPlayground(mcpUrl: string, open?: boolean): Promise<ColabPlaygroundStatus>;
   /** Reads the Thunder connector state from the gateway origin. */
   thunderState(mcpUrl: string): Promise<ThunderState>;
-  thunderSettings(mcpUrl: string, body: Partial<Omit<ThunderSettings, 'sessions_may_use'>>): Promise<{ settings: ThunderSettings }>;
+  thunderSettings(mcpUrl: string, body: Partial<ThunderSettings>): Promise<{ settings: ThunderSettings }>;
   thunderCreate(mcpUrl: string, body: ThunderCreateArgs): Promise<{ instance?: ThunderInstance; preview?: Record<string, unknown> }>;
   thunderDelete(mcpUrl: string, key: string, force?: boolean): Promise<{ deleted: boolean }>;
   thunderKeep(mcpUrl: string, key: string, hours: number | null): Promise<{ instance: ThunderInstance }>;
@@ -1139,6 +1245,10 @@ export interface Api {
   thunderStopSandbox(mcpUrl: string, id: string): Promise<{ stopped: boolean }>;
   thunderCreditAlert(mcpUrl: string, amountCents: number | null): Promise<{ alert: ThunderCreditAlert | null }>;
   thunderBalance(mcpUrl: string, usd: number | null): Promise<{ balance: ThunderBalance | null }>;
+  /** The supercomputer: its state, and a change by its path under /connectors/hpc (most answer with the new state). */
+  hpcState(mcpUrl: string): Promise<HpcState>;
+  hpc<T = HpcState>(mcpUrl: string, method: 'POST' | 'PUT', path: string, body?: object): Promise<T>;
+  setHpcSessions(allowed: boolean): Promise<Bootstrap['settings']>;
   /** Whether sessions may operate Thunder through the service. */
   setThunderSessions(allowed: boolean): Promise<Bootstrap['settings']>;
 }
@@ -1194,6 +1304,7 @@ export function createApi(token: string): Api {
     setQuotaReserve: (percent, amount) => request('PUT', '/api/v1/settings', { quota_reserve_percent: percent, quota_reserve_amount: amount }),
     setAgentOrder: (order) => request('PUT', '/api/v1/settings', { agent_order: order }),
     setColabSessions: (allowed) => request('PUT', '/api/v1/settings', { colab_sessions: allowed }),
+    setHpcSessions: (allowed) => request('PUT', '/api/v1/settings', { hpc_sessions: allowed }),
     setThunderSessions: (allowed) => request('PUT', '/api/v1/settings', { thunder_sessions: allowed }),
     setAutostart: (program, on) => request('PUT', '/api/v1/settings', { [`autostart_${program}`]: on }),
     setTraffic: (key, on) => request('PUT', '/api/v1/settings', { [key]: on }),
@@ -1335,6 +1446,8 @@ export function createApi(token: string): Api {
       }
       return envelope.result as ColabPlaygroundStatus;
     },
+    hpcState: (mcpUrl) => thunderRequest<HpcState>(mcpUrl, 'GET', '/connectors/hpc'),
+    hpc: <T,>(mcpUrl: string, method: 'POST' | 'PUT', path: string, body?: object) => thunderRequest<T>(mcpUrl, method, `/connectors/hpc/${path}`, body ?? {}),
     thunderState: (mcpUrl) => thunderRequest<ThunderState>(mcpUrl, 'GET', '/connectors/thunder'),
     thunderSettings: (mcpUrl, body) => thunderRequest<{ settings: ThunderSettings }>(mcpUrl, 'POST', '/connectors/thunder/settings', body),
     thunderCreate: (mcpUrl, body) => thunderRequest<{ instance?: ThunderInstance; preview?: Record<string, unknown> }>(mcpUrl, 'POST', '/connectors/thunder/instances', body),

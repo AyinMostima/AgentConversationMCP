@@ -103,8 +103,8 @@ export function githubToken({ dataDir, env = process.env, call = httpCall, now =
   };
 
   // Who the token is, until when, and which connected github.com sources it can read.
-  const check = async () => {
-    const token = value();
+  const check = async (task) => {
+    const { token } = task;
     if (token === undefined) {
       remember({ check: null });
       return;
@@ -160,18 +160,23 @@ export function githubToken({ dataDir, env = process.env, call = httpCall, now =
     } catch (error) {
       result = { state: 'unreachable', at: iso(), detail: String(error.code ?? error.name ?? 'error').slice(0, 40) };
     }
-    if (value() === token) {
+    if (checking === task && value() === token) {
       remember({ check: result });
     }
   };
 
   const refresh = () => {
-    if (checking === null) {
-      checking = check().catch(() => undefined).finally(() => {
+    const token = value();
+    if (checking === null || checking.token !== token) {
+      const task = { token };
+      checking = task;
+      task.done = check(task).catch(() => undefined).finally(() => {
+        // Both callers read the current state, so wait for a replacement too.
+        if (checking !== task) return checking?.done;
         checking = null;
       });
     }
-    return checking;
+    return checking.done;
   };
 
   /** What the console shows: no secret. A stale check is started again in the background. */

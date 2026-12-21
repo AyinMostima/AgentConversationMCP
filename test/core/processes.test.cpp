@@ -50,6 +50,13 @@ TEST_CASE("a Codex process is a task, somebody's terminal, or the desktop applic
     REQUIRE(job.client_session.empty());
     REQUIRE(classify_process("codex.exe", kCodex, {"exec", "resume", "01a22b4f-ac56-7341-b415-72f2faf876fe", "go on"}).client_session ==
             "01a22b4f-ac56-7341-b415-72f2faf876fe");
+    const std::string id = "0199aaaa-1111-2222-3333-444444444444";
+    REQUIRE(classify_process("codex.exe", kCodex, {"exec", "resume", "--skip-git-repo-check", id, "go on"}).client_session == id);
+    REQUIRE(classify_process("codex.exe", kCodex, {"exec", "resume", "--skip-git-repo-check", "--json", id, "go on"}).client_session == id);
+    REQUIRE(classify_process("codex.exe", kCodex, {"resume", "--model", "test-model", id}).client_session == id);
+    REQUIRE(classify_process("codex.exe", kCodex, {"exec", "resume", "--last", "continue"}).client_session.empty());
+    REQUIRE(classify_process("codex.exe", kCodex, {"exec", "resume", "-s", "workspace-write", id, "go on"}).client_session == id);
+    REQUIRE(classify_process("codex.exe", kCodex, {"exec", "resume", "--skip-git-repo-check"}).client_session.empty());
 
     const ProcessKind typed = classify_process("codex.exe", kCodex, {});
     REQUIRE(typed.role == "terminal");
@@ -111,6 +118,10 @@ TEST_CASE("Grok Build, Antigravity's agy and Cursor's agent are told by their pr
     REQUIRE(cursor.app == "cursor");
     REQUIRE(cursor.role == "job");
     REQUIRE(cursor.client_session == "c0ffee00-1111-4222-8333-00000000aaaa");
+    REQUIRE(classify_process("node.exe", kCursorNode, {"index.js", "-p", "--output-format", "json", "status"}).role == "job");
+    REQUIRE(classify_process("node.exe", kCursorNode, {"index.js", "--print", "worker"}).role == "job");
+    REQUIRE(classify_process("node.exe", kCursorNode, {"index.js", "status"}).role == "helper");
+    REQUIRE(classify_process("node.exe", kCursorNode, {"index.js", "worker"}).role == "backend");
     // Any other Node program is nobody's command line, the wrapper that starts Codex included.
     REQUIRE(classify_process("node.exe", R"(C:\Program Files\nodejs\node.exe)", {R"(C:\npm\node_modules\@openai\codex\bin\codex.js)", "exec"}).app.empty());
     REQUIRE(classify_process("notepad.exe", R"(C:\Windows\notepad.exe)", {}).app.empty());
@@ -205,6 +216,9 @@ TEST_CASE("a process runs under the default account, or under the one its settin
     // A tool that runs several accounts side by side points each copy at a folder of its own.
     REQUIRE(account_pool("codex", {{"CODEX_HOME", R"(C:\Users\someone\.cockpit_tools\instances\codex\cli-a1b2c3d4e5f6)"}}) == "cli-a1b2c3d4e5f6");
     REQUIRE(account_pool("codex", {{"CODEX_HOME", "C:/Users/someone/.cockpit_tools/instances/codex/1122334455667788/"}}) == "1122334455667788");
+    const std::string prefix(63, 'a');
+    REQUIRE(account_pool("codex", {{"CODEX_HOME", "C:/work/" + prefix + "\xE4\xB8\xAD"}}) == prefix);
+    REQUIRE(account_pool("codex", {{"CODEX_HOME", "C:/work/" + prefix + "b"}}) == prefix + "b");
     // Pointed at the usual folder, it is the default account after all.
     REQUIRE(account_pool("codex", {{"CODEX_HOME", R"(C:\Users\someone\.codex)"}}).empty());
     // Each application has its own variable; another one's says nothing about it.

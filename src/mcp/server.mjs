@@ -24,6 +24,7 @@ import { thunderSetup, SetupError } from './thunder-setup.mjs';
 import { codeVersions, LedgerError } from './code-versions.mjs';
 import { githubToken, TokenError } from './github-token.mjs';
 import { startExec } from './exec.mjs';
+import { startHpc } from './hpc.mjs';
 import { startThunder } from './thunder.mjs';
 import { stopProcess } from './stop-process.mjs';
 import { companionsState, startCompanions } from './companions.mjs';
@@ -70,11 +71,14 @@ const coreUrl = `http://${HOST}:${options.corePort}`;
 // Colab on this computer, for the sessions: started once the control service answers.
 let colab;
 let thunder;
-// compute_exec: run code and jobs on either, recorded against the code ledger.
+// The supercomputer's queues, files and billing, through the operator's own login.
+let hpc;
+// compute_exec: run code and jobs on any of them, recorded against the code ledger.
 let exec;
-const execOff = { status: 503, ok: false, error: { code: 'EXEC_UNAVAILABLE', message: 'compute_exec is not served by this service (Colab and Thunder are off, or the service is still starting)', details: {} } };
+const execOff = { status: 503, ok: false, error: { code: 'EXEC_UNAVAILABLE', message: 'compute_exec is not served by this service (Colab, Thunder and the supercomputer are off, or the service is still starting)', details: {} } };
 const colabOff = { status: 503, ok: false, error: { code: 'COLAB_UNAVAILABLE', message: 'Colab is not served by this service (ACM_COLAB is off, or the service is still starting)', details: {} } };
 const thunderOff = { status: 503, ok: false, error: { code: 'THUNDER_UNAVAILABLE', message: 'Thunder is not served by this service (ACM_THUNDER is off, or the service is still starting)', details: {} } };
+const hpcOff = { status: 503, ok: false, error: { code: 'HPC_UNAVAILABLE', message: 'The supercomputer is not served by this service (ACM_HPC is off, or the service is still starting)', details: {} } };
 // Code sources and their version ledger, kept here (records in the data folder, mirrors of the repositories).
 let code;
 const codeTool = async (token, args, origin) => {
@@ -103,6 +107,9 @@ const callCore = createCoreClient(coreUrl, {
     }
     if (tool === 'compute_exec') {
       return exec === undefined ? execOff : exec.handle(token, tool, args, origin);
+    }
+    if (tool === 'hpc_call') {
+      return hpc === undefined ? hpcOff : hpc.handle(token, tool, args, origin);
     }
     if (tool.startsWith('thunder_')) {
       return thunder === undefined ? thunderOff : thunder.handle(token, tool, args, origin);
@@ -280,7 +287,7 @@ const http = createServer((request, response) => {
   } else if (path === '/mcp') {
     handleMcp(request, response).catch(fail);
   } else if (path === '/healthz' && request.method === 'GET') {
-    sendJson(response, 200, { ok: true, result: { status: 'ok', version: VERSION, core: coreUrl } });
+    sendJson(response, 200, { ok: true, result: { status: 'ok', version: VERSION, core: coreUrl, pid: process.pid } });
   } else if ((path === '/restart' || path.startsWith('/connectors/') || path.startsWith('/code/')) && request.method === 'OPTIONS') {
     // The console is served by the control service on another port, so its buttons
     // reach these endpoints across origins. Only that origin is let in.
@@ -292,7 +299,7 @@ const http = createServer((request, response) => {
         sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
         return;
       }
-      sendJson(response, 200, { ok: true, result: { restarting: true } }, consoleCors);
+      sendJson(response, 200, { ok: true, result: { restarting: true, pid: process.pid } }, consoleCors);
       restart().catch(fail);
     });
   } else if (path.startsWith('/internal/v1/gateway/') && request.method === 'POST') {
@@ -414,19 +421,20 @@ const http = createServer((request, response) => {
         }
       })
       .catch(fail);
-  } else if ((path === '/connectors/thunder' || path.startsWith('/connectors/thunder/')) && request.method !== 'OPTIONS') {
+  } else if (/^\/connectors\/(thunder|hpc)(\/|$)/.test(path) && request.method !== 'OPTIONS') {
+    const [provider, off] = path.startsWith('/connectors/hpc') ? [hpc, hpcOff] : [thunder, thunderOff];
     void operator(request)
       .then(async (yes) => {
         if (!yes) {
           sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
           return;
         }
-        if (thunder === undefined) {
-          sendJson(response, 503, { ok: false, error: thunderOff.error }, consoleCors);
+        if (provider === undefined) {
+          sendJson(response, 503, { ok: false, error: off.error }, consoleCors);
           return;
         }
         try {
-          const result = await thunder.console({ method: request.method, path, body: await readJsonBody(request) });
+          const result = await provider.console({ method: request.method, path, body: await readJsonBody(request) });
           sendJson(response, result.status ?? 200, result.body?.ok === false ? result.body : { ok: true, result: result.body }, consoleCors);
         } catch (error) {
           sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 200) } }, consoleCors);
@@ -558,6 +566,7 @@ async function stop(exitCode) {
   await colab?.stop().catch(() => undefined);
   await exec?.stop().catch(() => undefined);
   await thunder?.stop().catch(() => undefined);
+  await hpc?.stop().catch(() => undefined);
   await stopRemote();
   http.close();
   http.closeAllConnections();
@@ -678,13 +687,26 @@ try {
       say: (line) => console.log(`[OK] ${line}`),
     });
   }
-  if (colab !== undefined || thunder !== undefined) {
+  // Nothing is asked of the platform before the operator has entered the account.
+  if (process.env.ACM_HPC !== 'off') {
+    hpc = startHpc({
+      coreUrl,
+      adminToken,
+      dataDir: options.dataDir,
+      setup: thunderSetupLayer,
+      callCore,
+      tickMs: Number(process.env.ACM_HPC_TICK_MS ?? 60000),
+      say: (line) => console.log(`[OK] ${line}`),
+    });
+  }
+  if (colab !== undefined || thunder !== undefined || hpc !== undefined) {
     exec = startExec({
       dataDir: options.dataDir,
       callCore,
       coreUrl,
       adminToken,
       thunder: thunder?.exec,
+      hpc: hpc?.exec,
       colab: colab === undefined ? undefined : { sh: colab.sh },
       code,
       github,

@@ -7,6 +7,7 @@
 //
 //   ACM_COCKPIT_APP   Cockpit Tools' program file, when it is kept where it is not found
 import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
@@ -16,7 +17,8 @@ const COCKPIT_PROGRAM = windows ? 'cockpit-tools.exe' : 'cockpit-tools';
 
 // One question to Windows: the program file of the copy that runs, and the folder its
 // installer registered (the list "Installed apps" shows).
-const LOOK = String.raw`$running = (Get-Process cockpit-tools -ErrorAction SilentlyContinue | Select-Object -First 1).Path
+const LOOK = String.raw`[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$running = (Get-Process cockpit-tools -ErrorAction SilentlyContinue | Select-Object -First 1).Path
 $installed = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like 'Cockpit Tools*' } | Select-Object -First 1).InstallLocation
 ConvertTo-Json -Compress @{ running = [string]$running; installed = [string]$installed }`;
 
@@ -85,9 +87,10 @@ export async function cockpitState({ env = process.env, dataDir, look = cockpitL
 }
 
 /** Starts a program apart from this process; on Windows the shell is asked to, so that it runs as the user starts it. */
-export function launchProgram(exe) {
+export async function launchProgram(exe) {
   const child = windows ? spawn('explorer.exe', [win32.normalize(exe)], { detached: true, stdio: 'ignore' }) : spawn(exe, [], { detached: true, stdio: 'ignore' });
-  child.on('error', () => undefined);
+  // A failed spawn can report its error after spawn() returns.
+  await once(child, 'spawn');
   child.unref();
 }
 
@@ -146,7 +149,7 @@ export async function startCompanions({ settings = {}, env = process.env, dataDi
     try {
       const cockpit = await (deps.cockpit?.state ?? (() => cockpitState({ env, dataDir })))();
       if (cockpit.installed === true && cockpit.running === false && cockpit.exe) {
-        (deps.cockpit?.launch ?? launchProgram)(cockpit.exe);
+        await (deps.cockpit?.launch ?? launchProgram)(cockpit.exe);
         started.push('cockpit');
         say('Cockpit Tools was started with the service');
       }

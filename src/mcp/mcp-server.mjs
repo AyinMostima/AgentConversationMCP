@@ -46,7 +46,7 @@ export function createCoreClient(coreUrl, { gateway } = {}) {
       return {
         status: 503,
         ok: false,
-        error: { code: 'CORE_UNAVAILABLE', message: `the conversation service is not reachable at ${coreUrl}; start it with "npm start" (${error.message})`, details: {} },
+        error: { code: 'CORE_UNAVAILABLE', message: `the conversation service is not reachable at ${coreUrl}; start it with "npm start" (${error.message})`, details: { cause: error.cause?.code } },
       };
     }
     return { status: response.status, ...(await response.json()) };

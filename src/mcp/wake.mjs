@@ -19,7 +19,7 @@
 // answer from the other side ends that: 200 means a run was started, any other
 // status is a refusal and is reported as such without retrying here.
 import { spawnSync } from 'node:child_process';
-import { request as httpRequest } from 'node:http';
+import { request as httpRequest, validateHeaderValue } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { connect as tlsConnect } from 'node:tls';
 
@@ -81,31 +81,47 @@ export function proxyFor(url, env = process.env) {
 }
 
 /** One POST over core modules, optionally through an HTTP proxy (CONNECT tunnel). Resolves to the status code. */
-function post(url, headers, body, proxy) {
+function post(url, headers, body, proxy, stop) {
   const target = new URL(url);
   const secure = target.protocol === 'https:';
   const port = Number(target.port || (secure ? 443 : 80));
   return new Promise((done, fail) => {
     // True once the whole request was handed to the connection: from then on the other side may act on it.
     let written = false;
-    const timer = setTimeout(() => fail(Object.assign(new Error('no answer in time'), { code: 'ETIMEDOUT', sent: written })), CALL_TIMEOUT_MS);
-    const settle = (action) => (value) => {
+    let active;
+    let settled = false;
+    const reject = (error) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      action(value);
+      // A late CONNECT must not send a second paid wake after the direct retry.
+      active?.destroy();
+      fail(Object.assign(error, { sent: written }));
     };
+    const timer = setTimeout(() => reject(Object.assign(new Error('no answer in time'), { code: 'ETIMEDOUT' })), CALL_TIMEOUT_MS);
     const send = (socket) => {
+      if (settled) return;
+      // A proxy handshake may finish after shutdown.
+      if (stop?.aborted) {
+        reject(new Error('the service is stopping'));
+        return;
+      }
       const options = { host: target.hostname, port, path: `${target.pathname}${target.search}`, method: 'POST', headers: { ...headers, host: target.host, 'content-length': Buffer.byteLength(body) } };
       if (socket !== undefined) {
         options.createConnection = () => socket;
       }
       const call = (secure && socket === undefined ? httpsRequest : httpRequest)(options, (response) => {
-        response.resume();
-        response.on('end', () => settle(done)(response.statusCode));
+        // The status already says whether a run started, even if the body stalls.
+        settled = true;
+        clearTimeout(timer);
+        done(response.statusCode);
+        response.destroy();
       });
+      active = call;
       call.on('finish', () => {
         written = true;
       });
-      call.on('error', (error) => settle(fail)(Object.assign(error, { sent: written })));
+      call.on('error', reject);
       call.end(body);
     };
     if (proxy === undefined) {
@@ -117,11 +133,16 @@ function post(url, headers, body, proxy) {
       tunnelHeaders['proxy-authorization'] = `Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}`;
     }
     const tunnel = httpRequest({ host: proxy.hostname, port: Number(proxy.port || 80), method: 'CONNECT', path: `${target.hostname}:${port}`, headers: tunnelHeaders });
-    tunnel.on('error', settle(fail));
+    active = tunnel;
+    tunnel.on('error', reject);
     tunnel.on('connect', (response, socket) => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
       if (response.statusCode !== 200) {
         socket.destroy();
-        settle(fail)(Object.assign(new Error(`the proxy answered ${response.statusCode}`), { code: 'EPROXY' }));
+        reject(Object.assign(new Error(`the proxy answered ${response.statusCode}`), { code: 'EPROXY' }));
         return;
       }
       if (!secure) {
@@ -129,7 +150,8 @@ function post(url, headers, body, proxy) {
         return;
       }
       const encrypted = tlsConnect({ socket, servername: target.hostname });
-      encrypted.on('error', settle(fail));
+      active = encrypted;
+      encrypted.on('error', reject);
       encrypted.on('secureConnect', () => send(encrypted));
     });
     tunnel.end();
@@ -144,10 +166,17 @@ function post(url, headers, body, proxy) {
  * it is not sent again from here (each signal starts a paid run); the control service
  * decides whether and when an urgent one goes out once more.
  */
-export async function sendSignal(signal, env = process.env) {
+export async function sendSignal(signal, env = process.env, stop) {
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${signal.key}` };
   const body = JSON.stringify(signal.body);
-  const proxy = proxyFor(signal.url, env);
+  let proxy;
+  try {
+    proxy = proxyFor(signal.url, env);
+    validateHeaderValue('authorization', headers.authorization);
+  } catch {
+    // One bad registration must not strand the other claimed signals.
+    return { ok: false, detail: 'Invalid webhook address or authorization header' };
+  }
   const routes = proxy === undefined ? [undefined] : [proxy, undefined];
   let problem = '';
   let sent = false;
@@ -156,10 +185,11 @@ export async function sendSignal(signal, env = process.env) {
       await new Promise((done) => setTimeout(done, Number(env.ACM_WAKE_SECOND_ROUND_MS ?? SECOND_ROUND_AFTER_MS)));
     }
     for (const route of routes) {
+      if (stop?.aborted) return { ok: false, detail: 'the service is stopping' };
       const name = route === undefined ? 'direct' : 'proxy';
       try {
         // A redirect is not followed: the key must not go to another address.
-        const status = await post(signal.url, headers, body, route);
+        const status = await post(signal.url, headers, body, route, stop);
         return status === 200 ? { ok: true, http_status: 200, route: name } : { ok: false, http_status: status, detail: `HTTP ${status}`, route: name };
       } catch (error) {
         problem = `${error.code ?? error.name}: ${error.message}`.slice(0, 200);
@@ -179,6 +209,7 @@ export async function sendSignal(signal, env = process.env) {
  * function that stops the check.
  */
 export function startWakeDispatcher({ coreUrl, adminToken, intervalMs = 5000, say }) {
+  const stop = new AbortController();
   let busy = false;
   let lastProblem = '';
 
@@ -203,7 +234,8 @@ export function startWakeDispatcher({ coreUrl, adminToken, intervalMs = 5000, sa
     try {
       const { signals } = await local('/api/v1/wake/claim');
       for (const signal of signals) {
-        const outcome = await sendSignal(signal);
+        // Report unstarted claims too, so the core can release their budget.
+        const outcome = await sendSignal(signal, process.env, stop.signal);
         await local('/api/v1/wake/report', { attempt_id: signal.attempt_id, ok: outcome.ok, http_status: outcome.http_status, detail: outcome.detail, maybe_delivered: outcome.maybe_delivered });
         say(`wake signal for ${signal.session_id}: ${outcome.ok ? `accepted (${outcome.route})` : outcome.detail}`);
       }
@@ -221,5 +253,8 @@ export function startWakeDispatcher({ coreUrl, adminToken, intervalMs = 5000, sa
 
   const timer = setInterval(() => void round(), intervalMs);
   timer.unref();
-  return () => clearInterval(timer);
+  return () => {
+    stop.abort();
+    clearInterval(timer);
+  };
 }

@@ -1,6 +1,7 @@
 #include "bot_control.hpp"
 
 #include "settings.hpp"
+#include "wake.hpp"
 
 #include <algorithm>
 #include <array>
@@ -243,7 +244,7 @@ json BotControl::list(const Session& session, const json& args) {
         // Seen is what this answer holds: a finished request it does not list still comes with a check-in.
         database_.execute(
             "UPDATE bot_requests SET seen_by_requester = 1 WHERE request_id = ? AND status IN ('done', 'failed', "
-            "'rejected')",
+            "'rejected', 'withdrawn')",
             id);
     }
     return {{"requests", requests}};
@@ -251,7 +252,8 @@ json BotControl::list(const Session& session, const json& args) {
 
 json BotControl::pull(const Session& session, const json& args) {
     const auto limit = optional_integer(args, "limit", 5, 1, 20);
-    const auto now = to_rfc3339(clock_());
+    const auto moment = clock_();
+    const auto now = to_rfc3339(moment);
     return database_.transaction([&] {
         database_.execute("UPDATE agent_sessions SET host_seen_at = ? WHERE session_id = ?", now, session.session_id);
         std::vector<std::string> unfinished;
@@ -264,17 +266,21 @@ json BotControl::pull(const Session& session, const json& args) {
         }
         std::vector<std::string> fresh;
         Statement queued = database_.query(
-            "SELECT request_id FROM bot_requests WHERE host_session_id = ? AND status = 'queued' ORDER BY "
-            "created_at, request_id LIMIT ?",
-            session.session_id, limit);
+            // A signal carrying the text has first claim until it fails or is given up.
+            "SELECT request_id FROM bot_requests r WHERE host_session_id = ? AND status = 'queued' "
+            "AND NOT EXISTS (SELECT 1 FROM wake_attempts a WHERE a.attempt_id = r.delivery_attempt_id "
+            "                AND a.status = 'sending' AND a.created_at > ?) ORDER BY created_at, request_id LIMIT ?",
+            session.session_id, to_rfc3339(moment - std::chrono::seconds(WakeHooks::kLostAfterSeconds)), limit);
         while (queued.step()) {
             fresh.push_back(queued.text(0));
         }
         std::vector<std::string> withdrawn;
         Statement closed = database_.query(
-            // Only what it had taken: one withdrawn while still queued never reached it.
-            "SELECT request_id FROM bot_requests WHERE host_session_id = ? AND status = 'withdrawn' AND "
-            "taken_at IS NOT NULL AND withdrawn_told = 0 ORDER BY withdrawn_at, request_id LIMIT ?",
+            // A signal accepted after withdrawal reached the host without setting taken_at.
+            "SELECT request_id FROM bot_requests r WHERE host_session_id = ? AND status = 'withdrawn' "
+            "AND (taken_at IS NOT NULL OR EXISTS (SELECT 1 FROM wake_attempts a "
+            "     WHERE a.attempt_id = r.delivery_attempt_id AND a.status = 'ok')) "
+            "AND withdrawn_told = 0 ORDER BY withdrawn_at, request_id LIMIT ?",
             session.session_id, limit);
         while (closed.step()) {
             withdrawn.push_back(closed.text(0));

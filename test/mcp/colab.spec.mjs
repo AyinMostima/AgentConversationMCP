@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { bounded, shapeColab } from '../../src/mcp/colab.mjs';
+import { bounded, shapeColab, startColab } from '../../src/mcp/colab.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
 const base = mkdtempSync(join(tmpdir(), `acm-colab-${randomBytes(4).toString('hex')}-`));
@@ -100,6 +100,130 @@ async function told(sdk) {
   walk((await call(sdk, 'check_in')).result);
   return lines;
 }
+
+// A connector in the same turn makes overlapping requests deterministic.
+function localJobs(t, call, folder = mkdtempSync(join(base, 'jobs-'))) {
+  const app = { call, status: async () => ({ installed: true, running: true, changes: 'on' }) };
+  const jobs = startColab({
+    dataDir: folder,
+    tickMs: 50,
+    connector: { createApp: () => app },
+    callCore: async (session_id) => ({ ok: true, result: { session_id } }),
+  });
+  t.after(() => jobs.stop());
+  return jobs;
+}
+
+it('checks grab names and capacity after simultaneous previews', async (t) => {
+  const jobs = localJobs(t, async (tool) => tool === 'start_runtime' ? { ok: true } : { ok: false, error: { code: 'busy' } });
+  const answers = await Promise.all(['a', 'a', 'b', 'c', 'd', 'e'].map((name) =>
+    jobs.handle('one', 'colab_grab', { name, hardware: ['T4'] })));
+  assert.deepEqual(answers.map((answer) => answer.error?.code ?? 'ok'), ['ok', 'ALREADY_ASKED', 'ok', 'ok', 'ok', 'TOO_MANY_JOBS']);
+  assert.equal(jobs.jobs().length, 4);
+});
+
+it('does not start on an unknown account when a different one was requested', async (t) => {
+  let starts = 0;
+  const jobs = localJobs(t, async (tool, args) => {
+    if (tool === 'list_accounts') return { ok: false, error: { code: 'busy' } };
+    if (tool === 'start_runtime' && args.yes) {
+      starts++;
+      return { ok: false, error: { code: 'busy' } };
+    }
+    return { ok: true, data: { runtimes: [] } };
+  });
+  await jobs.handle('one', 'colab_grab', { name: 'limited', hardware: ['T4'], accounts: ['acc2'] });
+  await waitFor(() => jobs.jobs()[0]?.state === 'waiting', 2000, 'the account check');
+  assert.equal(starts, 0);
+  assert.equal(jobs.jobs()[0].last.code, 'busy');
+});
+
+it('ignores a namesake outside the requested accounts and restores the account on stop between tries', async (t) => {
+  let active = 'acc1';
+  const jobs = localJobs(t, async (tool, args) => {
+    if (tool === 'list_runtimes') return { ok: true, data: { runtimes: [{ id: { name: 'shared', account: 'acc1' } }] } };
+    if (tool === 'list_accounts') return { ok: true, data: { active } };
+    if (tool === 'switch_account') active = args.account;
+    if (tool === 'start_runtime' && args.yes) return { ok: false, error: { code: 'busy' } };
+    return { ok: true };
+  });
+  await jobs.handle('one', 'colab_grab', { name: 'shared', accounts: ['acc2'], hardware: ['T4'] });
+  await sleep(0);
+  assert.equal(active, 'acc2');
+  assert.equal(jobs.jobs()[0].state, 'waiting');
+  jobs.stopJob(jobs.jobs()[0].id);
+  await sleep(0);
+  assert.equal(active, 'acc1');
+});
+
+it('follows the outstanding start across a lost poll and a restart before trying more hardware', async (t) => {
+  const folder = mkdtempSync(join(base, 'resume-'));
+  const starts = [];
+  const polls = [];
+  const call = async (tool, args) => {
+    if (tool === 'start_runtime' && args.yes) {
+      starts.push(args.hardware);
+      return { ok: true, data: { operation: { id: 'op1' } } };
+    }
+    if (tool === 'get_operation') {
+      polls.push(args.id);
+      if (polls.length === 1) return { ok: false, error: { code: 'busy' } };
+      return { ok: true, data: { operation: { state: 'succeeded' } } };
+    }
+    return { ok: true, data: { active: 'acc1', runtimes: [] } };
+  };
+  const first = localJobs(t, call, folder);
+  await first.handle('one', 'colab_grab', { name: 'once', hardware: ['T4', 'L4'] });
+  await sleep(0);
+  assert.deepEqual(starts, ['T4']);
+  await first.stop();
+  const resumed = localJobs(t, call, folder);
+  await waitFor(() => resumed.jobs()[0]?.state === 'got', 5000, 'the original operation');
+  assert.deepEqual(polls, ['op1', 'op1']);
+  assert.deepEqual(starts, ['T4']);
+  assert.equal(resumed.jobs()[0].got.hardware, 'T4');
+});
+
+it('cannot revive a stopped grab when a runtime listing arrives late', async (t) => {
+  const jobs = localJobs(t, async (tool) => {
+    if (tool === 'list_runtimes') {
+      jobs.stopJob(jobs.jobs()[0].id);
+      return { ok: true, data: { runtimes: [{ id: { name: 'late', account: 'acc1' } }] } };
+    }
+    return { ok: true };
+  });
+  await jobs.handle('one', 'colab_grab', { name: 'late', hardware: ['T4'], keep_alive_hours: 2 });
+  await sleep(0);
+  assert.deepEqual(jobs.jobs().map((job) => job.state), ['stopped']);
+});
+
+it('does not extend or ping after a stop during the runtime check', async (t) => {
+  const changes = [];
+  const jobs = localJobs(t, async (tool) => {
+    if (tool === 'list_runtimes' && jobs.jobs().length) jobs.stopJob(jobs.jobs()[0].id);
+    if (tool !== 'list_runtimes') changes.push(tool);
+    return { ok: true, data: { runtimes: [{ id: { name: 'late', account: 'acc1' }, auto_stop_at: Date.now() / 1000 + 30 }] } };
+  });
+  await jobs.handle('one', 'colab_keep_alive', { runtime: 'late' });
+  await sleep(0);
+  assert.deepEqual(changes, []);
+  assert.equal(jobs.jobs()[0].last.code, 'stopped');
+});
+
+it('keeps same-named runtimes on separate accounts and only lets their owners change them', async (t) => {
+  const runtimes = [{ id: { name: 'train', account: 'acc1', endpoint: 'ep-one' }, account_email: FIRST }];
+  const jobs = localJobs(t, async () => ({ ok: true, data: { runtimes } }));
+  const keep = (session, account) => jobs.handle(session, 'colab_keep_alive', { runtime: 'train', account, ping: false });
+  const first = await keep('one');
+  runtimes.push({ id: { name: 'train', account: 'acc2' } });
+  const second = await keep('two', 'acc2');
+  assert.notEqual(first.result.job.id, second.result.job.id);
+  assert.equal((await keep('two', FIRST)).error.code, 'NOT_YOURS');
+  assert.equal((await keep('one', FIRST)).result.job.id, first.result.job.id);
+  const alias = await jobs.handle('one', 'colab_keep_alive', { runtime: 'ep-one', ping: false });
+  assert.equal(alias.result.job.id, first.result.job.id);
+  assert.equal(jobs.jobs().length, 2);
+});
 
 describe('Colab for the sessions that dispatch work', { concurrency: false }, () => {
   before(async () => {

@@ -16,6 +16,7 @@ import { after, before, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { driveResult, filled, pendingDriveLink, vmResult } from '../../src/mcp/colab-auth.mjs';
+import { startColab } from '../../src/mcp/colab.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
 const base = mkdtempSync(join(tmpdir(), `acm-colab-auth-${randomBytes(4).toString('hex')}-`));
@@ -93,6 +94,56 @@ describe('pieces of a sign-in', () => {
     assert.equal(pendingDriveLink([event('drive_auth_needed', now - 60_000, { uri: LINK }), event('drive_auth_success', now - 30_000)].join('\n'), since, now).reason, 'done');
     assert.equal(pendingDriveLink(event('drive_auth_needed', now - 60_000, { uri: 'https://evil.example/x' }), since, now).reason, 'foreign');
     assert.equal(pendingDriveLink(event('drive_auth_needed', now - 9.5 * 60_000, { uri: LINK }), now - 20 * 60_000, now).reason, 'stale');
+  });
+
+  it('rejects a helper that exits unsuccessfully after printing success', async (t) => {
+    const jobs = startColab({
+      dataDir: mkdtempSync(join(base, 'exit-')),
+      callCore: async () => ({ ok: true, result: { session_id: 'one' } }),
+      env: { ACM_COLAB_AUTH_COMMANDS: JSON.stringify({ vm: [process.execPath, '-e', "console.log('DRIVE_API_OK\\nVM_AUTH=SUCCESS'); process.exitCode = 1"] }) },
+    });
+    t.after(() => jobs.stop());
+    await jobs.handle('one', 'colab_auth', { kind: 'vm', runtime: 'rt-exit' });
+    const until = Date.now() + 5000;
+    while (jobs.jobs()[0].state === 'trying' && Date.now() < until) await sleep(30);
+    assert.equal(jobs.jobs()[0].state, 'failed');
+    assert.equal(jobs.jobs()[0].last.code, 'FAILED');
+  });
+
+  it('reports interrupted and queued sign-ins once to their owners after restart', async (t) => {
+    const folder = mkdtempSync(join(base, 'restart-'));
+    const file = join(folder, 'colab-jobs.json');
+    const now = Date.now();
+    const saved = ['trying', 'waiting'].map((state, i) => ({
+      id: `auth-${i}`, kind: 'auth', state, what: i ? 'vm' : 'drive', mode: 'auth', runtime: `rt-${i}`,
+      created_at: now, until: now + 60000, attempts: i ? 0 : 1,
+      owner: { conversation_id: 'project', session_id: `session-${i}`, window: `worker-${i}` },
+    }));
+    const pause = { kind: 'reauth_pause', until: now + 60000 };
+    writeFileSync(file, JSON.stringify([...saved, pause]));
+    const messages = [];
+    t.mock.method(globalThis, 'fetch', async (url, request) => {
+      messages.push(JSON.parse(request.body));
+      return { json: async () => ({ ok: true }) };
+    });
+    const restart = () => startColab({ dataDir: folder, coreUrl: 'http://core.invalid', adminToken: () => 'test' });
+    const jobs = restart();
+    try {
+      assert.equal(jobs.jobs().length, 2);
+      for (const job of saved) {
+        const result = jobs.jobs().find((entry) => entry.id === job.id);
+        assert.deepEqual([result.state, result.last.code, result.attempts], ['failed', 'INTERRUPTED', job.attempts]);
+        const message = messages.find((entry) => entry.body.includes(job.runtime));
+        assert.deepEqual(message.recipient_session_ids, [job.owner.session_id]);
+        assert.equal(message.urgent, true);
+        assert.match(message.body, /restart/i);
+      }
+      assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), [pause]);
+    } finally {
+      await jobs.stop();
+    }
+    await restart().stop();
+    assert.equal(messages.length, 2);
   });
 
   it('reads result codes and passes on no account and no link', () => {
@@ -175,12 +226,46 @@ describe('Google sign-ins for Colab runtimes', { concurrency: false }, () => {
     writeFileSync(join(fake, 'delay-ms'), '200');
   });
 
+  it('does not report failed previews or diagnostics mentioning an API check as success', async () => {
+    const output = join(fake, 'vm-result');
+    try {
+      writeFileSync(output, 'VM_AUTH=FAILED\n');
+      const preview = await call(claude, 'colab_auth', { kind: 'vm', runtime: 'rt-show', mode: 'show' });
+      assert.equal((await settled(preview.result.job.id)).state, 'failed');
+      writeFileSync(output, 'missing DRIVE_API_OK\nVM_AUTH=SUCCESS\n');
+      const check = await call(claude, 'colab_auth', { kind: 'vm', runtime: 'rt-check', mode: 'check' });
+      assert.equal((await settled(check.result.job.id)).state, 'failed');
+    } finally {
+      rmSync(output, { force: true });
+    }
+    assert.notEqual(driveResult('RESULT=SUCCESS2\r\n'), 'SUCCESS');
+    assert.equal(driveResult('RESULT=SUCCESS\r\n'), 'SUCCESS');
+  });
+
   it('stops for the user when Google asks for the phone, and tries no Drive sign-in meanwhile', async () => {
+    writeFileSync(join(fake, 'delay-ms'), '1200');
     writeFileSync(join(fake, 'drive-result'), 'NEED_REAUTH_PHONE');
+    history('rt-queued', [event('drive_auth_needed', Date.now() - 10_000, { uri: LINK })]);
     history('rt-d', [event('drive_auth_needed', Date.now() - 10_000, { uri: LINK })]);
     const asked = await call(codex, 'colab_auth', { kind: 'drive', runtime: 'rt-d' });
+    const queued = await call(claude, 'colab_auth', { kind: 'drive', runtime: 'rt-queued' });
+    assert.equal(queued.result.job.state, 'waiting');
     const job = await settled(asked.result.job.id);
     assert.equal(job.state, 'needs_user');
+    const paused = await settled(queued.result.job.id);
+    assert.equal(paused.state, 'needs_user');
+    assert.equal(paused.attempts, 0);
+    // Load a copy of the saved queue without touching the running service.
+    const copy = mkdtempSync(join(base, 'resume-'));
+    writeFileSync(join(copy, 'colab-jobs.json'), readFileSync(join(dataDir, 'colab-jobs.json')));
+    const restarted = startColab({ dataDir: copy, callCore: async () => ({ ok: true, result: { session_id: 'one' } }), notifyUser: () => {} });
+    try {
+      const blocked = await restarted.handle('one', 'colab_auth', { kind: 'drive', runtime: 'rt-after' });
+      assert.equal(blocked.error.code, 'NEEDS_USER');
+    } finally {
+      await restarted.stop();
+    }
+    writeFileSync(join(fake, 'delay-ms'), '200');
     const again = await call(codex, 'colab_auth', { kind: 'drive', runtime: 'rt-d' });
     assert.equal(again.error.code, 'NEEDS_USER');
     // A VM check is another matter and still runs.

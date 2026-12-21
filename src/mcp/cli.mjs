@@ -322,10 +322,20 @@ if (command === 'call') {
     return news;
   };
   for (;;) {
-    // Taking requests is also what tells the others that this session hosts bots.
-    const pulled = await run('bot_pull', { limit: 5 });
-    unfinished = pulled.unfinished;
+    // A switched-off window must not take work or consume withdrawal notices.
     const caught = await run('check_in', {});
+    if (caught.acm === 'off') {
+      print({ ok: true, result: caught });
+      return;
+    }
+    // Check-in has already advanced the cursors, even if the pull fails.
+    const pull = await bridge.invoke('bot_pull', { limit: 5 });
+    if (!pull.ok) {
+      print({ ok: false, error: pull.error, check_in: caught });
+      throw new Refused(pull.error.code);
+    }
+    const pulled = pull.result;
+    unfinished = pulled.unfinished;
     // Kept messages that are urgent come along: the operator's call to everybody may be what woke this session.
     const listed = (entry) => [...(entry.kept_messages ?? []).filter((message) => message.urgent), ...(entry.new_messages ?? [])];
     const conversations = caught.conversations.filter((entry) => listed(entry).length > 0).map((entry) => ({
@@ -355,8 +365,8 @@ if (command === 'call') {
       : undefined;
     // Noted as told with every pass that hands the list out, whatever else that pass carries.
     const owedNews = owed.length > 0 && owedIsNews(owed);
-    if (pulled.requests.length > 0 || pulled.withdrawn?.length > 0 || conversations.length > 0 || caught.bot_results.length > 0 || owedNews) {
-      print({ ok: true, result: { event: 'work', requests: pulled.requests.map(settled), unanswered_requests: unfinished.map(settled), ...(pulled.withdrawn?.length > 0 && { withdrawn_requests: pulled.withdrawn, withdrawn_note: withdrawnNote }), requests_note: requestsNote, conversations, owed_replies: owed, owed_note: owedNote, bot_results: caught.bot_results, you: { session_id: caught.session_id, label: caught.label } } });
+    if (pulled.requests.length > 0 || pulled.withdrawn?.length > 0 || conversations.length > 0 || caught.bot_results.length > 0 || caught.bot_progress?.length > 0 || caught.bot_requests_overdue?.length > 0 || owedNews) {
+      print({ ok: true, result: { event: 'work', requests: pulled.requests.map(settled), unanswered_requests: unfinished.map(settled), ...(pulled.withdrawn?.length > 0 && { withdrawn_requests: pulled.withdrawn, withdrawn_note: withdrawnNote }), requests_note: requestsNote, conversations, owed_replies: owed, owed_note: owedNote, bot_results: caught.bot_results, bot_progress: caught.bot_progress, bot_requests_overdue: caught.bot_requests_overdue, you: { session_id: caught.session_id, label: caught.label } } });
       break;
     }
     if (Date.now() + interval * 1000 > deadline) {

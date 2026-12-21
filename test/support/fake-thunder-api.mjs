@@ -54,6 +54,10 @@ export function createFakeThunderApi({ token = 'test-token', state = {}, port = 
   let nextId = 0;
   let quotaError = null;
   let serviceError = false;
+  // Machines that are made and whose answer is lost; a list that cannot be read; machines a list leaves out.
+  let lost = 0;
+  let garbage = false;
+  let hidden = [];
 
   const server = createServer(async (request, response) => {
     const chunks = [];
@@ -119,7 +123,8 @@ export function createFakeThunderApi({ token = 'test-token', state = {}, port = 
       return;
     }
     if (path === '/v1/instances/list' && request.method === 'GET') {
-      sendJson(response, 200, Object.fromEntries(instances));
+      if (garbage) response.end('<html>bad gateway</html>');
+      else sendJson(response, 200, Object.fromEntries([...instances].filter(([, item]) => !hidden.includes(item.uuid))));
       return;
     }
     if (path === '/v1/quotas' && request.method === 'GET') {
@@ -151,6 +156,11 @@ export function createFakeThunderApi({ token = 'test-token', state = {}, port = 
         workspace_id: 'fake',
       };
       instances.set(id, item);
+      if (lost > 0) {
+        lost -= 1;
+        request.socket.destroy();
+        return;
+      }
       sendJson(response, 201, { identifier: Number(id), key: 'PRIVATE-KEY-FAKE', uuid });
       return;
     }
@@ -257,6 +267,10 @@ export function createFakeThunderApi({ token = 'test-token', state = {}, port = 
     }) {
       quotaError = error;
     },
+    instances,
+    loseAnswers(count = 1) { lost = count; },
+    setGarbage(value = true) { garbage = value; },
+    hide(uuids) { hidden = uuids; },
     setUnavailable(value = true) {
       serviceError = value;
     },

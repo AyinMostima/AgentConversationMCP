@@ -47,6 +47,7 @@ if (/CONF=PRESENT/.test(input)) {
 } else if (/drive-unmount\.sh|DRIVE_DRAINED|vfs\/stats/.test(input)) {
   text = outputValue('unmount.out', 'DRIVE_DRAINED=YES\n');
   code = controlValue('unmount.exit', 0);
+  await new Promise((done) => { setTimeout(done, controlValue('unmount.wait', 0)); });
 } else {
   text = outputValue('default.out', '');
   code = controlValue('default.exit', 0);

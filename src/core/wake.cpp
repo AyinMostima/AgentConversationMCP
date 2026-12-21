@@ -221,8 +221,8 @@ json WakeHooks::claim() {
             "     OR ((c.kind = 'direct' OR m.directed = 1 OR (m.sender_kind = 'operator' AND m.urgent = 1)) "
             "         AND NOT EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id))) "
             "AND NOT EXISTS (SELECT 1 FROM message_answers a WHERE a.message_id = m.message_id AND a.kind = 'withdrawn') "
-            "AND NOT EXISTS (SELECT 1 FROM conversation_members cm WHERE cm.conversation_id = c.conversation_id "
-            "                AND cm.session_id = ?1 AND cm.removed_at IS NOT NULL) "
+            "AND m.context >= 0 AND EXISTS (SELECT 1 FROM conversation_members cm WHERE cm.conversation_id = c.conversation_id "
+            "                AND cm.session_id = ?1 AND cm.removed_at IS NULL AND cm.can_read = 1) "
             "GROUP BY m.instant",
             session_id, rowid);
         while (rows.step()) {
@@ -244,7 +244,8 @@ json WakeHooks::claim() {
                 " JOIN conversations c ON c.conversation_id = m.conversation_id "
                 " JOIN conversation_members cm ON cm.conversation_id = c.conversation_id AND cm.session_id = mr.session_id "
                 " WHERE mr.session_id = h.session_id AND mr.status = 'available' AND c.kind = 'direct' "
-                " AND c.status = 'open' AND cm.removed_at IS NULL), "
+                " AND c.status = 'open' AND cm.removed_at IS NULL AND cm.can_read = 1 AND m.context >= 0 "
+                " AND NOT EXISTS (SELECT 1 FROM message_answers a WHERE a.message_id = m.message_id AND a.kind = 'withdrawn')), "
                 // The part of it that the previous signal could not have announced.
                 "(SELECT COUNT(*) FROM bot_requests r WHERE r.host_session_id = h.session_id AND r.status = 'queued' "
                 " AND r.rowid > h.seen_request_rowid) + "
@@ -252,7 +253,8 @@ json WakeHooks::claim() {
                 " JOIN conversations c ON c.conversation_id = m.conversation_id "
                 " JOIN conversation_members cm ON cm.conversation_id = c.conversation_id AND cm.session_id = mr.session_id "
                 " WHERE mr.session_id = h.session_id AND mr.status = 'available' AND c.kind = 'direct' "
-                " AND c.status = 'open' AND cm.removed_at IS NULL AND m.rowid > h.seen_message_rowid), "
+                " AND c.status = 'open' AND cm.removed_at IS NULL AND cm.can_read = 1 AND m.context >= 0 "
+                " AND NOT EXISTS (SELECT 1 FROM message_answers a WHERE a.message_id = m.message_id AND a.kind = 'withdrawn') AND m.rowid > h.seen_message_rowid), "
                 "h.last_attempt_at, h.last_status, h.last_detail, "
                 "(SELECT COUNT(*) FROM wake_attempts a WHERE a.session_id = h.session_id AND a.status = 'failed' "
                 " AND a.attempt_id > COALESCE((SELECT MAX(o.attempt_id) FROM wake_attempts o "
@@ -260,6 +262,8 @@ json WakeHooks::claim() {
                 // What it was asked, alone, since it owes results, and neither answered nor acknowledged.
                 "(SELECT COUNT(*) FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
                 " AND c.status = 'open' JOIN message_recipients mr ON mr.message_id = m.message_id AND mr.session_id = h.session_id "
+                " JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.session_id = mr.session_id "
+                " AND cm.removed_at IS NULL AND cm.can_read = 1 "
                 " WHERE s.result_required_since IS NOT NULL AND m.created_at >= s.result_required_since "
                 " AND m.created_at >= ? AND m.created_at <= ? AND COALESCE(m.sender_session_id, '') <> h.session_id "
                 " AND m.kind IN ('message', 'handoff', 'decision') AND m.context >= 0 AND mr.acknowledged_at IS NULL "
@@ -269,6 +273,8 @@ json WakeHooks::claim() {
                 "                 AND (a.session_id = h.session_id OR a.kind = 'withdrawn'))), "
                 "(SELECT MIN(m.created_at) FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
                 " AND c.status = 'open' JOIN message_recipients mr ON mr.message_id = m.message_id AND mr.session_id = h.session_id "
+                " JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.session_id = mr.session_id "
+                " AND cm.removed_at IS NULL AND cm.can_read = 1 "
                 " WHERE s.result_required_since IS NOT NULL AND m.created_at >= s.result_required_since "
                 " AND m.created_at >= ? AND m.created_at <= ? AND COALESCE(m.sender_session_id, '') <> h.session_id "
                 " AND m.kind IN ('message', 'handoff', 'decision') AND m.context >= 0 AND mr.acknowledged_at IS NULL "
@@ -493,7 +499,8 @@ json WakeHooks::report(const json& args) {
                             {"ok", ok},
                             {"http_status", http_status ? json(*http_status) : json(nullptr)}});
         }
-        return view(session_id);
+        // The hook may have been removed while the gateway was sending.
+        return find(session_id);
     });
 }
 

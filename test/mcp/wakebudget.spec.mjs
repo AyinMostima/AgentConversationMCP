@@ -48,15 +48,16 @@ async function waitFor(check, timeoutMs, what) {
   }
   assert.fail(`timed out waiting for ${what}`);
 }
+const cliEnv = { ...process.env, ACM_TEST_PROCESS_ANCESTRY: JSON.stringify(['node.exe', 'Grok Bot.exe']) };
 async function cli(client, ...args) {
-  const { stdout } = await promisify(execFile)(process.execPath, [join(repoRoot, 'src', 'mcp', 'cli.mjs'), '--client', client, ...instance, '--no-autostart', ...args]);
+  const { stdout } = await promisify(execFile)(process.execPath, [join(repoRoot, 'src', 'mcp', 'cli.mjs'), '--client', client, ...instance, '--no-autostart', ...args], { env: cliEnv });
   return JSON.parse(stdout).result;
 }
 const call = (client, tool, args = {}) => cli(client, 'call', tool, '--json', JSON.stringify(args));
 /** A command that is expected to be refused: the error it printed. */
 async function refusal(client, ...args) {
   try {
-    await promisify(execFile)(process.execPath, [join(repoRoot, 'src', 'mcp', 'cli.mjs'), '--client', client, ...instance, '--no-autostart', ...args]);
+    await promisify(execFile)(process.execPath, [join(repoRoot, 'src', 'mcp', 'cli.mjs'), '--client', client, ...instance, '--no-autostart', ...args], { env: cliEnv });
   } catch (error) {
     return JSON.parse(error.stdout).error;
   }

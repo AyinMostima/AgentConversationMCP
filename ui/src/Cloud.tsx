@@ -1,13 +1,14 @@
-// Cloud compute: Google Colab and Thunder Compute on one page, in one form. Each provider is
-// a card with the same anatomy (see CloudParts). Both states are kept across page switches:
+// Cloud compute: the two SJTU clusters, Google Colab and Thunder Compute on one page, in one
+// form. Each provider is a card with the same anatomy (see CloudParts). All states are kept across page switches:
 // the page shows what it read last at once, reads again every minute while it is in view,
 // and when the operator asks.
 import { useState } from 'react';
-import type { ColabAccount, ColabJob, ColabRuntime, ColabState, ThunderState } from './api';
+import type { ColabAccount, ColabJob, ColabRuntime, ColabState, HpcState, ThunderState } from './api';
 import { ConfirmDialog, useConsole } from './App';
 import { useCached } from './cached';
 import { CloudFolds, CloudMachine, CloudMachineHead, CloudMeter, CloudMix, CloudProvider, CloudSpark, CloudTile, CloudTime, type CloudFold } from './CloudParts';
-import { ActionButton, Icon, Pill, Switch, formatTime } from './format';
+import { ActionButton, Icon, Pill, formatTime } from './format';
+import { HpcBlock } from './Hpc';
 import { useI18n } from './i18n';
 import { ThunderBlock } from './Thunder';
 
@@ -111,7 +112,7 @@ function JobList({ jobs, local, onStop }: { jobs: ColabJob[]; local: boolean; on
 
 /** Google Colab as a provider. `read` null: not read yet. */
 function ColabBlock({ read, failed, onRefresh }: { read: ColabRead | null; failed: boolean; onRefresh: () => Promise<void> }) {
-  const { api, data, run } = useConsole();
+  const { api, data, run, openSettings } = useConsole();
   const { t } = useI18n();
   // Asked first: whoever started the job counts on it going on.
   const [stopping, setStopping] = useState<ColabJob | null>(null);
@@ -168,7 +169,6 @@ function ColabBlock({ read, failed, onRefresh }: { read: ColabRead | null; faile
         </ul>
       ),
     }] : []),
-    { id: 'about', label: t.cloud.about, content: <p className="cloud-fold-note">{t.running.colabHint}</p> },
   ];
   return (
     <CloudProvider
@@ -177,10 +177,7 @@ function ColabBlock({ read, failed, onRefresh }: { read: ColabRead | null; faile
       tools={
         <>
           {local && colab.app.running !== true && <ActionButton className="btn btn-quiet btn-sm" onAction={() => run(() => api.colabPlayground(mcpUrl, true), t.running.colabOpened).then(refresh)}>{t.running.colabOpen}</ActionButton>}
-          <span className="cloud-switch">
-            {t.running.colabSessions}
-            <Switch checked={colab.sessions_may_use} label={colab.sessions_may_use ? t.running.colabSessionsOn : t.running.colabSessionsOff} onChange={(next) => run(() => api.setColabSessions(next), next ? t.running.colabSessionsOn : t.running.colabSessionsOff).then(refresh)} />
-          </span>
+          <button type="button" className="btn btn-quiet btn-sm hpc-icon" aria-label={t.cloud.colabSettings} title={t.cloud.colabSettings} onClick={() => openSettings('cloud', 'colab')}><Icon name="sliders" size={15} /></button>
         </>
       }
     >
@@ -255,26 +252,36 @@ export function CloudView() {
     mcpUrl === undefined ? undefined : `thunder:${mcpUrl}`,
     mcpUrl === undefined ? undefined : () => api.thunderState(mcpUrl),
   );
+  const hpc = useCached<HpcState>(
+    mcpUrl === undefined ? undefined : `hpc:${mcpUrl}`,
+    mcpUrl === undefined ? undefined : () => api.hpcState(mcpUrl),
+  );
+  const hpcState = hpc.value;
+  const hpcRefresh = hpc.refresh;
   const colabRefresh = colab.refresh;
   const thunderRefresh = thunder.refresh;
-  const loading = colab.loading || thunder.loading;
-  // The button reads both again, and says so when one of them could not be read.
+  const loading = colab.loading || thunder.loading || hpc.loading;
+  // The button reads all again, and says so when one of them could not be read.
   const refreshAll = async () => {
-    const results = await Promise.allSettled([colabRefresh(), thunderRefresh()]);
+    const results = await Promise.allSettled([colabRefresh(), thunderRefresh(), hpcRefresh()]);
     if (results.some((result) => result.status === 'rejected')) {
       notify('danger', t.cloud.refreshFailed);
     }
   };
-  // The older of the two readings: the page is no newer than that.
-  const ats = [colab.at, thunder.at].filter((at): at is number => at !== null);
+  // The oldest of the readings: the page is no newer than that.
+  const ats = [colab.at, thunder.at, hpc.at].filter((at): at is number => at !== null);
   const updated = ats.length === 0 ? null : new Date(Math.min(...ats)).toLocaleTimeString(t.dateLocale, { hour: '2-digit', minute: '2-digit', hour12: false });
   const colabState = colab.value?.colab ?? null;
   const thunderState = thunder.value;
   const machines = (colabState === null ? 0 : colabState.runtimes_total ?? colabState.runtimes?.length ?? 0) + (thunderState?.used.instances ?? 0);
+  const platforms = (hpcState?.platforms ?? []).filter((one) => one.enabled && one.accounts.length > 0);
+  const hpcRate = platforms.reduce((sum, one) => sum + one.used.yuan_per_hour, 0);
+  const hpcJobs = platforms.reduce((sum, one) => sum + one.used.jobs, 0);
   const summary = [
     colabState !== null || thunderState !== null ? t.cloud.machinesRunning(machines) : null,
     colabState?.units !== undefined && colabState.units.per_hour !== null ? t.cloud.colabRate(colabState.units.per_hour.toFixed(1)) : null,
     thunderState !== null ? t.cloud.thunderRate(`$${(thunderState.used.per_hour_usd ?? thunderState.used.per_hour ?? 0).toFixed(2)}`) : null,
+    platforms.length > 0 ? t.hpc.summary(hpcJobs, `¥${hpcRate.toFixed(2)}`) : null,
   ].filter((part) => part !== null);
   return (
     <main className="page sheet page-desk">
@@ -285,13 +292,14 @@ export function CloudView() {
             <p>{summary.length > 0 ? summary.join(' \u00b7 ') : t.cloud.subtitle}</p>
           </div>
           <div className="cloud-head-tools">
-            {updated !== null && <span className={colab.failed || thunder.failed ? 'cloud-stale' : undefined} title={colab.failed || thunder.failed ? t.cloud.refreshFailed : undefined}>{t.cloud.updated(updated)}</span>}
+            {updated !== null && <span className={colab.failed || thunder.failed || hpc.failed ? 'cloud-stale' : undefined} title={colab.failed || thunder.failed || hpc.failed ? t.cloud.refreshFailed : undefined}>{t.cloud.updated(updated)}</span>}
             <button type="button" className="btn btn-sm cloud-refresh" disabled={loading} onClick={() => void refreshAll()}>
               <span className={`cloud-refresh-icon ${loading ? 'is-spinning' : ''}`}><Icon name="restart" size={14} /></span>
               {t.cloud.refresh}
             </button>
           </div>
         </header>
+        {(['pi', 'siyuan'] as const).map((name) => <HpcBlock key={name} name={name} state={hpcState} failed={hpc.failed} onState={hpc.put} onRefresh={async () => { await hpcRefresh(); }} />)}
         <ColabBlock read={colab.value} failed={colab.failed} onRefresh={async () => { await colabRefresh(); }} />
         <ThunderBlock state={thunderState} failed={thunder.failed} onRefresh={async () => { await thunderRefresh(); }} />
       </div>

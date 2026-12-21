@@ -90,18 +90,23 @@ public:
     // Runs `work` in one BEGIN IMMEDIATE transaction; any exception rolls back.
     template <typename Work>
     auto transaction(Work&& work) -> std::invoke_result_t<Work> {
-        script("BEGIN IMMEDIATE");
+        // A command may combine several writes that also run on their own.
+        const bool nested = sqlite3_get_autocommit(connection_) == 0;
+        script(nested ? "SAVEPOINT acm_write" : "BEGIN IMMEDIATE");
+        const char* commit = nested ? "RELEASE acm_write" : "COMMIT";
         try {
             if constexpr (std::is_void_v<std::invoke_result_t<Work>>) {
                 work();
-                script("COMMIT");
+                script(commit);
             } else {
                 auto result = work();
-                script("COMMIT");
+                script(commit);
                 return result;
             }
         } catch (...) {
-            script("ROLLBACK");
+            if (sqlite3_get_autocommit(connection_) == 0) {
+                script(nested ? "ROLLBACK TO acm_write; RELEASE acm_write" : "ROLLBACK");
+            }
             throw;
         }
     }

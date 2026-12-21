@@ -12,6 +12,8 @@ import { useI18n } from './i18n';
 import { AmountField, FieldRow, Group, Row } from './SettingParts';
 
 const EVERY = [0, 5, 10, 15, 30, 60];
+// CPU seconds per 10 minutes that AGORA may take on a login node.
+const LOGIN_CPU = [15, 30, 60, 120, 300];
 
 interface Part {
   state: HpcState;
@@ -164,7 +166,7 @@ function RelayDialog({ state, onState, onClose }: { state: HpcState; onState: (n
   const { t } = useI18n();
   const change = useChange(onState);
   const old = state.settings.upload_relay;
-  const [given, setGiven] = useState<HpcUploadRelayInput>({ host: old?.host ?? '', port: old?.port ?? 22, user: old?.user ?? 'root', via: old?.via ?? 'key', key_file: old?.key_file ?? '', password: '', passphrase: '', mode: old?.mode ?? 'fallback', transfers: old?.transfers ?? 4, chunk_mb: old?.chunk_mb ?? 32 });
+  const [given, setGiven] = useState<HpcUploadRelayInput>({ host: old?.host ?? '', port: old?.port ?? 22, user: old?.user ?? 'root', via: old?.via ?? 'key', key_file: old?.key_file ?? '', password: '', passphrase: '', mode: old?.mode ?? 'always', transfers: old?.transfers ?? 4, chunk_mb: old?.chunk_mb ?? 32 });
   const [removing, setRemoving] = useState(false);
   const [busy, track] = useBusy();
   const set = (part: Partial<HpcUploadRelayInput>) => setGiven((value) => ({ ...value, ...part }));
@@ -199,7 +201,7 @@ function RelayDialog({ state, onState, onClose }: { state: HpcState; onState: (n
         )}
         <div className="field">
           <span>{t.hpc.upMode}</span>
-          <Segmented options={[{ id: 'fallback', label: t.hpc.upFallback }, { id: 'always', label: t.hpc.upAlways }]} value={given.mode} onChange={(mode) => set({ mode })} label={t.hpc.upMode} />
+          <Segmented options={[{ id: 'always', label: t.hpc.upAlways }, { id: 'fallback', label: t.hpc.upFallback }]} value={given.mode} onChange={(mode) => set({ mode })} label={t.hpc.upMode} />
           <small>{given.mode === 'always' ? t.hpc.upAlwaysHint : t.hpc.upFallbackHint}</small>
         </div>
         <details className="closed">
@@ -252,6 +254,11 @@ function Platforms({ state, onState }: Part) {
       <Row title={t.hpc.autoRead} note={t.hpc.autoReadHint}>
         <select className="hpc-every" aria-label={t.hpc.autoRead} value={state.settings.refresh_minutes} onChange={(event) => void set({ refresh_minutes: Number(event.target.value) })}>
           {[...new Set([...EVERY, state.settings.refresh_minutes])].sort((a, b) => a - b).map((minutes) => <option key={minutes} value={minutes}>{t.hpc.autoReadEvery(minutes)}</option>)}
+        </select>
+      </Row>
+      <Row title={t.hpc.loginCpu} note={t.hpc.loginCpuHint(state.settings.login_cpu_used ?? 0)}>
+        <select className="hpc-every" aria-label={t.hpc.loginCpu} value={state.settings.login_cpu_budget} onChange={(event) => void set({ login_cpu_budget: Number(event.target.value) })}>
+          {[...new Set([...LOGIN_CPU, state.settings.login_cpu_budget])].sort((a, b) => a - b).map((seconds) => <option key={seconds} value={seconds}>{t.hpc.loginCpuEvery(seconds)}</option>)}
         </select>
       </Row>
     </Group>

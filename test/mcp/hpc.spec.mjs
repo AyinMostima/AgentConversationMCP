@@ -4,15 +4,15 @@
 // SFTP server. Neither the platform nor Google is ever asked.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { startExec } from '../../src/mcp/exec.mjs';
-import { monthStart, readCertificate, remoteLines, startHpc } from '../../src/mcp/hpc.mjs';
-import { choicesFor, CLUSTERS, homeOfQueue, judgeState, parseArray, parseAssoc, parseQuota, parseSinfo, parseWaiting, PRESETS, roomNow, arrayHoursLeft, planHours, planJob, planTotals, slurmHours, slurmOptions, slurmTime, usageBetween } from '../../src/mcp/hpc-plan.mjs';
+import { monthStart, placeFor, readCertificate, remoteLines, startHpc } from '../../src/mcp/hpc.mjs';
+import { choicesFor, placeJob, roomOn, CLUSTERS, homeOfQueue, judgeState, parseArray, parseAssoc, parseQuota, parseSinfo, parseWaiting, PRESETS, roomNow, arrayHoursLeft, planHours, planJob, planTotals, slurmHours, slurmOptions, slurmTime, usageBetween } from '../../src/mcp/hpc-plan.mjs';
 import { classify, shellPool } from '../../src/mcp/hpc-shell.mjs';
 import { passwordKeeper } from '../../src/mcp/hpc-secrets.mjs';
 import { createRequire } from 'node:module';
@@ -48,7 +48,8 @@ let commit;
 const env = { ...process.env };
 
 const callCore = async (token, tool, args) => (allowed ? { ok: true, result: { session_id: session, label: 'tester', window: `w-${session}`, conversation_id: 'cnv_1', asked: { tool, args } } } : { status: 403, ok: false, error: { code: 'HPC_LOCKED', message: 'locked', details: {} } });
-const setup = { state: async () => ({ drive: { state: 'ok', remote: 'gdrive' }, tools: { rclone: { path: rclone } } }) };
+let driveLook = 'ok';
+const setup = { state: async () => ({ drive: { state: driveLook, remote: 'gdrive' }, tools: { rclone: { path: rclone } } }) };
 const fetchImpl = async (url, options = {}) => {
   if (options.method === 'POST') told.push(JSON.parse(options.body));
   return { json: async () => ({ ok: true, result: { settings: { hpc_sessions: true } } }) };
@@ -180,7 +181,7 @@ test('what Slurm prints is read, and a job is completed to what its queue gives'
   const choices = (cluster, given, lives) => choicesFor(planJob(cluster, given), lives).map((one) => [one.queue, one.gpus || one.cpus]);
   assert.deepEqual(choices('pi', { gpus: 2 }), [['a800', 2], ['a100', 2]]);
   assert.deepEqual(choices('pi', { gpus: 8 }), [], 'no other node has eight cards');
-  assert.deepEqual(choices('pi', { cpus: 40 }), [['192c6t', 192], ['64c512g', 64]], 'a whole node is a whole node elsewhere');
+  assert.deepEqual(choices('pi', { cpus: 40 }), [['192c6t', 192], ['huge', 80], ['64c512g', 64]], 'a whole node is a whole node elsewhere');
   assert.deepEqual(choices('siyuan', { gpus: 1 }, { siyuan: { a800: { up: false } } }), [['dgx2', 1]]);
   // Every ready-made size is one its queue takes, and gives way to what is asked.
   for (const cluster of Object.keys(CLUSTERS)) for (const preset of Object.keys(PRESETS[cluster])) planJob(cluster, { preset });
@@ -191,6 +192,25 @@ test('what Slurm prints is read, and a job is completed to what its queue gives'
   for (const preset of ['nope', 'constructor']) assert.throws(() => planJob('pi', { preset }), { code: 'UNKNOWN_PRESET' });
   assert.match(roomNow(planJob('pi', { cpus: 8 }), { pi: { cpu: { up: true, idle_cpus: 2 } }, siyuan: { '64c512g': { up: true, idle_cpus: 900 } } }), /cpu has 2 idle cores now.*siyuan\/64c512g has 900/);
   assert.equal(roomNow(planJob('pi', { cpus: 8 }), { pi: { cpu: { up: true, idle_cpus: 20 } } }), undefined);
+
+  // What each node has free, not the sum: 394 idle cores of cpu are no idle node of it.
+  const sum = 'cpu|up|7-00:00:00|3|mixed|40|190000|(null)|50/30/40/120\nhuge|up|2-00:00:00|2|mixed|80|2900000|(null)|150/10/0/160\n192c6t|up|2-00:00:00|1|mixed|192|6045000|(null)|128/64/0/192\n';
+  const nodes = 'cpu 10 60000 (null) gpu:0 mix\ncpu 20 100000 (null) gpu:0 mix-\ncpu 40 190000 (null) gpu:0 drain\nhuge 10 400000 (null) gpu:0 mix\n192c6t 64 2000000 (null) gpu:0 mix\n';
+  const live = parseSinfo(sum, nodes);
+  assert.deepEqual([live.cpu.free, live.cpu.idle_nodes, live.cpu.idle_cpus], [[[20, 100000, 0, 0], [10, 60000, 0, 0]], 0, 30], 'a drained node gives nothing');
+  assert.deepEqual([roomOn(planJob('pi', { cpus: 16 }), live.cpu), roomOn(planJob('pi', { cpus: 24 }), live.cpu), roomOn(planJob('pi', { cpus: 8, exclusive: true }), live.cpu)], [1, 0, 0]);
+  const place = (given) => placeJob('pi', given, live, { best: true });
+  assert.deepEqual([place({ mem_gb: 1536 }).queue, place({ mem_gb: 1536 }).cpus, place({ mem_gb: 1536 }).notes.at(-1)], ['192c6t', 50, '192c6t: room now on 1 node, huge has none'], 'the strongest machine with room now');
+  // 192c6t refuses fewer than 20 cores and less than 1.5 TB: smaller work goes elsewhere.
+  assert.deepEqual([place({ cpus: 16 }).queue, place({ cpus: 24 }).queue], ['cpu', 'cpu']);
+  assert.throws(() => planJob('pi', { queue: '192c6t', cpus: 4 }), { code: 'TOO_SMALL' });
+  assert.throws(() => planJob('pi', { queue: '192c6t', cpus: 24 }), { code: 'TOO_SMALL', message: /1536 GB/ });
+  assert.equal(place({ cpus: 64 }).queue, 'huge', 'no node has 64 free: the usual queue, which waits');
+  assert.match(roomNow(place({ cpus: 64 }), { pi: live }), /no node of huge has room for it now/);
+  assert.deepEqual([place({}).queue, place({}).cpus, place({}).notes.at(-1)], ['192c6t', 63, 'no node idle now: 192c6t has 63 cores free on one node, taken'], 'no size: the most a node gives, cores with their memory');
+  assert.deepEqual([place({ queue: 'cpu', cpus: 16 }).queue, placeJob('pi', { cpus: 16 }, live).queue], ['cpu', 'cpu'], 'a queue named, or cost counted: as asked');
+  const idle = parseSinfo('64c512g|up|7-00:00:00|2|mixed|64|512000|(null)|64/64/0/128\n', '64c512g 64 512000 (null) gpu:0 idle\n64c512g 8 64000 (null) gpu:0 mix\n');
+  assert.deepEqual([placeJob('siyuan', {}, idle, { best: true }).cpus, placeJob('siyuan', {}, idle, { best: true }).notes.at(-1)], [64, '64c512g: a whole node idle now (1 such)']);
   assert.deepEqual(parseWaiting('  3 cpu\n 2 64c512g,small\n'), { cpu: 3, '64c512g': 2, small: 2 });
   assert.equal(parseQuota({ account: 'no', user: '' }, 'lustre'), undefined);
   assert.equal(parseAssoc('acct-x|debug,normal|500|500|gres/gpu=8', '|node=0\nme|').arrears, true);
@@ -257,7 +277,7 @@ test('nothing is asked of the platform before the account is entered, and the ke
 
 test('a job is previewed with its cost, waits, runs at the commit and its results reach Drive', { skip }, async () => {
   ok(await ui('POST', '/settings', { prices: { 'pi/cpu': 0.1 } }));
-  const asked = { command: 'cat "$CODE_DIR/hello.txt" > "$RESULTS_DIR/out.txt"; echo "$http_proxy"; echo done', name: 'first', mem_gb: 12, hours: 2, results: 'runs/first', scope: 'core' };
+  const asked = { command: 'cat "$CODE_DIR/hello.txt" > "$RESULTS_DIR/out.txt"; echo "$http_proxy"; echo done', name: 'first', queue: 'cpu', mem_gb: 12, hours: 2, results: 'runs/first', scope: 'core' };
   const preview = ok(await run('job', asked)).preview;
   assert.deepEqual([preview.plan.queue, preview.plan.cpus, preview.at_most.yuan], ['cpu', 3, 0.6]);
   const started = ok(await run('job', { ...asked, yes: true }));
@@ -276,6 +296,17 @@ test('a job is previewed with its cost, waits, runs at the commit and its result
   assert.equal(ok(await ui('GET', '')).platforms[0].used.jobs, 0);
   const usage = ok(await call('usage')).pi;
   assert.equal(usage.month.by_queue[0]?.queue, 'pi/cpu', JSON.stringify(usage));
+  // This computer's last look at Drive did not get through: the platform's own way is not stopped by it.
+  try {
+    driveLook = 'unreachable';
+    const through = ok(await run('job', { command: 'true', queue: 'cpu', cpus: 1, hours: 1, name: 'look-failed-here', results: 'runs/look-failed-here', yes: true }));
+    assert.doesNotMatch(JSON.stringify(await settled(through.run_id)), /DRIVE_UNAVAILABLE/);
+    driveLook = 'reauthorise';
+    const lapsed = ok(await run('job', { command: 'true', queue: 'cpu', cpus: 1, hours: 1, name: 'grant-lapsed', results: 'runs/grant-lapsed', yes: true }));
+    assert.match(JSON.stringify(await settled(lapsed.run_id)), /DRIVE_UNAVAILABLE.*not set up/, 'a lapsed grant does');
+  } finally {
+    driveLook = 'ok';
+  }
 });
 
 test('both platforms are read once each: queues, quotas, the account, sizes, and a look by hand', { skip }, async () => {
@@ -297,8 +328,9 @@ test('both platforms are read once each: queues, quotas, the account, sizes, and
   assert.deepEqual([rows.ended.filter((one) => one.job.endsWith(`:${job.job_id}`)).length, rows.not_read], [1, undefined]);
   // Slurm itself says when it would start, or why it never would.
   const { preview } = ok(await run('job', { command: 'true' }));
-  assert.deepEqual([preview.slurm_would_start_at, preview.plan.cpus], ['2026-12-20T10:00:11.000Z', 40]);
-  assert.deepEqual(preview.choices.map((one) => [one.target.split('@')[0], one.queue, one.size, one.starts_at]), [['hpc:pi', '192c6t', '192 cores', '2026-12-20T10:00:11.000Z'], ['hpc:siyuan', '64c512g', '64 cores', '2026-12-20T10:00:11.000Z']]);
+  // Free nodes say it starts now; Slurm's guess only where nothing is known of them.
+  assert.deepEqual([preview.starts, preview.slurm_would_start_at, preview.plan.queue, preview.plan.cpus], ['now: room on 1 node', undefined, 'cpu', 40], JSON.stringify(preview));
+  assert.deepEqual(preview.choices.map((one) => [one.target.split('@')[0], one.queue, one.size, one.starts_at ?? one.starts]), [['hpc:pi', '192c6t', '192 cores', '2026-12-20T10:00:11.000Z'], ['hpc:pi', 'huge', '80 cores', 'now: room on 1 node'], ['hpc:siyuan', '64c512g', '64 cores', 'now: room on 1 node']]);
   ok(await ui('POST', '/settings', { prefer_best: false }));
   const little = ok(await run('job', { command: 'true' })).preview;
   assert.deepEqual([little.plan.cpus, little.choices], [1, undefined]);
@@ -324,7 +356,12 @@ test('both platforms are read once each: queues, quotas, the account, sizes, and
   // Unpaid bills, as the platform marks them, are said once and shown.
   notices.length = 0;
   wsl(`touch ${root}/arrears`);
-  for (let n = 0; n < 2; n += 1) assert.equal(ok(await ui('POST', '/refresh', { platform: 'pi' })).platforms[0].accounts[0].assoc.arrears, true);
+  // A look already under way when the mark came may answer the first refresh.
+  const arrears = async () => ok(await ui('POST', '/refresh', { platform: 'pi' })).platforms[0].accounts[0].assoc.arrears;
+  let marked = false;
+  for (let n = 0; n < 5 && !marked; n += 1) marked = await arrears();
+  assert.equal(marked, true);
+  assert.equal(await arrears(), true);
   assert.equal(notices.filter((text) => /欠费/.test(text)).length, 1);
   wsl(`rm ${root}/arrears`);
   ok(await ui('POST', '/refresh', { platform: 'pi' }));
@@ -628,6 +665,13 @@ test('limits hold, a waiting job can be given other memory, and cancelling stops
   assert.ok(all.ended.some((one) => one.job === `pi@tester:${job.job_id}` && one.state === 'CANCELLED' && one.name === job.name), JSON.stringify(all));
 });
 
+test('only what is known to be light is given to a login node', () => {
+  const where = (command) => placeFor(command);
+  for (const command of ['ls -la; cat a | head -3', 'squeue -u $USER', 'git -C "$CODE_DIR" rev-parse --short HEAD', 'for f in *.txt; do wc -l $f; done', 'rm a.txt', 'echo $(date)', 'if [ -f x ]; then cat x; fi']) assert.equal(where(command), 'login', command);
+  for (const command of ['git status', 'git log -p', 'tar xzf a.tgz', 'sha256sum big', 'pip install x', 'python -m pip install x', 'python3 -c "print(1)"', 'rm -rf work', 'grep -r foo .', './run.sh', 'bash run.sh', '/usr/bin/git fetch', 'du -sh .', 'find . -name x', 'cp a b', 'sed -i s/a/b/ f']) assert.equal(where(command), 'data', command);
+  for (const command of ['python3 run.py', 'Rscript a.R', 'make -j8', 'cd src && mpirun -np 4 ./a']) assert.equal(where(command), 'compute', command);
+});
+
 test('a short command stays light on the login node, and asks for a compute node by what it needs', { skip }, async () => {
   const light = ok(await run('exec', { command: 'pwd; ulimit -t', yes: true }));
   assert.match(light.ran_on, /login node/);
@@ -638,6 +682,34 @@ test('a short command stays light on the login node, and asks for a compute node
   assert.match(wsl(`cat ${root}/srun.log`), /--cpus-per-task=4/);
   assert.match(ok(await run('exec', { command: 'true', host: 'data', yes: true })).ran_on, /data node data\.hpc/);
   assert.equal((await run('exec', { command: 'cd x; sbatch y.sh', yes: true })).error.code, 'USE_JOB');
+  assert.equal((await run('exec', { command: 'sbatch y.sh', host: 'data', yes: true })).error.code, 'USE_JOB', 'not by the data node either');
+  // Slurm gives a job the limits of the shell that hands it in: the login node's cap stays there.
+  const limits = await settled(ok(await run('job', { command: 'ulimit -t', cpus: 1, hours: 1, yes: true })).run_id);
+  assert.equal(limits.log_tail?.trim(), 'unlimited', JSON.stringify(limits));
+  // Heavy work, and any once AGORA's share of the login node is used up, goes to the data node.
+  assert.match(light.output, /\n30\n?$/, 'a short CPU limit there');
+  const packed = ok(await run('exec', { command: 'tar --version | head -1', yes: true }));
+  assert.match(packed.ran_on, /data node data\.hpc.*not light/, JSON.stringify(packed));
+  assert.match(ok(await run('exec', { command: 'tar --version | head -1', host: 'login', yes: true })).ran_on, /data node/, 'host login does not keep it there');
+  const computed = ok(await run('exec', { command: 'python3 x.py || echo computed', yes: true }));
+  assert.match(computed.ran_on, /compute node of \w+ \(computing/, JSON.stringify(computed));
+  env.ACM_HPC_LOGIN_CPU = '0.3';
+  try {
+    const burnt = ok(await run('exec', { command: "awk 'BEGIN { for (i = 0; i < 4000000; i++) s += i; print \"burnt\" }'", yes: true }));
+    assert.equal(burnt.output.trim(), 'burnt', JSON.stringify(burnt));
+    assert.match(ok(await run('exec', { command: 'true', yes: true })).ran_on, /data node.*used up/);
+    assert.match(JSON.stringify(ok(await call('status', {}))), /"login_cpu":"[\d.]+ of 0\.3 s in 10 min"/);
+  } finally {
+    delete env.ACM_HPC_LOGIN_CPU;
+  }
+  // The operator sets the share in the console.
+  ok(await ui('POST', '/settings', { login_cpu_budget: 30 }));
+  const shown = ok(await ui('GET', '')).settings;
+  assert.equal(shown.login_cpu_budget, 30);
+  assert.ok(shown.login_cpu_used > 0, JSON.stringify(shown));
+  assert.match(JSON.stringify(ok(await call('status', {}))), /"login_cpu":"[\d.]+ of 30 s in 10 min"/);
+  assert.equal((await ui('POST', '/settings', { login_cpu_budget: 3 })).body.error.code, 'INVALID_ARGUMENT');
+  ok(await ui('POST', '/settings', { login_cpu_budget: 60 }));
   assert.equal((await run('exec', { command: 'true', cpus: 4000, yes: true })).error.code, 'INVALID_ARGUMENT');
 });
 
@@ -779,6 +851,128 @@ test('an array runs its parts, each with its own state and log, and its results 
   const seen = await settled(started.run_id);
   assert.deepEqual([seen.state, seen.slurm, seen.parts], ['done', 'FAILED', { asked: 3, failed: 1, completed: 2 }], JSON.stringify(seen));
   assert.deepEqual(readdirSync(join(driveDir, 'runs', 'sweep')).sort(), ['1.txt', '2.txt', '3.txt', 'run-1.log', 'run-2.log', 'run-3.log']);
+});
+
+test('a job that waits for room is moved to a queue that has it, or its owner hears what to do', { skip }, async () => {
+  wsl(`touch ${root}/hold`);
+  let free;
+  let named;
+  try {
+    free = ok(await run('job', { command: 'true', name: 'free-to-move', cpus: 4, mem_gb: 8, hours: 1, yes: true }));
+    assert.equal(free.asked.queue, 'huge', JSON.stringify(free));
+    named = ok(await run('job', { command: 'true', name: 'named-queue', queue: 'huge', cpus: 4, mem_gb: 8, hours: 1, yes: true }));
+    wsl(`touch ${root}/crowded`);
+    ok(await ui('POST', '/refresh', { platform: 'pi' }));
+    env.ACM_HPC_WAIT_SEC = '1';
+    let moved;
+    let waiting;
+    for (let n = 0; n < 80 && !(moved && waiting); n += 1) {
+      await pause(300);
+      moved = told.find((message) => message.body.includes('free-to-move') && /moved to cpu/.test(message.body));
+      waiting = told.find((message) => message.body.includes('named-queue') && /has waited/.test(message.body));
+    }
+    assert.ok(moved && waiting, JSON.stringify(told.slice(-4)));
+    assert.equal(ok(await run('poll', { run_id: free.run_id })).asked.queue, 'cpu');
+    assert.match(waiting.body, /the queue was named.*Do not wait for it/);
+    assert.equal(told.filter((message) => message.body.includes('named-queue') && /has waited/.test(message.body)).length, 1, 'said once');
+  } finally {
+    delete env.ACM_HPC_WAIT_SEC;
+    wsl(`rm -f ${root}/hold ${root}/crowded`);
+  }
+  assert.equal((await settled(free.run_id)).state, 'done');
+  assert.equal((await settled(named.run_id)).state, 'done');
+});
+
+test('a job past the account\'s submit limit waits here and is handed in once others end', { skip }, async () => {
+  wsl(`touch ${root}/hold; echo 1 > ${root}/submit_max`);
+  ok(await call('status', { fresh: true }));
+  env.ACM_HPC_HAND_IN_SEC = '1';
+  try {
+    const first = ok(await run('job', { command: 'true', name: 'fills-it', cpus: 1, hours: 1, yes: true }));
+    assert.ok(first.job_id, JSON.stringify(first));
+    const second = ok(await run('job', { command: 'true', name: 'waits-here', cpus: 1, hours: 1, yes: true }));
+    let said;
+    for (let n = 0; n < 60 && !said; n += 1) {
+      await pause(300);
+      said = told.find((message) => message.body.includes('waits-here') && /waits here to be handed in/.test(message.body));
+    }
+    assert.ok(said, JSON.stringify(told.slice(-3)));
+    assert.equal(ok(await run('poll', { run_id: second.run_id })).phase, 'waiting to hand in');
+    // Larger than the platform takes at all: refused, not kept waiting.
+    const tooMany = ok(await run('job', { command: 'true', name: 'too-many', array: '1-3', cpus: 1, hours: 1, yes: true }));
+    assert.match((await settled(tooMany.run_id)).error ?? '', /TOO_MANY/);
+    wsl(`rm -f ${root}/hold`);
+    assert.equal((await settled(first.run_id)).state, 'done');
+    const handed = await settled(second.run_id);
+    assert.equal(handed.state, 'done', JSON.stringify(handed));
+    assert.ok(handed.job_id, 'handed in once the first had ended');
+    assert.equal(told.filter((message) => message.body.includes('waits-here') && /waits here/.test(message.body)).length, 1, 'said once');
+  } finally {
+    delete env.ACM_HPC_HAND_IN_SEC;
+    wsl(`rm -f ${root}/hold ${root}/submit_max`);
+    ok(await call('status', { fresh: true }));
+  }
+});
+
+test('jobs started together at a new commit share one upload of it, sent in pieces, and all run at it', { skip }, async () => {
+  const big = randomBytes(30 * 1024 * 1024);
+  writeFileSync(join(repo, 'big.bin'), big);
+  execFileSync('git', ['-c', 'core.autocrlf=false', 'add', '.'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'big'], { cwd: repo });
+  const first = commit;
+  commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  try {
+  const want = createHash('md5').update(big).digest('hex');
+  const started = await Promise.all([1, 2, 3].map((n) => run('job', { command: 'md5sum "$CODE_DIR/big.bin" | cut -c1-32; echo "$CODE_DIR" > "$RUN_DIR/code_dir"', name: `together-${n}`, scope: 'core', hours: 1, yes: true })));
+  const seen = await Promise.all(started.map((answer) => settled(ok(answer).run_id)));
+  for (const one of seen) assert.deepEqual([one.state, one.exit, one.log_tail?.trim()], ['done', 0, want], JSON.stringify(one));
+  // The answer may come before the code is there: each job says where it found it.
+  const dirs = started.map((answer) => wsl(`cat ${ok(answer).run_dir}/code_dir`).trim());
+  assert.equal(new Set(dirs).size, 1, `one checkout: ${dirs}`);
+  assert.ok(dirs[0], JSON.stringify(seen[0]));
+  assert.equal(wsl(`find ${root} -name '*.upload*' | wc -l`).trim(), '0', 'no upload left');
+  // A run left a file in the shared checkout: the next run gets a clean copy made there from it,
+  // without the archive (here the repository is out of reach).
+  const shared = dirs[0];
+  wsl(`touch ${shared}/left-by-a-run.json`);
+  const away = `${repo}-away`;
+  renameSync(repo, away);
+  try {
+    const own = ok(await run('job', { command: 'md5sum "$CODE_DIR/big.bin" | cut -c1-32; git -C "$CODE_DIR" status --porcelain | wc -l', name: 'own-copy', scope: 'core', hours: 1, yes: true }));
+    assert.match(own.code?.checkout ?? '', /own copy/, JSON.stringify(own));
+    const done = await settled(own.run_id);
+    assert.deepEqual([done.state, done.log_tail?.trim()], ['done', `${want}\n0`], JSON.stringify(done));
+  } finally {
+    renameSync(away, repo);
+  }
+  } finally {
+    commit = first;
+  }
+});
+
+test('several jobs in one call: on other queues and the other platform, previewed together, handed in at once', { skip }, async () => {
+  const asked = { command: 'echo done > "$RESULTS_DIR/q.txt"', name: 'many', results: 'runs/many', hours: 1, jobs: [{ queue: 'cpu', cpus: 2 }, { queue: 'huge', cpus: 4 }, { target: 'hpc:siyuan', cpus: 2 }, { name: 'bad', queue: 'nosuch' }] };
+  const { preview } = ok(await run('job', asked));
+  assert.deepEqual(preview.jobs.map((one) => [one.name, one.plan?.queue ?? one.error?.code]), [['many-1', 'cpu'], ['many-2', 'huge'], ['many-3', '64c512g'], ['bad', 'UNKNOWN_QUEUE']], JSON.stringify(preview));
+  assert.equal(preview.refused, 1);
+  const handed = ok(await run('job', { ...asked, jobs: asked.jobs.slice(0, 3), yes: true }));
+  assert.deepEqual([handed.started, handed.refused], [3, 0], JSON.stringify(handed));
+  const seen = await Promise.all(handed.jobs.map((one) => settled(one.run_id)));
+  assert.deepEqual(seen.map((one) => [one.state, one.target.split('@')[0]]), [['done', 'hpc:pi'], ['done', 'hpc:pi'], ['done', 'hpc:siyuan']], JSON.stringify(seen));
+  assert.deepEqual(handed.jobs.map((one) => one.asked?.queue), ['cpu', 'huge', '64c512g']);
+  for (const n of [1, 2, 3]) assert.equal(readFileSync(join(driveDir, 'runs', 'many', `many-${n}`, 'q.txt'), 'utf8').trim(), 'done');
+  // Names are each job's own.
+  const odd = ok(await run('job', { command: 'true', hours: 1, jobs: [{ name: 'x' }, { name: 'x' }, { name: 'y', results: 'runs/same' }, { name: 'z', results: 'runs/same/' }, { name: 'w', scope: { id: 'core' } }, 'text', { name: 'fine' }] })).preview;
+  assert.deepEqual(odd.jobs.map((one) => [one.name, one.error?.code ?? one.plan?.queue]), [['x', 'INVALID_ARGUMENT'], ['x', 'INVALID_ARGUMENT'], ['y', 'INVALID_ARGUMENT'], ['z', 'INVALID_ARGUMENT'], ['w', 'INVALID_ARGUMENT'], ['#6', 'INVALID_ARGUMENT'], ['fine', 'cpu']], JSON.stringify(odd));
+  assert.equal((await run('job', { command: 'true', jobs: { name: 'x' } })).error?.code, 'INVALID_ARGUMENT', 'jobs that is no list is refused, not taken for one job');
+  // hpc:any: the platform too, where the job starts now on the most cores; said in the preview.
+  const anyWhere = ok(await run('job', { command: 'true', name: 'any-1', hours: 1 }, 'hpc:any')).preview;
+  assert.deepEqual([anyWhere.target.split('@')[0], anyWhere.plan.queue, anyWhere.plan.cpus, anyWhere.starts], ['hpc:siyuan', '64c512g', 64, 'now: room on 1 node'], JSON.stringify(anyWhere));
+  assert.match(anyWhere.chosen, /^hpc:siyuan@tester: .*~\/agora of the other platform/);
+  assert.equal(ok(await run('job', { command: 'true', name: 'any-2', queue: 'huge', cpus: 8, hours: 1 }, 'hpc:any')).preview.target.split('@')[0], 'hpc:pi', 'a queue named says the platform');
+  const anyMany = ok(await run('job', { command: 'true', name: 'any-many', hours: 1, jobs: [{ target: 'hpc:any' }, { target: 'hpc:any', gpus: 1 }] })).preview.jobs;
+  assert.deepEqual(anyMany.map((one) => one.target?.split('@')[0] ?? one.error?.code), ['hpc:siyuan', 'hpc:pi'], JSON.stringify(anyMany));
+  assert.equal((await run('exec', { command: 'true' }, 'hpc:any')).error?.code, 'INVALID_ARGUMENT', 'hpc:any is for jobs');
 });
 
 // The plugin itself, on a pipe as in Tabby; only the SSH session behind the tab is a local shell.

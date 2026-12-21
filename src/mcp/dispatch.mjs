@@ -52,6 +52,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { TOOLS } from './tools.mjs';
+import { followMove } from './codex-move.mjs';
 
 const QUICK_TIMEOUT_MS = 120000;
 // A command that runs a whole turn counts as handed over once it has run this
@@ -540,7 +541,13 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
   }
 
   /** Tries the client's routes in order; resolves to what is reported for the job. */
-  async function deliver(job, exhausted) {
+  async function deliver(given, exhausted) {
+    // A Codex session moved to another account (scripts/codex-move.mjs): the message goes to the one that took over.
+    const moved = given.client === 'codex' && typeof given.client_session === 'string' ? followMove(dataDir, given.client_session) : undefined;
+    if (moved?.pending) {
+      return { ok: false, postponed: true, detail: 'this session is being moved to another account; the message waits for the session that takes over' };
+    }
+    const job = moved === undefined ? given : { ...given, client_session: moved.thread, home: moved.home, account: moved.home === '' ? null : moved.pool };
     const account = `${job.client}/${job.account ?? 'default'}`;
     const variable = { codex: 'CODEX_HOME', claude: 'CLAUDE_CONFIG_DIR', 'grok-build': 'GROK_HOME', cursor: 'CURSOR_CONFIG_DIR' }[job.client];
     if (variable && job.account && !job.home) {

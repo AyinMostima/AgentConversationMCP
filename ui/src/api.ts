@@ -675,7 +675,7 @@ export interface HpcState {
   portal: HpcPortal;
   /** Where AGORA keeps its copies of keys and certificates. */
   keys_folder: string;
-  settings: { relay_here: boolean; /** Cost is no criterion: the strongest machines first. */ prefer_best: boolean; /** Null: none set up. */ upload_relay: HpcUploadRelay | null; /** Drive through the platform's proxy that opens the encryption. */ drive_opened: boolean; /** Switched off, and not all taken back yet. */ drive_closing: boolean; /** Minutes between readings; 0: by hand only. */ refresh_minutes: number };
+  settings: { relay_here: boolean; /** Cost is no criterion: the strongest machines first. */ prefer_best: boolean; /** Null: none set up. */ upload_relay: HpcUploadRelay | null; /** Drive through the platform's proxy that opens the encryption. */ drive_opened: boolean; /** Switched off, and not all taken back yet. */ drive_closing: boolean; /** Minutes between readings; 0: by hand only. */ refresh_minutes: number; /** CPU seconds per 10 minutes on a login node, per account; past it, the data node. */ login_cpu_budget: number; /** The most any account took in the last 10 minutes. */ login_cpu_used: number };
   winfsp: boolean;
   recent: { at: string; what: string; by: string; ok: boolean; code?: string }[];
 }

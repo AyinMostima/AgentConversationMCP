@@ -26,6 +26,7 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, ren
 import { open } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { proxyFor } from './wake.mjs';
+import { driveUsable } from './thunder-setup.mjs';
 
 export const EXEC_TOOLS = new Set(['compute_exec']);
 const OPS = ['exec', 'upload', 'download', 'job', 'poll', 'stop', 'clean'];
@@ -85,7 +86,7 @@ const stamp = (at = new Date()) => at.toISOString().replace(/[-:]/g, '').replace
 export function parseTarget(value) {
   const match = /^(colab|thunder|hpc):(.{1,120})$/.exec(String(value ?? '').trim());
   if (!match) {
-    throw new ExecRefusal('INVALID_ARGUMENT', 'target is "colab:<runtime>", "thunder:<instance>" or "hpc:pi|siyuan"');
+    throw new ExecRefusal('INVALID_ARGUMENT', 'target is "colab:<runtime>", "thunder:<instance>" or "hpc:pi|siyuan|any"');
   }
   return { kind: match[1], name: match[2] };
 }
@@ -98,7 +99,7 @@ SUDO=$([ "$(id -u)" = 0 ] || echo sudo)
 if [ -d "$D/.git" ] && [ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ]; then
   unset GT
   # Reused only as committed: a changed or added file means another copy for this run.
-  [ -z "$(git -C "$D" status --porcelain --untracked-files=all 2>/dev/null | head -1)" ] || { echo CODE=DIRTY; exit 3; }
+  ST=$(git -C "$D" status --porcelain --untracked-files=all 2>/dev/null) && [ -z "$ST" ] || { echo CODE=DIRTY; exit 3; }
   echo CODE=REUSED; echo "CODE_HEAD=$C"; exit 0
 fi
 command -v git >/dev/null 2>&1 || { DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq git >/dev/null 2>&1; }
@@ -115,7 +116,8 @@ unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 git -C "$T" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD || { echo CODE=CHECKOUT_FAILED; exit 1; }
 H=$(git -C "$T" rev-parse HEAD)
 [ "$H" = "$C" ] || { rm -rf "$T"; echo "CODE=MISMATCH $H"; exit 1; }
-rm -rf "$D"; mkdir -p "$(dirname "$D")"; mv "$T" "$D"
+rm -rf "$D"; mkdir -p "$(dirname "$D")" && mv "$T" "$D" || { rm -rf "$T"; echo CODE=PUBLISH_FAILED; exit 1; }
+[ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ] || { echo CODE=PUBLISH_FAILED; exit 1; }
 echo CODE=FETCHED; echo "CODE_HEAD=$H"
 `;
 }
@@ -127,9 +129,11 @@ echo CODE=FETCHED; echo "CODE_HEAD=$H"
  */
 export function archiveScript({ dir, archive, archiveSha, commit, commitObject }) {
   return `set -u
+# Low priority: on a shared node this must not stand out.
+renice -n 15 -p $$ >/dev/null 2>&1; ionice -c3 -p $$ >/dev/null 2>&1
 D=${q(dir)}; C=${q(commit)}; A=${q(archive)}; S=${q(archiveSha)}
 if [ -d "$D/.git" ] && [ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ]; then
-  [ -z "$(git -C "$D" status --porcelain --untracked-files=all 2>/dev/null | head -1)" ] || { echo CODE=DIRTY; exit 3; }
+  ST=$(git -C "$D" status --porcelain --untracked-files=all 2>/dev/null) && [ -z "$ST" ] || { echo CODE=DIRTY; exit 3; }
   echo CODE=REUSED; echo "CODE_HEAD=$C"; exit 0
 fi
 [ -f "$A" ] || { echo "CODE=NO_ARCHIVE: $A is not there (is Drive mounted at /content/drive?)"; exit 1; }
@@ -148,7 +152,39 @@ echo "$C" > .git/shallow
 git update-ref refs/heads/acm "$C" && git symbolic-ref HEAD refs/heads/acm
 H=$(git rev-parse HEAD)
 [ "$H" = "$C" ] || { echo "CODE=MISMATCH $H"; exit 1; }
-cd / && rm -rf "$D" && mkdir -p "$(dirname "$D")" && mv "$T" "$D"
+cd / && rm -rf "$D" && mkdir -p "$(dirname "$D")" && mv "$T" "$D" || { rm -rf "$T"; echo CODE=PUBLISH_FAILED; exit 1; }
+[ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ] || { echo CODE=PUBLISH_FAILED; exit 1; }
+echo CODE=FETCHED; echo "CODE_HEAD=$H"
+`;
+}
+
+/**
+ * A clean checkout made on the machine itself from another checkout of the same commit there: git
+ * fetches only the commit's objects (and checks their hashes), the files are written as committed,
+ * and the result must be that commit and clean. Anything else says NO_ARCHIVE, and the archive is sent.
+ */
+export function copyScript({ dir, from, commit }) {
+  return `set -u
+# Low priority: on a shared node this must not stand out.
+renice -n 15 -p $$ >/dev/null 2>&1; ionice -c3 -p $$ >/dev/null 2>&1
+D=${q(dir)}; F=${q(from)}; C=${q(commit)}
+if [ -d "$D/.git" ] && [ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ]; then
+  ST=$(git -C "$D" status --porcelain --untracked-files=all 2>/dev/null) && [ -z "$ST" ] || { echo CODE=DIRTY; exit 3; }
+  echo CODE=REUSED; echo "CODE_HEAD=$C"; exit 0
+fi
+[ "$(git -C "$F" rev-parse HEAD 2>/dev/null)" = "$C" ] || { echo "CODE=NO_ARCHIVE: no checkout of it here"; exit 1; }
+T="$D.part.$$"; rm -rf "$T"; mkdir -p "$T"
+no() { cd /; rm -rf "$T"; echo "CODE=NO_ARCHIVE: $1"; exit 1; }
+cd "$T" && git init -q && mkdir -p .git/info && echo ${q(NEUTRAL)} > .git/info/attributes || no "git init"
+git fetch -q --depth 1 "$F" HEAD 2>/dev/null && [ "$(git rev-parse FETCH_HEAD)" = "$C" ] || no "the commit could not be taken from the checkout here"
+git -c core.autocrlf=false -c advice.detachedHead=false checkout -q "$C" 2>/dev/null || no "checkout"
+git update-ref refs/heads/acm "$C" && git symbolic-ref HEAD refs/heads/acm || no "refs"
+rm -f .git/info/attributes .git/FETCH_HEAD
+H=$(git rev-parse HEAD)
+[ "$H" = "$C" ] || no "another commit"
+ST=$(git status --porcelain --untracked-files=all) && [ -z "$ST" ] || no "not clean"
+cd / && rm -rf "$D" && mkdir -p "$(dirname "$D")" && mv "$T" "$D" || { rm -rf "$T"; echo CODE=PUBLISH_FAILED; exit 1; }
+[ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ] || { echo CODE=PUBLISH_FAILED; exit 1; }
 echo CODE=FETCHED; echo "CODE_HEAD=$H"
 `;
 }
@@ -295,6 +331,9 @@ export function startExec({
     },
   } : undefined);
 
+  // hpc:any: the platform where the job starts now on the strongest machine, chosen for each job.
+  const anywhere = async (place, args) => (place.kind === 'hpc' && hpc !== undefined && /^any(@|$)/.test(place.name) ? { ...place, name: await hpc.pick(place.name, args) } : place);
+
   async function machine(target, who) {
     if (target.kind === 'hpc') {
       if (hpc === undefined) {
@@ -371,7 +410,7 @@ export function startExec({
   // console's Drive setup, through the proxy Google needs here.
   async function rcloneCopy(file, drivePath) {
     const state = (await setup?.state?.()) ?? {};
-    if (state.drive?.state !== 'ok') {
+    if (!driveUsable(state.drive)) {
       throw new ExecRefusal('SETUP_INCOMPLETE', 'Drive is not set up at the console (Thunder > Drive), so code cannot be sent to Colab', {}, 409);
     }
     const exe = state.tools?.rclone?.path ?? env.ACM_RCLONE ?? 'rclone';
@@ -391,7 +430,7 @@ export function startExec({
   // size, time and sha256, and the text of RECEIPT.json if there is one.
   async function rcloneList(path) {
     const state = (await setup?.state?.()) ?? {};
-    if (state.drive?.state !== 'ok') return undefined;
+    if (!driveUsable(state.drive)) return undefined;
     const exe = state.tools?.rclone?.path ?? env.ACM_RCLONE ?? 'rclone';
     const proxy = proxyFor(GOOGLE, env);
     const remote = remoteOf(`${state.drive.remote ?? 'gdrive'}:`, path);
@@ -471,26 +510,50 @@ export function startExec({
   // The checkout at that commit: may take long (a first archive of a large repository). The
   // shared one per commit is used as committed; if a run changed it, this run gets its own copy
   // (the shared one is left as it is: another run may be using it).
+  // Runs that start together at one commit on one machine share one checkout of it: two
+  // uploads to the same place would spoil each other.
+  const checkingOut = new Map();
   async function checkout(box, resolved, runId) {
     const shared = `${box.paths.code}/${resolved.cache}`;
-    const first = await checkoutAt(box, resolved, shared);
+    const key = `${box.kind}:${box.name}|${shared}`;
+    if (!checkingOut.has(key)) checkingOut.set(key, checkoutAt(box, resolved, shared).finally(() => checkingOut.delete(key)));
+    const first = await checkingOut.get(key);
     if (first.dirty) {
-      const own = await checkoutAt(box, resolved, `${shared}.${runId}`);
+      // Copied there from the shared one, which is at the commit: nothing to send again.
+      const own = await checkoutAt(box, resolved, `${shared}.${runId}`, shared);
       return { ...own, checkout: 'own copy (the shared checkout was modified)', own_dir: true };
     }
     return first;
   }
 
-  async function checkoutAt(box, resolved, where) {
+  async function checkoutAt(box, resolved, where, from = undefined) {
     let result;
+    let brought;
     if (box.kind === 'hpc') {
-      // Over the login itself, and only when that commit is not there yet.
-      const archive = `${where}.upload.tgz`;
-      const unpack = (sent) => box.sh(archiveScript({ dir: where, archive, archiveSha: sent.sha256, commit: resolved.commit, commitObject: sent.commitObject }), { timeoutMs: 20 * 60_000, retry: true });
-      result = await unpack({ sha256: '', commitObject: '' });
-      if (/CODE=NO_ARCHIVE/.test(result.out)) {
-        result = await unpack(await ship(resolved, (file) => putFileThere(box, file, archive)));
-        await box.sh(`rm -f ${q(archive)}`, { retry: true });
+      // On the data node, which is there for such work (the login node is not: the platform cuts an
+      // account down for git there), and only when that commit is not there yet.
+      const run = box.mover ?? box.heavy ?? box.sh;
+      const archive = `${where}.upload-${randomBytes(4).toString('hex')}.tgz`;
+      const unpack = (sent) => run(archiveScript({ dir: where, archive, archiveSha: sent.sha256, commit: resolved.commit, commitObject: sent.commitObject }), { timeoutMs: 20 * 60_000, retry: true });
+      result = from === undefined ? await unpack({ sha256: '', commitObject: '' }) : await run(copyScript({ dir: where, from, commit: resolved.commit }), { timeoutMs: 20 * 60_000, retry: true });
+      // Sent anew once if it did not arrive whole.
+      for (let attempt = 0; attempt < 2 && /CODE=NO_ARCHIVE|CODE=ARCHIVE_SHA_MISMATCH/.test(result.out); attempt += 1) {
+        try {
+          const viaServer = box.shipCode?.();
+          if (viaServer) brought = 'by the upload server';
+          const fromServer = async () => {
+            try {
+              if (!/^(https?|git):\/\//.test(resolved.url)) throw new ExecRefusal('CODE_SHIP_FAILED', 'the upload server fetches code from https:// (or git://) addresses only: give the code source such an address', {}, 409);
+              return await viaServer({ url: resolved.url, commit: resolved.commit, to: archive, secret: token() });
+            } catch (error) {
+              // Not sent from this computer instead: the operator's server carries this way.
+              throw new ExecRefusal(error.code ?? 'CODE_SHIP_FAILED', error.message, {}, error.status ?? 502);
+            }
+          };
+          result = await unpack(viaServer ? await fromServer() : await ship(resolved, (file) => putFileThere(box, file, archive)));
+        } finally {
+          await run(`rm -f ${q(archive)}`, { retry: true }).catch(() => undefined);
+        }
       }
     } else if (box.canTakeSecret) {
       const secret = token();
@@ -519,6 +582,7 @@ export function startExec({
       chosen_by: resolved.chosen_by,
       dir: where,
       checkout: /CODE=REUSED/.test(result.out) ? 'reused' : 'fetched',
+      ...(brought && !/CODE=REUSED/.test(result.out) ? { brought } : {}),
       clean_over_gb: resolved.clean_over_gb,
     };
   }
@@ -533,8 +597,8 @@ export function startExec({
         const { buffer, bytesRead } = await handle.read(Buffer.alloc(step), 0, step, at);
         const marker = `AGORA_${randomBytes(6).toString('hex')}`;
         // Written at its place, so that a piece sent twice changes nothing.
-        const sent = await box.sh(`set -e\nmkdir -p "$(dirname ${q(path)})"\n[ ${at} != 0 ] || : > ${q(path)}\nbase64 -d <<'${marker}' | dd of=${q(path)} bs=1M seek=${at / 1048576} conv=notrunc iflag=fullblock status=none\n${buffer.subarray(0, bytesRead).toString('base64')}\n${marker}\n`, { timeoutMs: 20 * 60_000, retry: true });
-        if (sent.code !== 0) throw new ExecRefusal('CODE_SHIP_FAILED', `the code could not be sent: ${short(sent.out, 200)}`, {}, 502);
+        const sent = await (box.mover ?? box.heavy ?? box.sh)(`set -e -o pipefail\nmkdir -p "$(dirname ${q(path)})"\n[ ${at} != 0 ] || : > ${q(path)}\nbase64 -d <<'${marker}' | dd of=${q(path)} bs=1M seek=${at / 1048576} conv=notrunc iflag=fullblock status=none\n${buffer.subarray(0, bytesRead).toString('base64')}\n${marker}\n[ "$(stat -c %s ${q(path)})" -ge ${at + bytesRead} ] && echo PIECE_OK\n`, { timeoutMs: 20 * 60_000, retry: true });
+        if (sent.code !== 0 || !/PIECE_OK/.test(sent.out)) throw new ExecRefusal('CODE_SHIP_FAILED', `the code could not be sent: ${short(sent.out, 200)}`, {}, 502);
       }
     } finally {
       await handle.close();
@@ -620,7 +684,7 @@ printf '\\n__EXIT=%s\\n' "$E"
       ...(launch?.plan && exit !== 0 && /Unable to allocate|Requested nodes are busy|allocation.*(?:revoked|cancel)/i.test(output) ? { note: 'no free place within two minutes: hand it in as a job, which waits its turn' } : {}),
       output: clean(tail(output)),
       log: `${run}/logs/exec.log`,
-      ...(codeInfo ? { code: { source: codeInfo.source, commit: codeInfo.commit, dir: codeInfo.dir, checkout: codeInfo.checkout }, recorded } : {}),
+      ...(codeInfo ? { code: { source: codeInfo.source, commit: codeInfo.commit, dir: codeInfo.dir, checkout: codeInfo.checkout, ...(codeInfo.brought ? { brought: codeInfo.brought } : {}) }, recorded } : {}),
     };
     if (results) {
       // Like a job: checked on Drive; what is large can be removed later (op clean).
@@ -675,7 +739,8 @@ printf '\\n__EXIT=%s\\n' "$E"
       const text = data.toString('base64');
       if (box.kind !== 'colab') {
         const marker = `AGORA_${randomBytes(6).toString('hex')}`;
-        const result = await box.sh(`set -e\nmkdir -p "$(dirname ${q(path)})"\nbase64 -d > ${q(path)} <<'${marker}'\n${text}\n${marker}\nsha256sum ${q(path)} | cut -c1-64\n`, { timeoutMs: 10 * 60_000 });
+        // On the supercomputer the data node writes and checks it: the login node is for light work.
+        const result = await (box.mover ?? box.heavy ?? box.sh)(`set -e\nmkdir -p "$(dirname ${q(path)})"\nbase64 -d > ${q(path)} <<'${marker}'\n${text}\n${marker}\nsha256sum ${q(path)} | cut -c1-64\n`, { timeoutMs: 10 * 60_000 });
         if (result.code !== 0) throw new ExecRefusal('UPLOAD_FAILED', short(result.out, 300), {}, 502);
         placed.push({ path, bytes: data.length, sha256: result.out.trim().split('\n').pop(), local });
       } else {
@@ -704,17 +769,19 @@ printf '\\n__EXIT=%s\\n' "$E"
     if (!existsSync(dirname(to))) throw new ExecRefusal('INVALID_ARGUMENT', `the folder ${dirname(to)} does not exist here`);
     if (existsSync(to) && args.overwrite !== true) throw new ExecRefusal('EXISTS', `${to} exists: pass overwrite true to replace it`, {}, 409);
     // Its size first: a file that is too large is not read through for nothing.
-    const info = await box.sh(`[ -f ${q(from)} ] && stat -L -c %s ${q(from)}`, { timeoutMs: 180_000, retry: true });
+    // On the supercomputer read and checked on the data node: the login node is for light work.
+    const near = box.mover ?? box.heavy ?? box.sh;
+    const info = await near(`[ -f ${q(from)} ] && stat -L -c %s ${q(from)}`, { timeoutMs: 180_000, retry: true });
     const size = Number(info.out.trim().split('\n').at(-1) || NaN);
     if (info.code !== 0 || !Number.isFinite(size)) throw new ExecRefusal('NOT_FOUND', `${from} is not a file there`, {}, 404);
     if (size > box.limit) throw new ExecRefusal('TOO_LARGE', `${from} is ${Math.round(size / 1048576)} MB: put it on Drive instead`);
     if (args.yes !== true) return { preview: { target, op: 'download', from, to, bytes: size } };
-    const hashed = await box.sh(`sha256sum ${q(from)} | cut -c1-64`, { timeoutMs: 180_000, retry: true });
+    const hashed = await near(`sha256sum ${q(from)} | cut -c1-64`, { timeoutMs: 180_000, retry: true });
     const remoteSha = hashed.out.trim().split('\n').at(-1);
     const parts = [];
     const step = box.kind !== 'colab' ? box.limit : 135_000;
     for (let index = 0; index * step < Math.max(size, 1); index += 1) {
-      const result = await box.sh(`dd if=${q(from)} bs=${step} skip=${index} count=1 2>/dev/null | base64 -w0; echo`, { timeoutMs: 10 * 60_000, retry: true });
+      const result = await near(`dd if=${q(from)} bs=${step} skip=${index} count=1 2>/dev/null | base64 -w0; echo`, { timeoutMs: 10 * 60_000, retry: true });
       if (result.code !== 0) throw new ExecRefusal('DOWNLOAD_FAILED', short(result.out, 300), {}, 502);
       parts.push(Buffer.from(result.out.trim().split('\n').pop(), 'base64'));
     }
@@ -760,6 +827,8 @@ printf '\\n__EXIT=%s\\n' "$E"
       owner: { session_id: who.session_id, label: who.label, window: who.window, conversation_id: who.conversation_id },
       next_at: Date.now() + pollMs,
       ...(planned ? { plan: planned.plan, at_most: planned.cost } : {}),
+      // Left to AGORA: the job may be moved to a queue with room when it waits.
+      ...(box.kind === 'hpc' && ['queue', 'partition', 'preset'].every((key) => args[key] === undefined) ? { free: true } : {}),
     };
     jobs.push(entry);
     save();
@@ -779,7 +848,7 @@ printf '\\n__EXIT=%s\\n' "$E"
         }
         const codeInfo = resolved ? await checkout(box, resolved, runId) : undefined;
         if (codeInfo) {
-          entry.code = { source: codeInfo.source, commit: codeInfo.commit, dir: codeInfo.dir, checkout: codeInfo.checkout };
+          entry.code = { source: codeInfo.source, commit: codeInfo.commit, dir: codeInfo.dir, checkout: codeInfo.checkout, ...(codeInfo.brought ? { brought: codeInfo.brought } : {}) };
           if (codeInfo.own_dir) entry.code_dir = codeInfo.dir;
           // Written down before it runs: a run that cannot be recorded does not start.
           entry.recorded = await record(who, { kind: 'run', source: codeInfo.source, commit: codeInfo.commit, scope: args.scope, run_id: runId, target, ...(results ? { receipt: `drive:${results}` } : {}) });
@@ -797,10 +866,7 @@ printf '\\n__EXIT=%s\\n' "$E"
           env: { ...box.env, ...(hooks ? { DRIVE_DIR: hooks.path } : {}), RUN_ID: runId, RUN_DIR: run, ...(resultsDir ? { RESULTS_DIR: resultsDir } : box.kind === 'hpc' ? { RESULTS_DIR: `${run}/results` } : {}), ...(codeInfo ? { CODE_DIR: codeInfo.dir, CODE_COMMIT: codeInfo.commit } : {}) },
         });
         if (box.submit) {
-          const handed = await box.submit(entry, { command: args.command, runner, driveMode: args.drive });
-          entry.slurm_id = handed.job_id;
-          entry.phase = 'pending';
-          entry.next_at = Date.now() + Math.min(pollMs, 20_000);
+          await handIn(box, entry, { command: args.command, runner, driveMode: args.drive });
           return;
         }
         // Written down before it is started: a service that stops now asks for it when it is back.
@@ -940,8 +1006,10 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
       let pairs = [];
       try {
         const doc = JSON.parse(view.receipt);
-        const files = doc.files ?? doc;
-        pairs = Array.isArray(files) ? files.map((file) => [file?.path ?? file?.file, file?.sha256]) : Object.entries(files);
+        // The list of files under one of the names receipts use, else the receipt itself: a list of
+        // {path|file|name, sha256}, or a map of path to sha256.
+        const files = ['files', 'artifacts', 'outputs', 'results'].map((key) => doc?.[key]).find((one) => one !== null && typeof one === 'object') ?? doc;
+        pairs = Array.isArray(files) ? files.map((file) => [file?.path ?? file?.file ?? file?.name ?? file?.relative_path, file?.sha256]) : Object.entries(files);
       } catch {
         pairs = undefined;
       }
@@ -998,7 +1066,7 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     const large = [];
     const small = [];
     for (const path of [entry.run_dir, entry.code_dir].filter(Boolean)) {
-      const sized = await (box.heavy ?? box.sh)(`[ -d ${q(path)} ] && du -sk ${q(path)} 2>/dev/null | cut -f1`, { timeoutMs: 10 * 60_000, retry: true });
+      const sized = await (box.mover ?? box.heavy ?? box.sh)(`[ -d ${q(path)} ] && du -sk ${q(path)} 2>/dev/null | cut -f1`, { timeoutMs: 10 * 60_000, retry: true });
       const size_gb = Math.round((Number(sized.out.trim().split('\n').pop()) / 1048576) * 100) / 100;
       if (sized.out.trim() !== '') (size_gb >= (entry.clean_over_gb ?? 1) ? large : small).push({ path, size_gb });
     }
@@ -1027,7 +1095,7 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     if (args.yes !== true) {
       // What is in there and not among the results has no other copy that AGORA knows of.
       const inside = entry.results_dir?.startsWith(`${entry.run_dir}/`) ? ` -not -path ${q(`${entry.results_dir}/*`)}` : '';
-      const found = await (box.heavy ?? box.sh)(`cd ${q(entry.run_dir)} && find ${q(entry.run_dir)} -type f -not -path '*/.agora/*' -not -path '*/logs/*'${inside} -printf '%s %P\\n' | sort -rn | awk '{ n += 1; s += $1 } n <= 8 { print } END { printf "TOTAL %d %.0f\\n", n, s }'`, { timeoutMs: 10 * 60_000, retry: true });
+      const found = await (box.mover ?? box.heavy ?? box.sh)(`cd ${q(entry.run_dir)} && find ${q(entry.run_dir)} -type f -not -path '*/.agora/*' -not -path '*/logs/*'${inside} -printf '%s %P\\n' | sort -rn | awk '{ n += 1; s += $1 } n <= 8 { print } END { printf "TOTAL %d %.0f\\n", n, s }'`, { timeoutMs: 10 * 60_000, retry: true });
       const [, files = '0', bytes = '0'] = /TOTAL (\d+) (\d+)/.exec(found.out) ?? [];
       const largest = found.out.split('\n').flatMap((line) => { const one = /^(\d+) (.+)$/.exec(line.trim()); return one ? [`${one[2]} (${Math.round(Number(one[1]) / 1048576)} MB)`] : []; });
       return { preview: {
@@ -1048,7 +1116,7 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
       const removed = [];
       const kept = [];
       for (const { path, size_gb } of large) {
-        const gone = await (box.heavy ?? box.sh)(`rm -rf ${q(path)} && echo REMOVED`, { timeoutMs: 20 * 60_000 });
+        const gone = await (box.mover ?? box.heavy ?? box.sh)(`rm -rf ${q(path)} && echo REMOVED`, { timeoutMs: 20 * 60_000 });
         if (!/REMOVED/.test(gone.out)) {
           kept.push(`${path} (${size_gb} GB, could not be removed)`);
           continue;
@@ -1084,6 +1152,28 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     return quick ? { run_id: entry.run_id, ...entry.cleanup } : { run_id: entry.run_id, note: 'being removed: AGORA writes when that is done' };
   }
 
+  // Waiting for room holds nobody up: after a while the job is moved where there is room, or the
+  // one who handed it in hears what to do meanwhile.
+  async function waited(box, entry) {
+    const waitMs = Number(env.ACM_HPC_WAIT_SEC ?? 600) * 1000;
+    if (Date.now() - Date.parse(entry.started_at) < waitMs || Date.now() < (entry.wait_look_at ?? 0)) return;
+    entry.wait_look_at = Date.now() + Math.max(waitMs / 2, 1000);
+    const said = await box.waiting(entry, { move: entry.free === true }).catch(() => undefined);
+    if (said === undefined) return;
+    if (said.plan) {
+      entry.plan = said.plan;
+      entry.moves = (entry.moves ?? 0) + 1;
+      delete entry.told_waiting;
+      save();
+      await tell(entry, said.text, `moved-${entry.moves}`);
+      return;
+    }
+    if (entry.told_waiting) return;
+    entry.told_waiting = true;
+    save();
+    await tell(entry, said.text, 'waiting');
+  }
+
   async function tell(entry, text, about = entry.state) {
     const owner = entry.owner;
     say(`[compute] ${text}`);
@@ -1099,6 +1189,34 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
 
   // One finishing per run, whether a poll or the round gets there first.
   const finishing = new Set();
+  /**
+   * Hands a job to Slurm. Where the account has as many jobs there as the platform takes, it waits
+   * here (phase "waiting to hand in") and is handed in by the follow-up once others have ended:
+   * work is not lost for the queue being full, and its session is told once.
+   */
+  const handInMs = () => Number(env.ACM_HPC_HAND_IN_SEC ?? 60) * 1000;
+  async function handIn(box, entry, given) {
+    try {
+      const handed = await box.submit(entry, given);
+      entry.slurm_id = handed.job_id;
+      entry.phase = 'pending';
+      entry.next_at = Date.now() + Math.min(pollMs, 20_000);
+      delete entry.hand_in;
+      return true;
+    } catch (error) {
+      if (error.code !== 'SUBMIT_FULL') throw error;
+      entry.hand_in = given;
+      entry.phase = 'waiting to hand in';
+      entry.next_at = Date.now() + handInMs();
+      if (entry.waiting_since === undefined) {
+        entry.waiting_since = new Date().toISOString();
+        await tell(entry, `${entry.name} (${entry.run_id}) on ${entry.target} waits here to be handed in: ${error.message}. AGORA hands it in as soon as jobs of the account end; stop withdraws it.`);
+      }
+      save();
+      return false;
+    }
+  }
+
   async function follow(entry) {
     if (finishing.has(entry.run_id) || entry.state !== 'running') return;
     const target = parseTarget(entry.target);
@@ -1112,6 +1230,16 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
       entry.state = 'lost';
       entry.ended_at = new Date().toISOString();
       await tell(entry, `${entry.name} (${entry.run_id}): ${target.name} is gone (${short(error.message, 120)}).`);
+      return;
+    }
+    if (entry.hand_in !== undefined) {
+      try {
+        await handIn(box, entry, entry.hand_in);
+      } catch (error) {
+        Object.assign(entry, { state: 'failed', phase: 'failed', ended_at: new Date().toISOString(), error: short(clean(`${error.code ?? 'FAILED'}: ${error.message}`), 300) });
+        delete entry.hand_in;
+        await tell(entry, `${entry.name} (${entry.run_id}) on ${entry.target} did not start: ${entry.error}`);
+      }
       return;
     }
     const seen = await look(box, entry);
@@ -1129,6 +1257,7 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     entry.phase = seen.cap ? 'push blocked: daily upload cap' : seen.phase;
     entry.log_tail = seen.log;
     if (target.kind === 'hpc') entry.next_at = Date.now() + Math.max(pollMs, HPC_POLL_MS * (pollMs < 1000 ? 0 : 1));
+    if (seen.phase === 'pending' && box.waiting) await waited(box, entry);
     if (!['ended', 'stopped', 'lost'].includes(seen.phase)) return;
     if (finishing.has(entry.run_id) || entry.state !== 'running') return;
     finishing.add(entry.run_id);
@@ -1198,11 +1327,81 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     if (entry.state !== 'running') return view(entry);
     if (entry.preparing) throw new ExecRefusal('PREPARING', `${entry.run_id} is still ${entry.phase}; stop it once poll shows it running`, {}, 409);
     if (args.yes !== true) return { preview: { run_id: entry.run_id, target: entry.target, note: 'stops the job; its log is still copied to Drive and its results checked' } };
+    // Not handed in yet: withdrawn here, nothing runs.
+    if (entry.hand_in !== undefined) {
+      Object.assign(entry, { state: 'stopped', phase: 'withdrawn', ended_at: new Date().toISOString() });
+      delete entry.hand_in;
+      save();
+      return view(entry);
+    }
     if (box.stop) await box.stop(entry, who.window ?? who.label);
     else await box.sh(`P=$(cat ${q(`${entry.run_dir}/.agora/pid`)} 2>/dev/null); [ -n "$P" ] && kill -TERM -- "-$P" 2>/dev/null; kill -TERM "$P" 2>/dev/null; echo SENT`, { timeoutMs: 60_000 });
     entry.next_at = Date.now() + 5000;
     save();
     return { ...view(entry), note: 'stopping: AGORA checks the results and writes to you once it has ended' };
+  }
+
+  // Several jobs in one call, on any queues and either platform: previewed together, handed in at
+  // once. Each is an ordinary job; what fails is said for it alone.
+  const MANY = 64;
+  const scopeOk = (scope) => scope === undefined || (typeof scope === 'string' && /^[A-Za-z0-9._-]{1,60}$/.test(scope));
+  const SCOPE_TEXT = 'scope is the project or paper id as a string (letters, digits, ".", "_", "-", at most 60); source, ref and commit are fields of args beside it';
+  async function manyJobs(rawTarget, given, who) {
+    const { jobs: list, ...shared } = given;
+    if (!Array.isArray(list) || list.length === 0 || list.length > MANY) {
+      throw new ExecRefusal('INVALID_ARGUMENT', `jobs is a list of 1 to ${MANY} jobs, each with the fields of one job (and target? to put it elsewhere); the other fields of args are shared`);
+    }
+    const kind = parseTarget(rawTarget).kind;
+    const items = list.map((own, index) => {
+      if (own === null || typeof own !== 'object' || Array.isArray(own)) return { refused: { name: `#${index + 1}`, error: { code: 'INVALID_ARGUMENT', message: 'a job is an object with the fields of one job' } } };
+      const name = own.name ?? (shared.name ? `${shared.name}-${index + 1}` : undefined);
+      const results = own.results ?? (shared.results && typeof name === 'string' ? `${String(shared.results).replace(/\/+$/, '')}/${name}` : undefined);
+      const { target: where, ...rest } = own;
+      const args = { ...shared, ...rest, ...(name !== undefined ? { name } : {}), ...(results !== undefined ? { results } : {}), yes: given.yes === true };
+      return { where: where ?? rawTarget, args };
+    });
+    // What can be told of each alone is told for it alone; the others go on.
+    const named = (one) => one.args?.name;
+    const count = (key) => items.reduce((all, one) => (one.args && key(one) !== undefined ? all.set(key(one), (all.get(key(one)) ?? 0) + 1) : all), new Map());
+    const names = count(named);
+    const folders = count((one) => (one.args.results === undefined ? undefined : String(one.args.results).replace(/\/+$/, '')));
+    for (const one of items) {
+      if (one.refused) continue;
+      const why = typeof one.args.name !== 'string' || one.args.name.trim() === '' ? 'each job needs a name (its own, or a shared name that gets -1, -2, ...)'
+        : names.get(one.args.name) > 1 ? `the name ${one.args.name} is given to more than one job`
+          : one.args.results !== undefined && folders.get(String(one.args.results).replace(/\/+$/, '')) > 1 ? `results ${one.args.results} is the folder of more than one job`
+            : !scopeOk(one.args.scope) ? SCOPE_TEXT : undefined;
+      if (why) one.refused = { name: typeof one.args.name === 'string' ? one.args.name : '(no name)', error: { code: 'INVALID_ARGUMENT', message: why } };
+    }
+    // A few at a time: each is a look at the platform's login.
+    const answers = items.map((one) => one.refused);
+    let next = 0;
+    const worker = async () => {
+      while (next < items.length) {
+        const index = next;
+        next += 1;
+        if (answers[index]) continue;
+        const { where, args } = items[index];
+        try {
+          const place = parseTarget(where);
+          if (place.kind !== kind) throw new ExecRefusal('INVALID_ARGUMENT', `${where}: the jobs of one call go to one kind of machine (${kind})`);
+          // The account of the job itself, else the shared one, unless its target names one.
+          if (place.kind === 'colab' && args.account !== undefined) place.account = String(args.account);
+          if (place.kind === 'hpc' && args.account !== undefined && !place.name.includes('@')) place.name += `@${args.account}`;
+          const box = await machine(await anywhere(place, args), who);
+          answers[index] = await job(box, args, who, `${place.kind}:${box.name}`);
+        } catch (error) {
+          answers[index] = { name: args.name, error: { code: error.code ?? 'EXEC_FAILED', message: short(clean(error.message), 300) } };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, items.length) }, worker));
+    const failed = answers.filter((one) => one.error).length;
+    if (given.yes !== true) {
+      return { preview: { jobs: answers.map((one, index) => (one.error ? one : { name: items[index].args.name, ...one.preview })), refused: failed, note: failed ? 'those refused would not be handed in; the others would' : 'yes hands them all in at once' } };
+    }
+    const pick = (one) => Object.fromEntries(['run_id', 'target', 'state', 'phase', 'job_id', 'asked', 'commit', 'code', 'recorded'].filter((key) => one[key] !== undefined).map((key) => [key, one[key]]));
+    return { jobs: answers.map((one, index) => (one.error ? one : { name: items[index].args.name, ...pick(one) })), started: answers.length - failed, refused: failed, note: 'each is followed and you are told as each ends; phase "preparing code" goes on to Slurm by itself; poll {run_id} shows one' };
   }
 
   // ---- the gateway entry --------------------------------------------------------------------
@@ -1219,8 +1418,8 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
       return { status: error.status ?? 400, ok: false, error: { code: error.code, message: error.message, details: {} } };
     }
     const given = args.args !== null && typeof args.args === 'object' && !Array.isArray(args.args) ? args.args : {};
-    if (given.scope !== undefined && !/^[A-Za-z0-9._-]{1,60}$/.test(String(given.scope))) {
-      return { status: 400, ok: false, error: { code: 'INVALID_ARGUMENT', message: 'scope is the project or paper id: letters, digits, ".", "_", "-", at most 60', details: {} } };
+    if (!scopeOk(given.scope)) {
+      return { status: 400, ok: false, error: { code: 'INVALID_ARGUMENT', message: 'scope is the project or paper id as a string (letters, digits, ".", "_", "-", at most 60); source, ref and commit are fields of args beside it', details: {} } };
     }
     if (target.kind === 'colab' && given.account !== undefined) target.account = String(given.account);
     if (target.kind === 'hpc' && given.account !== undefined && !target.name.includes('@')) target.name += `@${given.account}`;
@@ -1231,15 +1430,18 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     try {
       // A run is asked about and stopped where it is, whichever account is the default by now.
       const run = target.kind === 'hpc' && ['poll', 'stop', 'clean'].includes(args.op) ? jobs.find((one) => one.run_id === given.run_id && one.target.startsWith('hpc:')) : undefined;
-      const box = await machine(run ? parseTarget(run.target) : target, who.result);
+      if (target.kind === 'hpc' && /^any(@|$)/.test(target.name) && !['job', 'poll', 'stop', 'clean'].includes(args.op)) throw new ExecRefusal('INVALID_ARGUMENT', 'hpc:any is for op job: give hpc:pi or hpc:siyuan here');
+      const anyHpc = args.op === 'job' && given.jobs === undefined && target.kind === 'hpc' && /^any(@|$)/.test(target.name);
+      const box = await machine(run ? parseTarget(run.target) : anyHpc ? await anywhere(target, given) : target, who.result);
       const name = `${target.kind}:${box.name}`;
       const result = args.op === 'exec' ? await exec(box, given, who.result, name)
         : args.op === 'upload' ? await upload(box, given, name)
           : args.op === 'download' ? await download(box, given, name)
-            : args.op === 'job' ? await job(box, given, who.result, name)
+            : args.op === 'job' ? (given.jobs !== undefined ? await manyJobs(String(args.target).trim(), given, who.result) : await job(box, given, who.result, name))
               : args.op === 'poll' ? await poll(box, given, who.result)
               : args.op === 'clean' ? await cleanRun(box, given, who.result, name)
                 : await stopJob(box, given, who.result);
+      if (anyHpc && result?.preview) result.preview.chosen = `${name}: where it starts soonest on the strongest machine; files under ~/agora of the other platform are not there (code by scope and Drive are)`;
       return { status: 200, ok: true, result };
     } catch (error) {
       if (error instanceof ExecRefusal || (typeof error.code === 'string' && typeof error.status === 'number')) {

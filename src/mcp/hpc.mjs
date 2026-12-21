@@ -30,9 +30,10 @@ import { passwordDesk, passwordKeeper } from './hpc-secrets.mjs';
 import { portalPrice, portalReader } from './hpc-portal.mjs';
 import { shellPool, ShellError } from './hpc-shell.mjs';
 import { pickFile } from './pick-file.mjs';
-import { arrayHoursLeft, choicesFor, CLUSTERS, homeOfQueue, PlanError, PRESETS, judgeState, parseAssoc, parseQuota, parseSacct, parseSinfo, parseSqueue, parseWaiting, isLive, planHours, planJob, planMb, planTotals, presetsFor, roomNow, round, sizeAdvice, slurmAt, slurmGb, slurmHours, slurmOptions, slurmTime, usageBetween, yuanPerHour } from './hpc-plan.mjs';
+import { arrayHoursLeft, choicesFor, CLUSTERS, homeOfQueue, PlanError, PRESETS, judgeState, parseAssoc, parseQuota, parseSacct, parseSinfo, parseSqueue, parseWaiting, isLive, placeJob, planHours, planJob, planMb, planTotals, presetsFor, roomNow, roomOn, round, sizeAdvice, slurmAt, slurmGb, slurmHours, slurmOptions, slurmTime, usageBetween, yuanPerHour } from './hpc-plan.mjs';
 import { PIPE_CLIENT, tabbyLink } from './hpc-tabby.mjs';
 import { proxyFor } from './wake.mjs';
+import { driveUsable } from './thunder-setup.mjs';
 
 export const HPC_TOOLS = new Set(['hpc_call']);
 const OPS = ['status', 'usage', 'jobs', 'job', 'set', 'cancel', 'files', 'drive', 'login'];
@@ -40,6 +41,51 @@ const FILE_ACTIONS = ['list', 'read', 'size', 'mkdir', 'move', 'copy', 'delete']
 const DRIVE_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'hpc', 'drive.sh');
 const FOLDER = 'agora';
 const MOVE_BYTES = 32 * 1024 * 1024;
+// What runs on a login node goes last for CPU and disk; the budget is counted over this window.
+// And a hard cap, no process taking more than 2 CPU minutes: not where a job is handed in, for Slurm
+// gives a job the limits of the shell that handed it in (a job would end after 2 CPU minutes).
+const LOWEST = (script) => `renice -n 19 -p $$ >/dev/null 2>&1; ionice -c3 -p $$ >/dev/null 2>&1${/\b(sbatch|srun|salloc)\b/.test(script) ? '' : '; ulimit -t 120 2>/dev/null'}`;
+const LOGIN_WINDOW_MS = 10 * 60_000;
+// Where a command without resources runs. The platform locks an account whose processes take too
+// much on a login node (such as scientific computing or large-file checksums), so only what is known to be light stays
+// there: looks, Slurm's own commands, small file changes. Computing goes to a compute node; copying,
+// packing, checksums, git and whatever is not known to the data node, which is there to move data.
+const LIGHT = new Set(['ls', 'cat', 'head', 'tail', 'less', 'more', 'pwd', 'echo', 'printf', 'whoami', 'id', 'groups', 'hostname', 'date', 'uptime', 'uname', 'nproc', 'free', 'ps', 'kill', 'pkill',
+  'squeue', 'sacct', 'sinfo', 'scontrol', 'scancel', 'sshare', 'sprio', 'seff', 'sstat', 'jobinfo', 'quota', 'df', 'stat', 'file', 'wc', 'mkdir', 'rmdir', 'mv', 'ln', 'touch', 'chmod',
+  'readlink', 'realpath', 'basename', 'dirname', 'which', 'type', 'command', 'env', 'printenv', 'export', 'cd', 'test', '[', '[[', 'true', 'false', ':', 'exit', 'set', 'unset', 'module',
+  'ml', 'sleep', 'grep', 'egrep', 'fgrep', 'cut', 'tr', 'sort', 'uniq', 'sed', 'awk', 'column', 'jq', 'tee', 'ulimit', 'umask', 'locale', 'history', 'rm', 'git']);
+const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', '{', '}', '!', 'time', 'nice', 'nohup']);
+const COMPUTE = /^(python[\d.]*|Rscript|R|julia|matlab|octave|mpirun|mpiexec|java|perl|ruby|node|cmake|make|ninja|g?cc|g\+\+|clang|gfortran|nvcc|cargo|rustc)$/;
+// Git that only reads a few small files: the rest (status, fetch, checkout...) walks or packs the tree.
+const GIT_LIGHT = /^git(\s+-C\s+\S+)?\s+(rev-parse|branch|remote|config|describe|--version|version|show-ref|log(?!.*\s(-p|--patch|--stat)\b))\b/;
+export function placeFor(command) {
+  let where = 'login';
+  // Quoted text is an argument, not a command: unless it runs one itself ($(...) or `...`).
+  const plain = String(command).replace(/'[^']*'/g, 'Q').replace(/"((?:\\.|[^"\\])*)"/g, (whole, inner) => (/\$\(|`/.test(inner) ? whole : 'Q'))
+    // Redirections are not commands: 2>&1, >&2, &>file, <<< word.
+    .replace(/\d*>&\d*-?|&>>?|<<<\s*\S+/g, ' ');
+  for (const raw of plain.split(/\n|;|&&|\|\||[|&()`]|\$\(/)) {
+    const words = raw.trim().split(/\s+/).filter(Boolean);
+    while (words.length > 0 && (KEYWORDS.has(words[0]) || /^[A-Za-z_]\w*=/.test(words[0]) || /^-n$|^\d+$/.test(words[0]))) words.shift();
+    if (words.length === 0 || ['for', 'case', 'esac', 'in', ';;'].includes(words[0]) || words[0].startsWith('#')) continue;
+    const name = words[0].replace(/^.*\//, '');
+    const line = words.join(' ');
+    if (COMPUTE.test(name)) {
+      // python -c of a line or two reads files; a program or a build computes.
+      if (/^python[\d.]*$/.test(name) && (/\s(-c|--version|-V)\b/.test(line) || /\s-m\s+pip\b/.test(line)) && !/\s-m\s+(?!pip\b)/.test(line)) where = 'data';
+      else return 'compute';
+      continue;
+    }
+    const light = LIGHT.has(name) && !words[0].includes('/')
+      && !(name === 'git' && !GIT_LIGHT.test(line))
+      && !(['rm', 'grep', 'egrep', 'fgrep'].includes(name) && /\s(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/.test(line))
+      && !(name === 'ls' && /\s-[a-zA-Z]*R/.test(line))
+      && !(name === 'sed' && /\s-i/.test(line))
+      && !(name === 'kill' || name === 'pkill' ? /\s-9\s+-1\b/.test(line) : false);
+    if (!light) where = 'data';
+  }
+  return where;
+}
 // What the Drive credential is called there: no copy to Drive takes a file of that name along.
 const SECRET = 'rclone.agora-secret';
 const MAX_ROWS = 20_000;
@@ -69,6 +115,9 @@ const DEFAULTS = {
   // How often what is shown is read anew by itself, over connections that are open: never a new
   // login for it. 0: only while the console is in view or a job of AGORA's runs.
   refresh_minutes: 10,
+  // CPU seconds AGORA's commands may take on a login node in 10 minutes, per account; past it they
+  // go to the data node. The platform locks an account whose processes there take too much.
+  login_cpu_budget: 60,
   // Drive through the platform's proxy that opens the encryption: the operator's choice alone.
   drive_opened: false,
   // Sizes the operator added or changed, by cluster and name; the built-in ones are PRESETS.
@@ -440,6 +489,29 @@ export function startHpc({
    * Tabby that node is a login of its own: without one, `data: true` makes do with the login node
    * (sizes, deleting), while 'only' (copies, downloads) does not, for the platform forbids it there.
    */
+  /**
+   * CPU that AGORA's commands took on each login node, over the last LOGIN_WINDOW_MS. Past the budget
+   * a command given to the login node goes to the data node instead (see launch).
+   */
+  const loginUse = new Map();
+  const loginBudget = () => {
+    const given = Number(env.ACM_HPC_LOGIN_CPU ?? config.login_cpu_budget ?? 60);
+    return Number.isFinite(given) && given > 0 ? given : 60;
+  };
+  function spent(place, cpu, script) {
+    if (!(cpu > 0)) return;
+    const key = place;
+    const list = (loginUse.get(key) ?? []).filter(([at]) => Date.now() - at < LOGIN_WINDOW_MS);
+    list.push([Date.now(), cpu]);
+    loginUse.set(key, list);
+    if (cpu >= 5) say(`login node ${site(place).login}: a command took ${cpu} s of CPU: ${short(script.split('\n').find((one) => one.trim() !== '' && !one.startsWith('#')) ?? '', 160)}`);
+  }
+  function loginSpent(place) {
+    const list = (loginUse.get(place) ?? []).filter(([at]) => Date.now() - at < LOGIN_WINDOW_MS);
+    return Math.round(list.reduce((sum, [, cpu]) => sum + cpu, 0) * 10) / 10;
+  }
+  const loginFull = (place) => loginSpent(place) >= loginBudget();
+
   async function sh(place, script, { data = false, timeoutMs = 120_000, retry = false, asked = false } = {}) {
     ensurePlace(place);
     const account = accountOf(place);
@@ -474,7 +546,10 @@ export function startHpc({
     const host = data ? site(place).data : site(place).login;
     const line = `${place}|${host}`;
     try {
-      const result = await pool.run(line, script, { timeoutMs, retry });
+      // On a login node AGORA's own work goes last and is counted: the platform locks an account
+      // whose processes there take too much CPU (git, checksums, unpacking).
+      const result = await pool.run(line, data ? script : `${LOWEST(script)}\n${script}`, { timeoutMs, retry });
+      if (!data) spent(place, result.cpu, script);
       // Another connection, opened before a refusal, does not undo it: only a check or a new key does.
       const now = of(place).login;
       if (now.state !== 'ok' && (asked || !HOLDS.has(now.state) || now.key !== key)) {
@@ -541,14 +616,15 @@ sshare -n -P -U -l 2>/dev/null | head -5`;
     const now = Date.now();
     const slow = all || asked || !(now - Date.parse(of(cluster).seen?.slow_at ?? 0) < SLOW_MS);
     const since = Math.min(monthStart(now), now - 24 * 3600_000, Date.parse(balanceOf(cluster)?.at ?? iso(now)));
-    const gpuQueues = Object.entries(site(cluster).queues).filter(([, spec]) => spec.gpus > 0).map(([name]) => name).join(',');
+    // What each node of its own queues has free: some kilobytes, the room a job finds at once.
+    const ownQueues = Object.entries(site(cluster).queues).filter(([, spec]) => !spec.arm).map(([name]) => name).join(',');
     const mine = Object.entries(ledger).filter(([key, job]) => key.startsWith(`${cluster}:`) && !job.ended_at && job.job_id !== undefined).map(([, job]) => job.job_id);
     const result = await sh(cluster, `export SLURM_TIME_FORMAT=%s
 echo "HOME=$(cd && pwd -P)"
 echo ---SINFO---
 sinfo -h -o '%P|%a|%l|%D|%T|%c|%m|%G|%C'; echo "SINFO_EXIT=$?"
-echo ---GPU---
-sinfo -h -N -p ${gpuQueues} -O 'Partition:40,Gres:60,GresUsed:60,StateCompact:20' 2>/dev/null
+echo ---NODES---
+sinfo -h -N -p ${ownQueues} -O 'Partition:30,CPUsState:30,Memory:14,AllocMem:14,Gres:60,GresUsed:70,StateCompact:16' 2>/dev/null | awk '{ split($2, c, "/"); if (c[2] > 0 || $5 ~ /gpu/) print $1, c[2], $3 - $4, $5, $6, $7 }'
 echo ---QUEUE---
 squeue -h -u "$(id -un)" -o '%i|%P|%T|%C|%m|%b|%M|%l|%V|%S|%D|%r|%j'; echo "SQUEUE_EXIT=$?"
 echo ---ACCT---
@@ -586,7 +662,7 @@ echo
       assoc: assoc ?? previous?.assoc,
       waiting: parseWaiting(section(out, 'WAITING')),
       home: /^HOME=(\/\S*)$/m.exec(out)?.[1] ?? previous?.home,
-      queues: /SINFO_EXIT=0/.test(out) ? parseSinfo(section(out, 'SINFO'), section(out, 'GPU')) : previous?.queues ?? {},
+      queues: /SINFO_EXIT=0/.test(out) ? parseSinfo(section(out, 'SINFO'), section(out, 'NODES')) : previous?.queues ?? {},
       jobs: squeueOk ? parseSqueue(section(out, 'QUEUE')).map((job) => ({ ...job, ...(use[job.id] !== undefined ? { mem_used_gb: use[job.id] } : {}) })) : previous?.jobs ?? [],
       // A month of jobs; kept from the last look when accounting did not answer this time.
       accounting: sacctOk ? { at: iso(now), since: iso(since), rows: parseSacct(section(out, 'ACCT')).map((row) => ({ ...row, cluster: clusterOf(cluster) })), ...(section(out, 'ACCT').split('\n').length >= MAX_ROWS ? { cut: true } : {}) } : previous?.accounting,
@@ -873,6 +949,11 @@ ${logs}`;
   async function submit({ cluster, plan, runId, name, runDir, command, runner, driveMount, owner }) {
     ensurePlace(cluster);
     ensureRoom(plan);
+    // The platform takes so many jobs of an account at a time, each part of an array counted
+    // ("AssocMaxSubmitJobLimit"): a job that would pass it waits here (SUBMIT_FULL) for others to end.
+    const maxSubmit = of(cluster).seen?.assoc?.max_submit ?? null;
+    const need = plan.array?.count ?? 1;
+    if (maxSubmit !== null && need > maxSubmit) throw new Refusal('TOO_MANY', `an array of ${need} parts: the platform takes ${maxSubmit} jobs of this account at a time, each part counted: split it`, { max_submit: maxSubmit }, 409);
     const entry = { cluster, name, run_id: runId, run_dir: runDir, plan, owner, submitted_at: iso() };
     const holding = `${cluster}:${runId}`;
     ledger[holding] = entry;
@@ -911,6 +992,7 @@ printf '%s' ${q(b64(command))} | base64 -d > "$A/command.sh"
 printf '%s' ${q(b64(runner))} | base64 -d > "$A/job.sh"
 printf '%s' ${q(b64(batch))} | base64 -d > "$A/batch.slurm"
 ${driveMount ?? ':'}
+${maxSubmit === null ? '' : `N=$(squeue -h -r -u "$USER" -o %i 2>/dev/null | wc -l); [ $((N + ${need})) -le ${maxSubmit} ] || { echo "SUBMIT_FULL $N"; exit 1; }`}
 touch "$A/handing"; cd ${q(runDir)} && OUT=$(sbatch --parsable "$A/batch.slurm" 2>&1); E=$?
 ID=$(printf '%s\\n' "$OUT" | sed -n 's/^\\([0-9][0-9]*\\)\\(;.*\\)\\{0,1\\}$/\\1/p' | tail -1)
 # An answer that did not come in time says nothing about the job.
@@ -919,6 +1001,10 @@ ID=$(printf '%s\\n' "$OUT" | sed -n 's/^\\([0-9][0-9]*\\)\\(;.*\\)\\{0,1\\}$/\\1
 printf '%s' "$ID" > "$A/job_id"; echo "JOB=$ID"
 `, { timeoutMs: 120_000, retry: true });
       const id = /^JOB=(\d+)$/m.exec(result.stdout)?.[1];
+      const full = /^SUBMIT_FULL (\d+)$/m.exec(result.stdout);
+      if (id === undefined && (full || /AssocMaxSubmitJobLimit|MaxSubmitJobs/.test(result.stdout))) {
+        throw new Refusal('SUBMIT_FULL', `the account has ${full ? full[1] : 'as many'} jobs in Slurm, which takes ${maxSubmit ?? 'no more'} at a time`, { queued: full ? Number(full[1]) : null, max_submit: maxSubmit, need }, 409);
+      }
       // Neither a number nor a refusal: Slurm may have taken it.
       if (id === undefined && !result.stdout.includes('SBATCH_FAILED')) throw new Refusal('HAND_IN_UNSURE', `the hand-in broke off (exit ${result.code}); if Slurm took the job, AGORA cancels it within minutes`, {}, 502);
       if (id === undefined) throw new Refusal('JOB_NOT_STARTED', short((result.stdout.split('SBATCH_FAILED ')[1] ?? `${result.stdout} ${result.stderr}`), 400), {}, 502);
@@ -1183,6 +1269,9 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
 
   // ---- rclone: Drive and the cluster's files ------------------------------------------------
 
+  // Set up, though this computer's own last look did not get through: the platforms reach Drive
+  // their own way, so a hiccup here stops nothing there. Only a missing or lapsed grant does.
+  const driveSet = driveUsable;
   async function rclone() {
     const value = await setup.state();
     const exe = value.tools?.rclone?.path ?? env.ACM_RCLONE;
@@ -1228,7 +1317,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
   /** The Drive remote AGORA has, as a way to be lent: settings and lines. */
   async function driveRemote() {
     const tool = await rclone();
-    if (tool.drive.state !== 'ok') throw new Refusal('SETUP_INCOMPLETE', 'Google Drive is not set up at the console', {}, 409);
+    if (!driveSet(tool.drive)) throw new Refusal('SETUP_INCOMPLETE', 'Google Drive is not set up at the console', {}, 409);
     const remote = tool.drive.remote ?? 'gdrive';
     const found = remoteLines(readFileSync(tool.conf, 'utf8'), remote);
     if (found === undefined) throw new Refusal('SETUP_INCOMPLETE', 'the Drive remote is missing in rclone.conf', {}, 409);
@@ -1290,7 +1379,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
    */
   async function relay(cluster, direction, there, drive, { on = () => undefined, adopt = () => undefined } = {}) {
     const tool = await rclone();
-    if (tool.drive.state !== 'ok') throw new Refusal('SETUP_INCOMPLETE', 'Google Drive is not set up at the console', {}, 409);
+    if (!driveSet(tool.drive)) throw new Refusal('SETUP_INCOMPLETE', 'Google Drive is not set up at the console', {}, 409);
     const sftp = await sftpRemote(cluster);
     const onDrive = `${tool.drive.remote ?? 'gdrive'}:${drive}`;
     const onCluster = `${sftp.remote}${there}`;
@@ -1378,7 +1467,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       } catch (error) {
         // The server waits for the operator. Text still passes the platform's own way, and small
         // results are mostly text; what is refused there is said as the server's hold.
-        if (error.code !== 'RELAY_HELD' || uploadRelay.always() || unreached(await reach(cluster))) throw error;
+        if (error.code !== 'RELAY_HELD' || unreached(await reach(cluster))) throw error;
         const own = await copyThere(cluster, direction, there, drive, options);
         if (own.code === 0 || options.wanted?.() === false || stopped) return own;
         await own.clear?.();
@@ -1462,12 +1551,18 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     if (await reach(cluster) !== 'opened') return 'all';
     const known = of(cluster).uploads;
     if (!fresh && known && Date.now() - Date.parse(known.at) < (known.state === 'unknown' ? 600_000 : 86400_000)) return known.state;
-    const given = await clusterDrive(cluster);
-    const conf = `${given.paths.work}/up-${randomBytes(4).toString('hex')}.agora-secret`;
-    const { stdout } = await runDrive(cluster, `uploads ${q(conf)} ${q(given.remote)}`, { before: placeRemote(given, conf), bin: given.paths.bin, data: 'only' });
-    of(cluster).uploads = { state: /UPLOADS=(ALL|TEXT)/.exec(stdout)?.[1]?.toLowerCase() ?? 'unknown', at: iso() };
+    of(cluster).uploads = { state: await probeUploads(cluster, 'only'), at: iso() };
     saveState();
     return of(cluster).uploads.state;
+  }
+  /** A file of 3 MB, not text, sent to Drive and taken away again: from the data node, or (data false) the login node. */
+  async function probeUploads(cluster, data, sizes = [], chunks = []) {
+    const given = await clusterDrive(cluster);
+    const conf = `${given.paths.work}/up-${randomBytes(4).toString('hex')}.agora-secret`;
+    const { stdout } = await runDrive(cluster, `uploads ${q(conf)} ${q(given.remote)}`, { before: `${placeRemote(given, conf)}\nexport AGORA_SIZES=${q(sizes.join(' '))} AGORA_CHUNKS=${q(chunks.join(' '))}`, bin: given.paths.bin, data });
+    const state_ = /UPLOADS=(ALL|TEXT)/.exec(stdout)?.[1]?.toLowerCase() ?? 'unknown';
+    if (sizes.length === 0) return state_;
+    return { state: state_, sizes: Object.fromEntries([...stdout.matchAll(/^(SIZE|CHUNK)_(\w+)=(.*)$/gm)].map(([, kind, size, said]) => [kind === 'CHUNK' ? `3000000 in ${size} pieces` : size, short(said.trim(), 200)])) };
   }
   let minted;
   /**
@@ -1781,7 +1876,12 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       const copies = [...transfers.values()].filter((one) => operator || one.owner?.session_id === who.session_id).slice(-5);
       return { ...(await driveOnNode(cluster, 'status', args, operator)), copies };
     }
-    if (!['mount', 'unmount'].includes(action)) throw new Refusal('INVALID_ARGUMENT', 'action is copy, status, stop, mount or unmount');
+    // Whether a file that is not text gets through to Drive from there, tried now.
+    if (action === 'uploads') {
+      const login = args.host === 'login';
+      return { cluster, host: login ? 'login' : 'data', reach: await reach(cluster), ...(await probeUploads(cluster, login ? false : 'only', [100000, 1000000], ['1M', '256k'])) };
+    }
+    if (!['mount', 'unmount'].includes(action)) throw new Refusal('INVALID_ARGUMENT', 'action is copy, status, stop, mount, unmount or uploads (host login or data)');
     if (args.yes !== true) {
       const spot = await mountSpot(cluster, args, operator);
       return { preview: { cluster, action, node: site(cluster).data, at: spot.at, ...(action === 'mount' ? { drive: `MyDrive/${spot.drive}`, read_only: spot.read_only } : {}), note: 'on the data node, kept until unmounted; a job mounts Drive itself with drive: "mount"' } };
@@ -1852,7 +1952,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     return {
       queue: name, node: `${spec.cores} cores, ${spec.per_core_gb} GB each${spec.gpus ? `, ${spec.gpus} x ${spec.gpu}` : ''}`, max_hours: round(live?.hours ?? spec.hours),
       ...(spec.test_only ? { test_only: true } : {}),
-      ...(live ? { idle_cores: live.idle_cpus, ...(live.idle_gpus !== undefined ? { idle_gpus: live.idle_gpus } : {}), ...(live.up ? {} : { down: true }) } : {}),
+      ...(live ? { idle_cores: live.idle_cpus, ...(live.idle_gpus !== undefined ? { idle_gpus: live.idle_gpus } : {}), ...(live.free !== undefined ? { idle_nodes: live.idle_nodes ?? 0, most_on_one_node: live.free[0]?.[0] ?? 0 } : {}), ...(live.up ? {} : { down: true }) } : {}),
     };
   });
   const usageView = (where) => {
@@ -1891,7 +1991,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
           accounts: where.filter((place) => clusterOf(place) === cluster).map((place) => {
             const seen = of(place).seen;
             const failed = looks[where.indexOf(place)];
-            return { target: `hpc:${place}`, ...(places(cluster).length > 1 && placeOf(cluster) === place ? { default: true } : {}), ...(failed.status === 'rejected' ? { problem: short(failed.reason.message, 240) } : {}), ...(seen ? { read_at: seen.at, home: `${seen.home}/${FOLDER}`, ...(seen.quota?.group ? { storage: storageLine(seen.quota) } : seen.storage_gb !== undefined ? { storage_gb: seen.storage_gb } : {}), ...(seen.assoc?.arrears ? { arrears: 'the platform has taken the compute nodes away, which means unpaid bills: no job will start; tell the operator' } : {}) } : {}), ...(of(place).reach ? { google_drive: of(place).reach.state } : {}) };
+            return { target: `hpc:${place}`, ...(places(cluster).length > 1 && placeOf(cluster) === place ? { default: true } : {}), ...(loginSpent(place) > 0 ? { login_cpu: `${loginSpent(place)} of ${loginBudget()} s in 10 min` } : {}), ...(failed.status === 'rejected' ? { problem: short(failed.reason.message, 240) } : {}), ...(seen ? { read_at: seen.at, home: `${seen.home}/${FOLDER}`, ...(seen.quota?.group ? { storage: storageLine(seen.quota) } : seen.storage_gb !== undefined ? { storage_gb: seen.storage_gb } : {}), ...(seen.assoc?.arrears ? { arrears: 'the platform has taken the compute nodes away, which means unpaid bills: no job will start; tell the operator' } : {}) } : {}), ...(of(place).reach ? { google_drive: of(place).reach.state } : {}) };
           }),
           queues: brief(queuesOf(cluster), cluster),
           presets: Object.fromEntries(presetList(cluster).map((one) => [one.name, presetLine(one)])),
@@ -1902,7 +2002,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       })),
       yours: list.filter((job) => job.session_id === who.session_id).slice(0, 20).map((job) => jobLine(job, who)),
       others: list.filter((job) => job.session_id !== who.session_id).length,
-      note: `compute_exec job hands work in (preset, or queue, cpus, gpus, mem_gb, hours, per node). ${config.prefer_best ? 'Cost is no criterion: ask for strong machines, whole nodes and several cards where the program can use them. A preview lists choices, the strongest first, with when Slurm would start each: take the strongest that starts in time' : 'Ask for what it needs, it is billed'}. Anything else the platform offers (module avail, conda, sacct, scontrol show) is a command: compute_exec exec.`,
+      note: `compute_exec job hands work in (preset, or queue, cpus, gpus, mem_gb, hours, per node). ${config.prefer_best ? 'Cost is no criterion: ask for strong machines, whole nodes and several cards where the program can use them. Without queue, AGORA takes the strongest queue with room on a node now (huge and 192c6t too), and target hpc:any the platform as well; the preview says whether it starts now. GPU queues take GPU jobs only' : 'Ask for what it needs, it is billed'}. Anything else the platform offers (module avail, conda, sacct, scontrol show) is a command: compute_exec exec.`,
     };
   }
   /** Every job of the accounts, now and back to some days ago. */
@@ -1998,6 +2098,14 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       throw asRefusal(error);
     }
   };
+  // The queue too, where the caller left it to AGORA: by the room on the nodes now.
+  const placed = (...given) => {
+    try {
+      return placeJob(...given);
+    } catch (error) {
+      throw asRefusal(error);
+    }
+  };
   const asRefusal = (error) => {
     if (error instanceof Refusal) return error;
     if (error.code === 'TABBY_NOT_FOUND') return new Refusal(error.code, error.message, {}, 409);
@@ -2069,7 +2177,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       tabby: lent,
       portal: { url: portal.url, ...portal.view() },
       keys_folder: keys.root,
-      settings: { relay_here: config.relay_here, prefer_best: config.prefer_best, upload_relay: uploadRelay.view(), drive_opened: config.drive_opened, drive_closing: !config.drive_opened && places().some((place) => of(place).lent !== undefined), refresh_minutes: config.refresh_minutes },
+      settings: { relay_here: config.relay_here, prefer_best: config.prefer_best, upload_relay: uploadRelay.view(), drive_opened: config.drive_opened, drive_closing: !config.drive_opened && places().some((place) => of(place).lent !== undefined), refresh_minutes: config.refresh_minutes, login_cpu_budget: loginBudget(), login_cpu_used: Math.max(0, ...places().map(loginSpent)) },
       drive: driveSetup.drive?.state ?? 'none',
       winfsp: winfsp(),
       recent,
@@ -2106,7 +2214,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       await look(place, { maxAgeMs: 0, asked: true }).catch(() => undefined);
       checking.delete(place);
       // The data node would be one more login to approve: left until it is needed.
-      if (accountOf(place)?.via !== 'password' && of(place).login.state === 'ok' && (await setup.state().catch(() => ({}))).drive?.state === 'ok') await reach(place, true).catch(() => undefined);
+      if (accountOf(place)?.via !== 'password' && of(place).login.state === 'ok' && driveUsable((await setup.state().catch(() => ({}))).drive)) await reach(place, true).catch(() => undefined);
     }
   }
   function changeSettings(body) {
@@ -2120,8 +2228,9 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     const known = (value, names, what) => {
       for (const key of Object.keys(value)) if (!names.includes(key)) throw new Refusal('INVALID_ARGUMENT', `unknown ${what} ${short(key, 40)}`);
     };
-    known(body, ['platforms', 'prices', 'relay_here', 'prefer_best', 'refresh_minutes', 'presets', 'drive_opened'], 'setting');
+    known(body, ['platforms', 'prices', 'relay_here', 'prefer_best', 'refresh_minutes', 'login_cpu_budget', 'presets', 'drive_opened'], 'setting');
     if (body.refresh_minutes !== undefined) next.refresh_minutes = number(body.refresh_minutes, 'refresh_minutes', [0, 1440]);
+    if (body.login_cpu_budget !== undefined) next.login_cpu_budget = number(body.login_cpu_budget, 'login_cpu_budget', [5, 600]);
     if (body.relay_here !== undefined) next.relay_here = body.relay_here === true;
     if (body.prefer_best !== undefined) next.prefer_best = body.prefer_best === true;
     if (body.drive_opened !== undefined) {
@@ -2412,6 +2521,32 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       clusters: Object.keys(CLUSTERS),
       /** The job of a run that was handed in, for a service that stopped before it could note it. */
       handed: (runId) => Object.values(ledger).find((job) => job.run_id === runId && job.job_id !== undefined)?.job_id,
+      /** For target hpc:any: the platform (and account) where the job starts now on the strongest machine. */
+      async pick(name, args = {}) {
+        const account = /@(.+)$/.exec(name)?.[1];
+        const options = Object.keys(CLUSTERS).flatMap((cluster) => {
+          const list = places(cluster);
+          const place = account === undefined ? list[0] : list.find((one) => one === `${cluster}@${account}`);
+          return place === undefined ? [] : [place];
+        });
+        if (options.length === 0) throw new Refusal('NO_PLATFORM', account === undefined ? 'no platform of the supercomputer is set up' : `no platform is set up for the account ${account}`, {}, 409);
+        const queue = args.queue ?? args.partition ?? (args.preset !== undefined ? Object.keys(CLUSTERS).map((cluster) => presetsFor(cluster, config.presets)[args.preset]?.queue).find(Boolean) : undefined);
+        if (queue !== undefined) return options.find((place) => clusterOf(place) === homeOfQueue(queue)) ?? options[0];
+        await Promise.all(options.map((place) => (of(place).seen !== undefined ? look(place).catch(() => undefined) : undefined)));
+        const sizeless = ['cpus', 'mem_gb', 'tasks', 'gpus'].every((key) => args[key] === undefined);
+        const scored = options.flatMap((place) => {
+          try {
+            const cluster = clusterOf(place);
+            const plan = placeJob(cluster, args, of(place).seen?.queues ?? {}, { defaultHours: config.platforms[cluster].default_hours, presets: config.presets, best: bestFor(place) });
+            const room = roomOn(plan, of(place).seen?.queues?.[plan.queue]) ?? 0;
+            return [{ place, now: room >= plan.nodes ? 1 : 0, cpus: plan.cpus, grade: CLUSTERS[cluster].queues[plan.queue]?.grade ?? 0, room }];
+          } catch {
+            return [];
+          }
+        });
+        scored.sort((a, b) => b.now - a.now || (sizeless ? b.cpus - a.cpus : 0) || b.grade - a.grade || b.room - a.room);
+        return scored[0]?.place ?? options[0];
+      },
       async box(name) {
         const cluster = placeOf(name);
         // The queues and the month's use as they are now; an older look does when this one fails.
@@ -2434,16 +2569,19 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
           heavy: shell(true),
           // For commands that move much data (downloads, tar, rsync): the platform's data node.
           mover: shell('only'),
+          // While the operator's server carries uploads, it brings the code as well: nothing of it passes this computer.
+          // While it is on, code never goes from this computer: an account it cannot use is refused.
+          shipCode: () => (uploadRelay.on() ? async (args) => { if (!relayFits(cluster)) throw relayUnfit(); return uploadRelay.code({ place: cluster, ...args }); } : undefined),
           ensureDrive: async () => {
             const value = await setup.state().catch(() => ({}));
-            if (value.drive?.state !== 'ok') return { state: 'none', why: 'Google Drive is not set up at the console' };
+            if (!driveSet(value.drive)) return { state: 'none', why: 'Google Drive is not set up at the console' };
             // Said before the job is handed in, not after hours of computing.
             const how = await reach(cluster);
             if (unreached(how) && !config.relay_here && !(uploadRelay.on() && relayFits(cluster))) return { state: 'none', why: `${noWay(how)}; without results the job can run and leave its files there` };
             return { state: 'cluster' };
           },
           plan: (args) => {
-            const plan = planned(clusterOf(cluster), args, of(cluster).seen?.queues, { defaultHours: Math.min(config.platforms[clusterOf(cluster)].default_hours, config.platforms[clusterOf(cluster)].limits.max_hours ?? Infinity), presets: config.presets, best: bestFor(cluster) });
+            const plan = placed(clusterOf(cluster), args, of(cluster).seen?.queues, { defaultHours: Math.min(config.platforms[clusterOf(cluster)].default_hours, config.platforms[clusterOf(cluster)].limits.max_hours ?? Infinity), presets: config.presets, best: bestFor(cluster) });
             const tight = roomNow(plan, { pi: queuesOf('pi'), siyuan: queuesOf('siyuan') });
             if (tight !== undefined) plan.notes.push(tight);
             if (of(cluster).seen?.assoc?.arrears) plan.notes.push('the platform has taken the compute nodes of this account away (unpaid bills): the job will not start');
@@ -2469,9 +2607,13 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
             };
             const told = read(own[0]);
             const starts = new Map([...here.map((one, index) => [one, read(own[index + 1]).at]), ...there.map((one, index) => [one, read(foreign[index]).at])]);
-            const others = choices.flatMap((one) => (starts.get(one) ? [{ target: `hpc:${one.cluster === clusterOf(cluster) ? cluster : placeOf(one.cluster)}`, queue: one.queue, size: `${one.gpus > 0 ? `${one.gpus} x ${one.gpu}, ` : ''}${one.cpus} cores`, starts_at: iso(starts.get(one)) }] : []));
+            // Free nodes say more than Slurm's guess, which counts every job queued before as if it ran its full time.
+            const room = (one) => roomOn(one, queuesOf(one.cluster)?.[one.queue]);
+            const now = (one) => room(one) >= one.nodes;
+            const nodesText = (count) => `${count} node${count === 1 ? '' : 's'}`;
+            const others = choices.flatMap((one) => (starts.get(one) || now(one) ? [{ target: `hpc:${one.cluster === clusterOf(cluster) ? cluster : placeOf(one.cluster)}`, queue: one.queue, size: `${one.gpus > 0 ? `${one.gpus} x ${one.gpu}, ` : ''}${one.cpus} cores`, ...(now(one) ? { starts: `now: room on ${nodesText(room(one))}` } : { starts_at: iso(starts.get(one)) }) }] : []));
             return {
-              ...(told.at !== null ? { slurm_would_start_at: iso(told.at) } : told.why ? { slurm_refuses: short(told.why, 240) } : {}),
+              ...(told.why && told.at === null ? { slurm_refuses: short(told.why, 240) } : now(plan) ? { starts: `now: room on ${nodesText(room(plan))}` } : told.at !== null ? { slurm_would_start_at: iso(told.at) } : {}),
               ...(others.length > 0 ? { choices: others } : {}),
             };
           },
@@ -2489,13 +2631,24 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
           },
           /** How a command that is waited for runs: briefly on the login node, or with resources on a compute node. */
           launch: (args, seconds) => {
-            if (args.host === 'data') return { where: `data node ${site(cluster).data}`, on: 'mover', seconds, before: ':', prefix: 'nice -n 10 ' };
+            // By hand it would pass the limits, the record and the follow-up by.
+            const byHand = /(^|[\s;&|(`$])(sbatch|salloc|srun)\s/.test(String(args.command));
+            const noResources = ['preset', 'queue', 'partition', 'cpus', 'gpus', 'mem_gb', 'nodes', 'tasks'].every((key) => args[key] === undefined);
+            if (byHand && (args.host === 'data' || noResources)) throw new Refusal('USE_JOB', 'work for compute nodes is handed in with op job (queue, cpus, gpus, mem_gb, hours, array, after, options): it is then counted, followed and its results kept', {}, 409);
+            if (args.host === 'data') return { where: `data node ${site(cluster).data}`, on: 'mover', seconds, before: 'ulimit -t 1800', prefix: 'nice -n 19 ionice -c3 ' };
             if (args.host !== undefined && args.host !== 'login') throw new Refusal('INVALID_ARGUMENT', 'host is login or data');
             if (['preset', 'queue', 'partition', 'cpus', 'gpus', 'mem_gb', 'nodes', 'tasks'].every((key) => args[key] === undefined)) {
-              // By hand it would pass the limits, the record and the follow-up by.
-              if (/(^|[\s;&|(`$])(sbatch|salloc|srun)\s/.test(String(args.command))) throw new Refusal('USE_JOB', 'work for compute nodes is handed in with op job (queue, cpus, gpus, mem_gb, hours, array, after, options): it is then counted, followed and its results kept', {}, 409);
-              // The platform ends heavy work on a login node and locks the account for it.
-              return { where: 'login node (light work only)', seconds: Math.min(seconds, 300), before: 'ulimit -t 60', prefix: 'nice -n 10 ' };
+              // Only what is known to be light runs on the login node (host login cannot change that), and only
+              // while AGORA's own share there lasts: the platform locks the account for more.
+              const kind = placeFor(args.command);
+              const full = kind === 'login' && loginFull(cluster);
+              if (kind === 'login' && !full) return { where: 'login node (light work only)', seconds: Math.min(seconds, 300), before: 'ulimit -t 30', prefix: 'nice -n 19 ' };
+              if (kind === 'compute' && args.host !== 'data') {
+                const plan = planned(clusterOf(cluster), { cpus: 1, hours: (seconds + 60) / 3600 }, of(cluster).seen?.queues, { presets: config.presets });
+                return { where: `compute node of ${plan.queue} (computing is not done on a login node)`, plan, seconds, wait: 120, before: `unset SSL_CERT_FILE; ` + Object.entries(proxies).map(([key, value]) => `export ${key}=${q(value)}`).join('; '), prefix: `srun --quiet --immediate=120 --job-name=agora-exec ${slurmOptions(plan).map(q).join(' ')} ` };
+              }
+              const why = full ? `the login node's share (${loginBudget()} CPU s in 10 min) is used up` : kind === 'compute' ? 'asked' : 'not light work for a login node';
+              return { where: `data node ${site(cluster).data} (${why})`, on: 'mover', seconds, before: 'ulimit -t 1800', prefix: 'nice -n 19 ionice -c3 ' };
             }
             if (args.array !== undefined || args.after !== undefined) throw new Refusal('INVALID_ARGUMENT', 'array and after need op job');
             const plan = planned(clusterOf(cluster), { ...args, hours: (seconds + 60) / 3600 }, of(cluster).seen?.queues, { presets: config.presets });
@@ -2549,6 +2702,48 @@ fi`,
             };
           },
           look: (entry) => lookRun({ cluster, job_id: entry.slurm_id, run_dir: entry.run_dir, plan: entry.plan }),
+          /**
+           * A job that has waited: moved to a queue of the same platform that has room for it now, as
+           * it is (only the queue changes), where the caller left the queue to AGORA; else what to do
+           * meanwhile, said once. Its files are on this platform, so it does not leave it.
+           */
+          waiting: async (entry, { move }) => {
+            const job = ledger[`${cluster}:${entry.slurm_id}`];
+            if (job === undefined || job.ended_at) return undefined;
+            await look(cluster, { maxAgeMs: 60_000 }).catch(() => undefined);
+            const here = clusterOf(cluster);
+            const live = { pi: queuesOf('pi'), siyuan: queuesOf('siyuan') };
+            const plan = job.plan;
+            const minutes = Math.max(1, Math.round((Date.now() - Date.parse(job.submitted_at)) / 60_000));
+            if (roomOn(plan, live[here]?.[plan.queue]) > 0) return undefined;
+            const same = (one) => slurmOptions(one).filter((option) => !option.startsWith('--partition=')).join(' ');
+            if (move && !plan.array) {
+              const grade = (queue) => CLUSTERS[here].queues[queue]?.grade ?? 0;
+              const fits = Object.keys(CLUSTERS[here].queues).filter((queue) => queue !== plan.queue).flatMap((queue) => {
+                try {
+                  const next = { ...plan, queue, notes: [] };
+                  // What the job would be asked as there: the same, but for the queue.
+                  const fresh = planJob(here, { queue, nodes: plan.nodes, tasks: plan.tasks, cpus: plan.cpus, gpus: plan.gpus, mem_gb: plan.mem_gb, hours: plan.hours }, live[here], { presets: config.presets });
+                  const room = roomOn(next, live[here]?.[queue]);
+                  return room > 0 && same(fresh) === same(plan) && !CLUSTERS[here].queues[queue].test_only ? [{ next, room }] : [];
+                } catch {
+                  return [];
+                }
+              }).sort((a, b) => grade(b.next.queue) - grade(a.next.queue) || b.room - a.room);
+              for (const { next } of fits) {
+                const { code } = await sh(cluster, `scontrol update JobId=${job.job_id} Partition=${next.queue} 2>&1`, { retry: true }).catch(() => ({ code: 1 }));
+                if (code !== 0) continue;
+                job.plan = { ...plan, queue: next.queue };
+                saveJobs();
+                outdated(cluster);
+                remember(`job ${cluster}:${job.job_id} moved ${plan.queue} -> ${next.queue} after ${minutes} min`, entry.owner?.window ?? entry.owner?.label ?? 'session');
+                return { plan: job.plan, text: `${entry.name} (${entry.run_id}) waited ${minutes} min on ${plan.queue}, where no node had room: moved to ${next.queue}, which has room for it now (same size).` };
+              }
+            }
+            const other = here === 'pi' ? 'siyuan' : 'pi';
+            const there = choicesFor(plan, live).filter((one) => one.cluster === other && roomOn({ ...plan, ...one.plan, queue: one.queue }, live[other]?.[one.queue]) > 0)[0];
+            return { text: `${entry.name} (${entry.run_id}) has waited ${minutes} min on ${here} ${plan.queue}: no node ${move ? 'of this platform ' : 'of that queue '}has room for it now. It stays queued${move ? ' and AGORA moves it when another queue here gets room' : ' (the queue was named)'}. Do not wait for it: go on with other work${there ? `, or stop it and run it on hpc:${other} (${there.queue} has room now)` : ''}, or on Thunder or Colab if the work cannot wait.` };
+          },
           stop: (entry, by) => cancel(ledger[`${cluster}:${entry.slurm_id}`] ?? { cluster, job_id: entry.slurm_id }, by),
           toDrive: async (from, drive, runId) => {
             // Counted among what needs the access lent there: it may take longer than that lasts.

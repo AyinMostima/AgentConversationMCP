@@ -41,6 +41,12 @@ def flag(name):
     return os.path.exists(os.path.join(ROOT, name))
 
 
+def submit_max():
+    # How many jobs of the account Slurm takes at a time (file submit_max), each part counted.
+    path = os.path.join(ROOT, 'submit_max')
+    return int(open(path).read().strip()) if os.path.exists(path) else 500
+
+
 # What Slurm does not show yet, and a queue that does not answer.
 if flag('late') and tool in ('squeue', 'sacct'):
     _jobs = jobs
@@ -61,8 +67,15 @@ elif tool == 'sbatch':
     if flag('full'):
         print('sbatch: error: Batch job submission failed: Requested node configuration is not available')
         sys.exit(1)
+    if sum(1 for j in jobs() if j['state'] in ('PENDING', 'RUNNING')) >= submit_max():
+        print('sbatch: error: AssocMaxSubmitJobLimit\nsbatch: error: Batch job submission failed: Job violates accounting/QOS policy (job submit limit, user\'s size and/or time limits)')
+        sys.exit(1)
     path = args[-1]
     asked = options(line[8:].strip() for line in open(path) if line.startswith('#SBATCH '))
+    # Two handed in at once wait for each other here, as Slurm gives each its own number.
+    import fcntl
+    lock = open(f'{STATE}/.sbatch.lock', 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
     i = str(1000 + len({j['id'].split('_')[0] for j in jobs()}))
     cpus = int(asked['nodes']) * int(asked['ntasks-per-node']) * int(asked['cpus-per-task'])
     gpus = int(asked['nodes']) * int(re.search(r'\d+$', asked.get('gres', '0'))[0])
@@ -139,12 +152,23 @@ elif tool == 'scontrol':
             sys.exit(1)
         job['mem'] = pairs.get('MinMemoryNode', job['mem'])
         job['limit'] = pairs.get('TimeLimit', job['limit'])
+        job['queue'] = pairs.get('Partition', job['queue'])
     else:
         job = load(args[1])
         job['held'] = args[0] == 'hold'
     save(job)
 elif tool == 'sinfo':
-    if '-N' in args:
+    if '-N' in args and any('CPUsState' in a for a in args):
+        # Partition CPUsState Memory AllocMem Gres GresUsed StateCompact, one line per node.
+        print('cpu*                30/10/0/40      190000   150000   (null)   gpu:0   mix')
+        print('cpu*                0/40/0/40       190000   0        (null)   gpu:0   idle')
+        print('huge                80/0/0/80       2900000  2900000  (null)   gpu:0   alloc' if flag('crowded') else 'huge                0/80/0/80       2900000  0        (null)   gpu:0   idle')
+        print('64c512g             0/64/0/64       512000   0        (null)   gpu:0   idle')
+        print('64c512g             40/24/0/64      512000   300000   (null)   gpu:0   mix')
+        print('dgx2                66/30/0/96      1540000  400000   gpu:tesla:16(S:0-1)   gpu:tesla:5(IDX:0-4)   mix')
+        print('dgx2                0/0/96/96       1540000  0        gpu:tesla:16   gpu:tesla:0(IDX:N/A)   drain*')
+        print('a100                64/0/0/64       512000   512000   gpu:NVlink_A100_40GB:4(S:0-1)   gpu:NVlink_A100_40GB:4(IDX:0-3)   alloc')
+    elif '-N' in args:
         print('dgx2 gpu:tesla:16(S:0-1) gpu:tesla:5(IDX:0-4) mix')
         print('dgx2 gpu:tesla:16 gpu:tesla:0(IDX:N/A) drain*')
         print('a100 gpu:NVlink_A100_40GB:4(S:0-1) gpu:NVlink_A100_40GB:4(IDX:0-3) alloc')
@@ -161,7 +185,7 @@ elif tool == 'sacctmgr':
     if what == 'DefaultAccount':
         print('acct-test')
     elif what.startswith('Account'):
-        print('acct-test|debug,normal|500|500|gres/gpu=8')
+        print(f'acct-test|debug,normal|500|{submit_max()}|gres/gpu=8')
     else:
         print('|node=0' if flag('arrears') else '|')
         print('tester|')

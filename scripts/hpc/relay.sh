@@ -5,6 +5,7 @@
 #   relay.sh check  [PING_URL]                         memory disk, rclone, the way to Google, the tunnel
 #   relay.sh probe  SAMPLE                             reads one file of the supercomputer, says how fast
 #   relay.sh upload FROM TO TRANSFERS CHUNK_MB COPY    FROM on the supercomputer, TO in Drive
+#   relay.sh code   URL COMMIT TO                      the commit's files as an archive, to TO on the supercomputer
 #
 # SAMPLE, FROM, TO and COPY (which copy it is: it runs once at a time) are in base64, so that no shell on the way has to understand them. Keys,
 # passwords and access come on standard input after this script, as lines "FILE <name> <base64>"
@@ -13,7 +14,7 @@
 # An account with a password is logged in once, by ssh; all of the run goes through that login.
 # Files pass as a stream: there is no cache and no copy on the disk.
 # Exit: 41 no memory disk, 44 no rclone, 45 no login at the supercomputer, 46 no way to Google, 47 not the lines expected,
-# 48 the same copy still runs here.
+# 48 the same copy still runs here, 49 no git.
 main() {
 set -u
 umask 077
@@ -65,7 +66,7 @@ begin() {
       '') ;;
       FILE)
         case "$NAME" in
-          hpc_key|hpc_cert.pub|hpc_pass|known_hosts|ssh.conf|rclone.conf) plain "$VALUE" > "$D/$NAME" || exit 47 ;;
+          hpc_key|hpc_cert.pub|hpc_pass|known_hosts|ssh.conf|rclone.conf|gh_token) plain "$VALUE" > "$D/$NAME" || exit 47 ;;
           *) echo RELAY=BAD_NAME; exit 47 ;;
         esac ;;
       *) echo RELAY=BAD_LINE; exit 47 ;;
@@ -164,6 +165,18 @@ get_rclone() {
   return $E
 }
 
+# git from the system's packages, as root or with sudo that asks nothing; nothing else is changed.
+get_git() {
+  command -v git >/dev/null 2>&1 && return 0
+  local S=""
+  if [ "$(id -u)" != 0 ]; then sudo -n true 2>/dev/null || return 1; S="sudo -n"; fi
+  if command -v apt-get >/dev/null 2>&1; then
+    $S env DEBIAN_FRONTEND=noninteractive apt-get -qq update && $S env DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends git
+  elif command -v dnf >/dev/null 2>&1; then $S dnf -q -y install git
+  elif command -v yum >/dev/null 2>&1; then $S yum -q -y install git
+  elif command -v apk >/dev/null 2>&1; then $S apk add -q git
+  else return 1; fi
+} >/dev/null 2>&1 </dev/null
 case "$ACTION" in
 check)
   shm || { echo SHM=NO; exit 41; }
@@ -172,6 +185,8 @@ check)
   new_enough || get_rclone || { echo RCLONE=NONE; exit 44; }
   hash -r
   echo "RCLONE_VER=$(rclone version 2>/dev/null | sed -n '1s/^rclone //p')"
+  get_git; hash -r
+  echo "GIT=$(git --version 2>/dev/null | sed -n '1s/^git version //p')"
   if [ -n "${1:-}" ]; then if pings "$1"; then echo TUNNEL=OK; else echo TUNNEL=NO; fi; fi
   # Google itself, not somebody who opens the encryption on the way.
   if curl -sv -o /dev/null --max-time 10 https://www.googleapis.com/generate_204 2>&1 | grep -qi 'issuer:.*Google Trust Services'; then echo GOOGLE=OK
@@ -201,6 +216,36 @@ upload)
   # Another login may have to be allowed by somebody: only when this one is gone.
   [ "$E" = 0 ] || [ ! -e "$D/ssh.conf" ] || ssh -F "$D/ssh.conf" -O check hpc >/dev/null 2>&1 </dev/null || echo HPC_LOGIN=LOST
   exit $E
+  ;;
+code)
+  # The commit is fetched here, in memory, with the access to GitHub for this one call; its files
+  # go to the supercomputer as an archive, which is checked there against the hash said here.
+  begin
+  watch
+  get_git; hash -r
+  command -v git >/dev/null 2>&1 || { echo GIT=NONE; echo "ERROR : the upload server has no git" >&2; exit 49; }
+  login
+  U=$(plain "$1"); C=$(plain "$2"); R="$D/repo"
+  git init -q --bare "$R" && mkdir -p "$R/info" && echo '* -text -eol -filter -ident -export-subst -export-ignore -working-tree-encoding' > "$R/info/attributes" || exit 1
+  if [ -s "$D/gh_token" ]; then
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+    GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$(< "$D/gh_token")" | base64 -w0)"; export GIT_CONFIG_VALUE_0
+  fi
+  rm -f "$D/gh_token"
+  OK=""
+  for N in 1 2 3; do GIT_TERMINAL_PROMPT=0 git -C "$R" fetch -q --depth 1 "$U" "$C" 2>"$D/said" </dev/null && { OK=1; break; }; sleep $((N * 3)); done
+  unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+  [ -n "$OK" ] || { echo "CODE=FETCH_FAILED $(tail -n 2 "$D/said" | tr -s '[:space:]' ' ' | cut -c 1-300)"; exit 1; }
+  O=$(git -C "$R" cat-file commit "$C" | base64 -w0) || exit 1
+  git -C "$R" -c core.autocrlf=false -c core.eol=lf archive --format=tar.gz -o "$D/code.tgz" "$C" || { echo CODE=ARCHIVE_FAILED; exit 1; }
+  rm -rf "$R"
+  S=$(sha256sum "$D/code.tgz" | cut -c 1-64)
+  rclone copyto "$D/code.tgz" "HPCSFTP:$(plain "$3")" --config "$D/rclone.conf" --retries 5 --low-level-retries 20 </dev/null 3<&- &
+  P=$!
+  wait "$P"; E=$?
+  P=""
+  [ "$E" = 0 ] || exit $E
+  echo "CODE_SHA=$S"; echo "CODE_OBJ=$O"; echo "CODE_BYTES=$(stat -c %s "$D/code.tgz")"
   ;;
 *) echo RELAY=BAD_ACTION; exit 2 ;;
 esac

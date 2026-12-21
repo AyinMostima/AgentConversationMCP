@@ -37,6 +37,12 @@ const told = [];
 const servers = [];
 let hpc;
 let exec;
+// What a scope resolves to: set by the test that checks code out.
+let codeRun;
+const codeSource = {
+  resolveRun: async () => { if (!codeRun) throw Object.assign(new Error('no code here'), { code: 'CODE_UNRESOLVED' }); return codeRun; },
+  record: async () => ({ recorded: 'ver_1' }),
+};
 
 const callCore = async () => ({ ok: true, result: { session_id: 'ses_a', label: 'tester', window: 'w-a', conversation_id: 'cnv_1' } });
 const setup = { state: async () => ({ drive: { state: 'ok', remote: 'gdrive' }, tools: { rclone: { path: rclone } } }) };
@@ -75,7 +81,7 @@ const VPS = { host: 'vps.example.test', port: 22, user: 'root', via: 'key', key_
 function start() {
   const say = (line) => { if (process.env.HPC_SPEC_LOG) console.log(line); };
   hpc = startHpc({ coreUrl: 'http://core', adminToken: () => 'x', dataDir, setup, callCore, env, fetchImpl, tickMs: 3600_000, copyPollMs: 400, say, notifyUser: () => undefined });
-  exec = startExec({ dataDir, callCore, coreUrl: 'http://core', adminToken: () => 'x', hpc: hpc.exec, code: {}, github: { state: () => ({ state: 'ok' }), value: () => '', gitEnv: () => ({}) }, setup, env, fetchImpl, say, tickMs: 300, pollMs: 300 });
+  exec = startExec({ dataDir, callCore, coreUrl: 'http://core', adminToken: () => 'x', hpc: hpc.exec, code: codeSource, github: { state: () => ({ state: 'ok' }), value: () => '', gitEnv: () => ({}) }, setup, env, fetchImpl, say, tickMs: 300, pollMs: 300 });
 }
 /** A program in WSL that prints a port when it is ready. */
 async function serving(args) {
@@ -148,7 +154,7 @@ test('what is entered is checked, and nothing of it can become an option of ssh'
   const file = join(base, 'unit', 'k');
   writeFileSync(file, '-----BEGIN OPENSSH PRIVATE KEY-----\n');
   const good = { host: '203.0.113.7', user: 'root', via: 'key', key_file: file };
-  assert.deepEqual(validateRelayInput(good), { enabled: false, mode: 'fallback', host: '203.0.113.7', port: 22, user: 'root', via: 'key', transfers: 4, chunk_mb: 32, key_file: file });
+  assert.deepEqual(validateRelayInput(good), { enabled: false, mode: 'always', host: '203.0.113.7', port: 22, user: 'root', via: 'key', transfers: 4, chunk_mb: 32, key_file: file });
   for (const bad of [{ host: '-oProxyCommand=calc' }, { host: 'a b' }, { host: 'a\nb' }, { host: '' }, { port: 0 }, { port: 65536 }, { port: 2.5 }, { port: '' }, { user: '-l' }, { user: 'a b' }, { user: '' }, { chunk_mb: 24 }, { transfers: 0 }, { transfers: 9 }, { mode: 'x' }, { via: 'x' }, { more: 1 }, { password: 'a\nb' }]) {
     assert.throws(() => validateRelayInput({ ...good, ...bad }), { code: 'INVALID_ARGUMENT' }, JSON.stringify(bad));
   }
@@ -203,6 +209,9 @@ test('set up at the console: checked, with the speed from the supercomputer, and
 
 test('what the proxy refuses goes through the server; downloads never do; nothing stays there', { skip }, async () => {
   const asked = { action: 'copy', direction: 'to_drive', path: 'data/in', yes: true };
+  // When needed (the server is first unless told otherwise).
+  ok(await ui('POST', '/relay', { mode: 'fallback' }));
+  await checked();
   const before_ = visits();
   // The cluster tries by itself first, is refused, and from then on the way is known.
   const first = await copied(ok(await drive({ ...asked, drive: 'up/结 果' })));
@@ -242,6 +251,55 @@ test('a job: its results reach Drive through the server and are checked there', 
   }, 'the job', 160);
   assert.deepEqual([seen.state, seen.check?.verified], ['done', true], JSON.stringify(seen));
   assert.ok(existsSync(join(driveDir, 'runs', 'vps-bin', 'r.bin')));
+});
+
+test('the code of a job comes by the server too: fetched there in memory, checked on the supercomputer, nothing here', { skip }, async () => {
+  // A git server in WSL stands in for GitHub; this computer cannot be reached from there.
+  const gitPort = 9400 + (parseInt(id, 16) % 500);
+  wsl(`set -e; R=${root}/git/core.git; mkdir -p ${root}/git/w; cd ${root}/git/w; git init -q -b main; head -c 3000000 /dev/urandom > big.bin; printf 'a\\r\\nb\\n' > crlf.txt
+git add . && git -c user.name=t -c user.email=t@t commit -q -m one && git clone -q --bare . "$R" && touch "$R/git-daemon-export-ok"`);
+  const commit = wsl(`cd / && git -C ${root}/git/w rev-parse HEAD`).trim();
+  const want = wsl(`md5sum ${root}/git/w/big.bin ${root}/git/w/crlf.txt | cut -c1-32`).trim();
+  const daemon = spawn('wsl', ['-d', 'Ubuntu', '--cd', '/', '-e', 'git', 'daemon', '--reuseaddr', '--listen=127.0.0.1', `--port=${gitPort}`, `--base-path=${root}/git`, '--export-all'], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+  servers.push(daemon);
+  await until(async () => wsl(`cd / && git ls-remote git://127.0.0.1:${gitPort}/core.git 2>/dev/null | wc -l`).trim() !== '0', 'the git server');
+  codeRun = { source: 'core', url: `git://127.0.0.1:${gitPort}/core.git`, commit, chosen_by: 'ref', cache: `core/${commit.slice(0, 12)}`, clean_over_gb: 1 };
+  const before = visits();
+  try {
+    const job = ok(await run('job', { command: 'md5sum "$CODE_DIR/big.bin" "$CODE_DIR/crlf.txt" | cut -c1-32', name: 'code-by-server', scope: 'core', yes: true }));
+    assert.deepEqual([job.code?.checkout, job.code?.brought], ['fetched', 'by the upload server'], JSON.stringify(job));
+    const seen = await until(async () => {
+      const one = ok(await run('poll', { run_id: job.run_id }));
+      return one.state !== 'running' && one;
+    }, 'the job', 160);
+    assert.deepEqual([seen.state, seen.log_tail?.trim()], ['done', want], JSON.stringify(seen));
+    assert.ok(visits() > before, 'the server was used');
+    // Nothing was made here, nothing stays there.
+    assert.ok(!existsSync(join(dataDir, 'exec', 'ship')) || readdirSync(join(dataDir, 'exec', 'ship')).length === 0);
+    await until(async () => inMemory() === 0, 'the memory folder there to go');
+    assert.equal(wsl(`find ${root}/home -name '*.upload-*' | wc -l`).trim(), '0');
+    // A server that cannot bring it says so; this computer does not send it instead.
+    codeRun = { ...codeRun, url: `git://127.0.0.1:${gitPort}/gone.git`, commit: 'f'.repeat(40), cache: 'core/ffffffffffff' };
+    const refused = await run('job', { command: 'true', name: 'code-gone', scope: 'core', yes: true });
+    const failed = refused.ok === false ? refused.error : await until(async () => {
+      const one = ok(await run('poll', { run_id: ok(refused).run_id }));
+      return one.state !== 'running' && one;
+    }, 'the refusal');
+    assert.match(JSON.stringify(failed), /upload server could not bring the code/, JSON.stringify(failed));
+    assert.ok(!existsSync(join(dataDir, 'exec', 'ship')) || readdirSync(join(dataDir, 'exec', 'ship')).length === 0);
+    // An address the server cannot fetch from is refused while it is on: not sent from here instead.
+    codeRun = { ...codeRun, url: `file:///${base.replaceAll('\\', '/')}/nowhere`, commit: 'e'.repeat(40), cache: 'core/eeeeeeeeeeee' };
+    const local = await run('job', { command: 'true', name: 'code-local', scope: 'core', yes: true });
+    const said = local.ok === false ? local.error : await until(async () => {
+      const one = ok(await run('poll', { run_id: ok(local).run_id }));
+      return one.state !== 'running' && one;
+    }, 'the refusal');
+    assert.match(JSON.stringify(said), /fetches code from https/, JSON.stringify(said));
+    assert.ok(!existsSync(join(dataDir, 'exec', 'ship')) || readdirSync(join(dataDir, 'exec', 'ship')).length === 0);
+  } finally {
+    codeRun = undefined;
+    daemon.kill();
+  }
 });
 
 test('a copy that is stopped ends there too, with all that was lent', { skip }, async () => {

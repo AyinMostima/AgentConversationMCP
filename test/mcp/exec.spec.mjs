@@ -315,6 +315,15 @@ test('a large work folder stays until a session decides: shown first, checked on
   cleanOver = 1;
 });
 
+test('a receipt that lists its files under artifacts, by name, beside other records, is read', { skip }, async () => {
+  cleanOver = 0;
+  const started = await call('thunder:box', 'job', { command: 'mkdir -p "$RESULTS_DIR/sub"; cd "$RESULTS_DIR" && echo x > sub/a.txt && python3 -c "import hashlib,json; s=hashlib.sha256(open(\'sub/a.txt\',\'rb\').read()).hexdigest(); json.dump({\'identity\': {\'run\': 1}, \'dependencies\': [{\'name\': \'in.csv\', \'sha256\': \'0\' * 64}], \'artifacts\': [{\'name\': \'sub/a.txt\', \'bytes\': 2, \'sha256\': s}]}, open(\'RECEIPT.json\', \'w\'))"', scope: 'paper-x', results: 'WORK_DRIVE/40_RUNS/t-art', yes: true });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  const done = await until('thunder:box', started.result.run_id);
+  assert.match(done.check.receipt, /^ok \(1 of 1 confirmed by Drive's sha256\)/, JSON.stringify(done.check));
+  assert.equal(done.check.verified, true);
+});
+
 test('a receipt that does not match keeps everything', { skip }, async () => {
   cleanOver = 0;
   const started = await call('thunder:box', 'job', { command: `mkdir -p "$RESULTS_DIR"; echo x > "$RESULTS_DIR/a.txt"; echo '{"files": {"a.txt": "${'0'.repeat(64)}"}}' > "$RESULTS_DIR/RECEIPT.json"`, scope: 'paper-x', results: 'WORK_DRIVE/40_RUNS/t3', yes: true });

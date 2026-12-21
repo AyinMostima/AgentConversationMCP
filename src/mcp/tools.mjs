@@ -439,11 +439,11 @@ export const TOOLS = [
   {
     name: 'compute_exec',
     title: 'Run code on Colab, Thunder or the supercomputer',
-    description: 'Work on a Colab runtime or Thunder instance, with Colab paths on both (/content/work/<run_id>, Drive at /content/drive/MyDrive). Previews until args.yes. exec {command, python?, cwd?, timeout_sec?} waits. job {command, results?, name?} runs in the background, results a MyDrive folder; AGORA writes when it ends. poll|stop {run_id}. clean {run_id}: removes a large work folder once its results are on Drive; never automatic: decide from the preview. upload {from, to?} (8 MB Colab, 32 MB others; more via Drive), download {from, to}. scope (source?, ref?, commit?) on exec/job: checks out the resolved commit (CODE_DIR) and records the run. hpc: jobs queue in Slurm: add {preset? (names in hpc_call status), queue?, cpus?, gpus?, mem_gb?, hours?, nodes?, array?, after?, options?, drive?: "mount" or {folder?, read_only?} (at $DRIVE_DIR)}, write to RESULTS_DIR; exec is for the login node, host "data" for downloads and copies.',
+    description: 'Work on a Colab runtime or Thunder instance, Colab paths on both (/content/work/<run_id>, Drive at /content/drive/MyDrive). Previews until args.yes. exec {command, python?, cwd?, timeout_sec?} waits. job {command, results?, name?} runs in the background, results a MyDrive folder; told when it ends. jobs: [{name, target?, ...}], up to 64: one call. poll|stop {run_id}. clean {run_id}: removes a big work folder whose results are on Drive, after its preview. upload {from, to?} (8 MB Colab, 32 MB others; more via Drive), download {from, to}. scope (project id; source?, ref?, commit? beside it) on exec/job: checks out that commit (CODE_DIR), recorded. hpc: jobs queue in Slurm: add {preset? (names in hpc_call status), queue?, cpus?, gpus?, mem_gb?, hours?, nodes?, array?, after?, options?, drive?: "mount" or {folder?, read_only?} (at $DRIVE_DIR)}, write to RESULTS_DIR; exec runs where AGORA judges safe (ran_on).',
     readOnly: false,
     gateway: true,
     input: {
-      target: z.string().min(1).max(130).describe('colab:<runtime>, thunder:<instance>, hpc:pi or hpc:siyuan, with another account hpc:pi@<account>'),
+      target: z.string().min(1).max(130).describe('colab:<runtime>, thunder:<instance>, hpc:pi|siyuan|any (any: job where it starts now), hpc:pi@<account>'),
       op: z.enum(['exec', 'upload', 'download', 'job', 'poll', 'stop', 'clean']),
       args: z.record(z.string(), z.any()).optional(),
     },

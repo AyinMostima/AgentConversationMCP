@@ -21,8 +21,9 @@ export const CLUSTERS = {
     gpuQueue: 'dgx2',
     queues: {
       cpu: { cores: 40, mem_gb: 160, per_core_gb: 4, per_core_mb: 4096, hours: 168, grade: 1 },
-      huge: { cores: 80, mem_gb: 2800, per_core_gb: 35, per_core_mb: 35840, hours: 48, max_nodes: 1 },
-      '192c6t': { cores: 192, mem_gb: 5952, per_core_gb: 31, per_core_mb: 31483, hours: 48, max_nodes: 1, grade: 3 },
+      huge: { cores: 80, mem_gb: 2800, per_core_gb: 35, per_core_mb: 35840, hours: 48, max_nodes: 1, grade: 2 },
+      // Slurm there refuses fewer than 20 cores: "Please submit to huge or cpu partition".
+      '192c6t': { cores: 192, mem_gb: 5952, per_core_gb: 31, per_core_mb: 31483, hours: 48, max_nodes: 1, grade: 3, min_cpus: 20, min_mem_gb: 1536 },
       dgx2: { cores: 96, mem_gb: 1440, per_core_gb: 15, per_core_mb: 15360, hours: 72, gpus: 16, gpu: 'V100 32G', cores_per_gpu: 6, grade: 1 },
       arm128c256g: { cores: 128, mem_gb: 244, per_core_gb: 1.9, per_core_mb: 1950, hours: 168, arm: true },
       debug: { cores: 40, mem_gb: 160, per_core_gb: 4, per_core_mb: 4096, hours: 1 / 3, max_nodes: 2, test_only: true },
@@ -163,15 +164,30 @@ export function parseSinfo(text, gpuText = '') {
     entry.idle_cpus += idle || 0;
     entry.total_cpus += total || 0;
   }
-  // '<queue> <gres> <gres used> <state>' per node: how many GPUs are free, on nodes that take work.
+  // Per node: '<queue> <idle cores> <free MB> <gres> <gres used> <state>' (or, older, '<queue> <gres>
+  // <gres used> <state>'): what one job could have on one node at this moment.
   for (const line of lines(gpuText)) {
-    const [name, all, taken, state] = line.trim().split(/\s+/);
+    const words = line.trim().split(/\s+/);
+    const [name, idle, freeMb, all, taken, state] = words.length >= 6 ? words : [words[0], undefined, undefined, ...words.slice(1)];
     const entry = queues[String(name).replace(/\*$/, '')];
     if (entry === undefined || taken === undefined) continue;
-    entry.total_gpus = (entry.total_gpus ?? 0) + gpusIn(all);
-    entry.idle_gpus ??= 0;
+    const gpus = gpusIn(all);
+    if (gpus > 0) {
+      entry.total_gpus = (entry.total_gpus ?? 0) + gpus;
+      entry.idle_gpus ??= 0;
+    }
     if (state !== undefined && nodeState(state) === 'out') continue;
-    entry.idle_gpus = (entry.idle_gpus ?? 0) + Math.max(0, gpusIn(all) - gpusIn(taken));
+    const freeGpus = Math.max(0, gpus - gpusIn(taken));
+    if (gpus > 0) entry.idle_gpus += freeGpus;
+    if (idle === undefined) continue;
+    entry.free ??= [];
+    if (Number(idle) > 0) entry.free.push([Number(idle), Math.max(0, Number(freeMb) || 0), freeGpus, nodeState(state) === 'idle' ? 1 : 0]);
+  }
+  for (const entry of Object.values(queues)) {
+    if (entry.free === undefined) continue;
+    entry.idle_nodes = entry.free.filter((one) => one[3] === 1).length;
+    // The roomiest first; a few hundred are plenty to judge by.
+    entry.free = entry.free.sort((a, b) => b[0] - a[0] || b[1] - a[1]).slice(0, 300);
   }
   return queues;
 }
@@ -335,6 +351,7 @@ export function planJob(cluster, given = {}, live = {}, { defaultHours = 24, pre
     notes.push(`cpus raised from ${cpus} to ${needed}: ${queue} gives ${spec.per_core_gb} GB per core`);
     cpus = needed;
   }
+  if (spec.min_cpus !== undefined && cpus < spec.min_cpus) throw new PlanError('TOO_SMALL', `${queue} takes jobs of ${spec.min_cpus} cores or more: use ${cluster === 'pi' ? 'huge or cpu' : site.cpuQueue}, or give cpus ${spec.min_cpus}`, { min_cpus: spec.min_cpus });
   // Both platforms take work over several nodes by whole nodes only.
   const spread = nodes > 1 && gpus === (spec.gpus ?? 0);
   const exclusive = args.exclusive === true || spread;
@@ -343,6 +360,10 @@ export function planJob(cluster, given = {}, live = {}, { defaultHours = 24, pre
     // The whole node is billed, so it is asked for as well.
     cpus = spec.cores;
     if (spec.gpus > 0 && gpus < spec.gpus) throw new PlanError('INVALID_ARGUMENT', `exclusive takes the whole node: gpus ${spec.gpus}`);
+  }
+  // Slurm there also refuses less memory: "The memory demand is lower than 1.5 TB".
+  if (spec.min_mem_gb !== undefined && (mem ?? cpus * spec.per_core_gb) < spec.min_mem_gb) {
+    throw new PlanError('TOO_SMALL', `${queue} takes jobs of ${spec.min_mem_gb} GB of memory or more (${Math.ceil(spec.min_mem_gb / spec.per_core_gb)} cores and up): use ${cluster === 'pi' ? 'huge or cpu' : site.cpuQueue}, or give mem_gb ${spec.min_mem_gb}`, { min_mem_gb: spec.min_mem_gb });
   }
   const array = args.array === undefined ? undefined : parseArray(args.array);
   const options = extraOptions(args);
@@ -365,12 +386,73 @@ export function planMb(plan) {
 }
 
 /**
+ * On how many nodes the plan would start at this moment: undefined when that is not known. A
+ * node has room when its idle cores, free memory and free cards are each enough, and, for a
+ * job that takes nodes whole, when nothing runs on it.
+ */
+export function roomOn(plan, live) {
+  if (live?.free === undefined || live.up === false) return undefined;
+  const mb = planMb(plan);
+  return live.free.filter(([cores, freeMb, gpus, idle]) => cores >= plan.cpus && freeMb >= mb && gpus >= plan.gpus && (!plan.exclusive || idle === 1)).length;
+}
+
+/**
+ * Where the work starts soonest on the strongest machine, when the caller left the queue to
+ * AGORA: the queues of the platform it could run on, by what is free on their nodes now. A size
+ * left out is a whole node where one is idle, else the most a node has free (16 cores at least).
+ * When nothing has room the usual queue is kept and Slurm queues it.
+ */
+export function placeJob(cluster, given = {}, live = {}, options = {}) {
+  const base = planJob(cluster, given, live, options);
+  if (!options.best || given.queue !== undefined || given.partition !== undefined || given.preset !== undefined || base.array) return base;
+  const site = CLUSTERS[cluster];
+  const grade = (plan) => site.queues[plan.queue]?.grade ?? 0;
+  const tries = Object.entries(site.queues)
+    .filter(([, spec]) => !spec.test_only && !spec.arm && (spec.gpus > 0) === (base.gpus > 0))
+    .map(([queue]) => queue)
+    .filter((queue) => live[queue]?.up !== false);
+  const plans = (extra = {}) => tries.flatMap((queue) => {
+    try {
+      return [planJob(cluster, { ...given, queue, ...(extra[queue] ?? {}) }, live, options)];
+    } catch {
+      return [];
+    }
+  });
+  const ranked = (list) => list.map((plan) => ({ plan, room: roomOn(plan, live[plan.queue]) })).filter((one) => one.room > 0).sort((a, b) => grade(b.plan) - grade(a.plan) || b.room - a.room);
+  const sizeless = base.gpus === 0 && [given.cpus, given.mem_gb, given.tasks].every((one) => one === undefined);
+  const chosen = (one, why) => ({ ...one.plan, notes: [...one.plan.notes.filter((note) => !/a whole node$/.test(note) || one.plan.cpus === site.queues[one.plan.queue].cores), why] });
+  if (sizeless) {
+    // A whole node, on the strongest queue that has one idle; else the roomiest node there is.
+    const whole = ranked(plans()).find((one) => one.plan.cpus === site.queues[one.plan.queue].cores && site.queues[one.plan.queue].max_nodes === undefined);
+    if (whole) return chosen(whole, `${whole.plan.queue}: a whole node idle now (${whole.room} such)`);
+    if (roomOn(base, live[base.queue]) === undefined) return base;
+    // The most cores one node can give with their share of memory.
+    const most = Object.fromEntries(tries.map((queue) => [queue, { cpus: Math.min(site.queues[queue].cores, Math.max(0, ...(live[queue]?.free ?? []).map(([cores, freeMb]) => Math.min(cores, Math.floor(freeMb / site.queues[queue].per_core_mb))))) }]).filter(([, one]) => one.cpus >= 16));
+    const sized = ranked(plans(most).filter((plan) => most[plan.queue] !== undefined));
+    if (sized[0]) return chosen(sized[0], `no node idle now: ${sized[0].plan.queue} has ${sized[0].plan.cpus} cores free on one node, taken`);
+    return base;
+  }
+  const best = ranked(plans())[0];
+  if (best === undefined) return base;
+  const own = roomOn(base, live[base.queue]);
+  if (own > 0 && grade(best.plan) <= grade(base)) return base;
+  return chosen(best, `${best.plan.queue}: room now on ${best.room} node${best.room === 1 ? '' : 's'}${own === 0 ? `, ${base.queue} has none` : ''}`);
+}
+
+/**
  * Whether the plan finds room at this moment, and where else the same work would: `lives` is what
  * sinfo says by platform. Nothing when it is not known, or when there is room.
  */
 export function roomNow(plan, lives) {
   const free = (live) => (live === undefined || live.up === false ? undefined : plan.gpus > 0 ? live.idle_gpus : live.idle_cpus);
   const need = plan.gpus > 0 ? plan.gpus * plan.nodes : plan.cpus * plan.nodes;
+  const nodes = roomOn(plan, lives[plan.cluster]?.[plan.queue]);
+  if (nodes !== undefined) {
+    if (nodes >= plan.nodes) return undefined;
+    const elsewhere = Object.entries(lives).flatMap(([cluster, live]) => Object.entries(live ?? {}).filter(([name]) => (cluster !== plan.cluster || name !== plan.queue) && CLUSTERS[cluster]?.queues[name] !== undefined && !CLUSTERS[cluster].queues[name].test_only && !CLUSTERS[cluster].queues[name].arm && (CLUSTERS[cluster].queues[name].gpus > 0) === (plan.gpus > 0))
+      .map(([name, one]) => ({ queue: `${cluster}/${name}`, room: roomOn({ ...plan, cluster, queue: name }, one) ?? 0 }))).filter((one) => one.room >= plan.nodes).sort((a, b) => b.room - a.room);
+    return `no node of ${plan.queue} has room for it now, so it will wait${elsewhere.length > 0 ? `; room now: ${elsewhere.slice(0, 2).map((one) => `${one.queue} (${one.room} nodes)`).join(', ')}` : ''}`;
+  }
   const here = free(lives[plan.cluster]?.[plan.queue]);
   const unit = plan.gpus > 0 ? 'cards' : 'cores';
   if (here === undefined || here >= need) return undefined;

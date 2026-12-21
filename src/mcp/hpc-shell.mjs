@@ -112,8 +112,12 @@ class Connection {
     const all = Buffer.concat(waiting.chunks);
     const at = all.lastIndexOf(waiting.mark);
     const line = all.subarray(at + waiting.mark.length, all.indexOf(NEWLINE, at + waiting.mark.length)).toString('utf8');
-    const [exit, err = ''] = line.trim().split(' ');
-    waiting.done({ ok: true, code: Number(exit), stdout: all.subarray(0, at).toString('utf8'), stderr: Buffer.from(err, 'base64').toString('utf8') });
+    const [exit, err = '', used = ''] = line.trim().split(' ');
+    // The shell's children so far, user and system: what this command took is the growth.
+    const total = [...used.matchAll(/(\d+)m([\d.,]+)s/g)].reduce((sum, [, m, sec]) => sum + Number(m) * 60 + Number(sec.replace(',', '.')), 0);
+    const cpu = Math.max(0, total - (this.cpuSeen ?? 0));
+    if (used !== '') this.cpuSeen = total;
+    waiting.done({ ok: true, code: Number(exit), stdout: all.subarray(0, at).toString('utf8'), stderr: Buffer.from(err, 'base64').toString('utf8'), cpu: Math.round(cpu * 100) / 100 });
   }
 
   async run(script, timeoutMs) {
@@ -124,8 +128,8 @@ class Connection {
     // The script comes as a private file, so that nothing it starts can read the shell's own input.
     this.child.stdin.write(`S=$(mktemp "\${TMPDIR:-/tmp}/agora.XXXXXX") && base64 -d > "$S" <<'${mark}'
 ${text}${mark}
-if [ $? = 0 ]; then timeout -k 5 ${seconds} bash "$S" </dev/null 2>"$S.err"; E=$?; printf '\\n${mark} %s ' "$E"; tail -c 4000 "$S.err" 2>/dev/null | base64 | tr -d '\\n'; echo
-else printf '\\n${mark} 125 '; printf '%s' 'the command could not be written to the temporary folder there (is it full?) and did not run' | base64 | tr -d '\\n'; echo; fi; [ -z "$S" ] || rm -f "$S" "$S.err"
+if [ $? = 0 ]; then timeout -k 5 ${seconds} bash "$S" </dev/null 2>"$S.err"; E=$?; times > "$S.t" 2>/dev/null; printf '\\n${mark} %s ' "$E"; tail -c 4000 "$S.err" 2>/dev/null | base64 | tr -d '\\n'; printf ' %s\\n' "$(tail -1 "$S.t" 2>/dev/null | tr ' ' _)"
+else printf '\\n${mark} 125 '; printf '%s' 'the command could not be written to the temporary folder there (is it full?) and did not run' | base64 | tr -d '\\n'; echo; fi; [ -z "$S" ] || rm -f "$S" "$S.err" "$S.t"
 `);
     const result = await seen;
     this.usedAt = Date.now();
@@ -141,7 +145,7 @@ else printf '\\n${mark} 125 '; printf '%s' 'the command could not be written to 
  * bash there. `connect(host, attempt)` may stand around a login: it calls attempt(launched), and
  * again if it likes. `dear(host)`: somebody may have to approve a login there, so one is made at a
  * time, a second only for who has waited `patienceMs` for the first, and it is kept `dearIdleMs`.
- * run(host, script) answers { code, stdout, stderr }, or throws a ShellError whose kind says why:
+ * run(host, script) answers { code, stdout, stderr, cpu (seconds the command took there) }, or throws a ShellError whose kind says why:
  * denied, confirm, host_key, key_permissions, key_unreadable, unreachable (no login); lost,
  * timeout, too_long (it may have run). `retry`: run it once more on a new login when it was lost.
  */
@@ -241,8 +245,8 @@ export function shellPool({ launch, connect = (host, attempt) => attempt(launch(
         throw new ShellError('unreachable', 'the connection does not answer');
       }
       try {
-        const { code, stdout, stderr } = await connection.run(script, timeoutMs);
-        return { code, stdout, stderr };
+        const { code, stdout, stderr, cpu } = await connection.run(script, timeoutMs);
+        return { code, stdout, stderr, cpu };
       } catch (error) {
         if (!(retry && error.kind === 'lost' && attempt < 1)) throw error;
       } finally {

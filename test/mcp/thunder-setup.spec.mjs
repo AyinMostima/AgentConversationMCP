@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import { classifyDrive, httpCall, parseRcloneConf, scrub, thunderSetup } from '../../src/mcp/thunder-setup.mjs';
+import { classifyDrive, driveUsable, httpCall, parseRcloneConf, scrub, thunderSetup, usableState } from '../../src/mcp/thunder-setup.mjs';
 
 const TOKEN = 'tnr_test_token_0123456789abcdef';
 const SECRET = 'GOCSPX-test-secret-abcdef';
@@ -287,5 +287,15 @@ describe('Thunder Compute setup', () => {
     assert.equal(classifyDrive(CLIENT_JSON).kind, 'client');
     assert.equal(classifyDrive(CONF).kind, 'rclone');
     assert.equal(scrub(`failed with ${TOKEN}`, [TOKEN]), 'failed with ***');
+  });
+});
+
+describe('a look that did not get through', () => {
+  it('stops nothing: only a missing, refused or lapsed grant does', () => {
+    assert.deepEqual(['ok', 'unreachable', 'unchecked', 'invalid', 'missing', 'reauthorise'].map(usableState), [true, true, true, false, false, false]);
+    assert.equal(driveUsable({ state: 'unreachable', remote: 'gdrive' }), true);
+    assert.equal(driveUsable({ state: 'unreachable', remote: null }), false, 'no remote is no setup');
+    assert.equal(driveUsable({ state: 'reauthorise', remote: 'gdrive' }), false);
+    assert.equal(driveUsable({ state: 'client', remote: null }), false);
   });
 });

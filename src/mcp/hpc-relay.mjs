@@ -55,7 +55,8 @@ export function validateRelayInput(given, old = null) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$/.test(host)) throw invalid('host is the name or address of the server');
   const user = String(pick('user', '')).trim();
   if (!/^[a-z_][a-z0-9_.-]{0,63}$/i.test(user)) throw invalid('user is the account on that server');
-  const mode = pick('mode', 'fallback');
+  // The server first: the platform's proxy refuses most files that are not text.
+  const mode = pick('mode', 'always');
   if (!['fallback', 'always'].includes(mode)) throw invalid('mode is fallback or always');
   const via = pick('via', 'key');
   if (!['key', 'password'].includes(via)) throw invalid('via is key or password');
@@ -423,8 +424,41 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
     }
   }
 
+  /**
+   * The files of a commit, fetched by the server and put on the supercomputer at `to` as an
+   * archive. Resolves with its sha256 and the commit object, which the supercomputer checks.
+   */
+  async function code({ place, url, commit, to, secret }) {
+    const cfg = getConfig();
+    if (cfg?.enabled !== true) throw refusal('NOT_SET_UP', 'the upload server is switched off', 409);
+    const now = status();
+    if (HOLDS.has(now.state) && now.key === loginKey(cfg)) throw refusal('RELAY_HELD', `the upload server refused the login (${now.state}): the operator looks at it at the console`, 503);
+    uploading += 1;
+    let from;
+    try {
+      from = await source(place);
+      const held = refusalFor(from);
+      if (held !== undefined) throw refusal('RELAY_HELD', 'the supercomputer does not let the upload server in now: the operator checks it at the console (Settings, SJTU)', 503);
+      const told = await inTurn(from, async (heard) => {
+        const done = await run(cfg, ['code', b64(url), b64(commit), b64(to)], { payload: { ...papers(from, 1), ...(secret ? { gh_token: secret } : {}) }, hold: true, heard, timeoutMs: 30 * 60_000 });
+        const failed = loginOf(done.stdout, from.stamp);
+        if (failed) probed(place, failed);
+        return done;
+      });
+      const has = (name) => new RegExp(`^${name}=(.*?)\\s*$`, 'm').exec(told.stdout)?.[1];
+      if (told.code === 0 && /^[0-9a-f]{64}$/.test(has('CODE_SHA') ?? '') && has('CODE_OBJ')) return { sha256: has('CODE_SHA'), commitObject: has('CODE_OBJ'), bytes: Number(has('CODE_BYTES')) || null };
+      const said = spoken(told.stderr);
+      const why = loginOf(told.stdout, from.stamp)?.detail ?? (has('GIT') === 'NONE' ? 'the upload server has no git and could not install it (it needs root or sudo without a password there): install git there' : has('CODE') ?? short(bare(said.filter((line) => /ERROR|CRITICAL|Failed|fatal/i.test(line)).at(-1) ?? said.at(-1) ?? ''), 240));
+      throw refusal('CODE_SHIP_FAILED', `the upload server could not bring the code${told.connected ? '' : ` (${status().state})`}: ${why || 'no answer'}`, 502);
+    } finally {
+      uploading -= 1;
+      await from?.done?.();
+    }
+  }
+
   return {
     on: () => getConfig()?.enabled === true,
+    code,
     always: () => getConfig()?.enabled === true && getConfig().mode === 'always',
     host: () => getConfig()?.host,
     view() {

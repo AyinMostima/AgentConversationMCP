@@ -34,12 +34,22 @@ const AUTO_AGAIN_MS = 60 * 60 * 1000;
 // every few seconds, so the instance count and the Drive state follow what happens elsewhere.
 const TOKEN_FRESH_MS = 30 * 1000;
 const DRIVE_FRESH_MS = 10 * 60 * 1000;
+// A look that did not get through is taken again soon, not after the usual wait.
+const AGAIN_SOON_MS = 60 * 1000;
 // A consent given by the automation is cheap to give again: a network failure while rclone fetches
 // the token (the local proxy drops connections now and then) is retried this many times in all.
 const AUTO_ATTEMPTS = 3;
 const NETWORK_FAILURE = /\bEOF\b|timeout|timed out|connection reset|refused|handshake|i\/o|no such host|unexpected end/i;
 
 /** A refusal the console shows as it is. */
+/**
+ * Whether a setup can be used though this computer's own last look did not get through: a check
+ * that could not reach the service says nothing against the grant, and the platforms reach Drive
+ * their own way. Only a missing, refused or lapsed grant stops work; the call itself tells the rest.
+ */
+export const usableState = (state) => ['ok', 'unreachable', 'unchecked'].includes(state);
+export const driveUsable = (drive) => usableState(drive?.state) && Boolean(drive?.remote);
+
 export class SetupError extends Error {
   constructor(code, message, status = 400) {
     super(message);
@@ -370,7 +380,7 @@ export function thunderSetup({ dataDir, env = process.env, call = httpCall, run 
     if (token() !== undefined && age(saved.token_check) > TOKEN_FRESH_MS) {
       refresh('token', checkToken);
     }
-    if (auth?.state !== 'waiting' && readText(files.conf) !== undefined && age(saved.drive_check) > DRIVE_FRESH_MS) {
+    if (auth?.state !== 'waiting' && readText(files.conf) !== undefined && age(saved.drive_check) > (saved.drive_check?.state === 'unreachable' ? AGAIN_SOON_MS : DRIVE_FRESH_MS)) {
       refresh('drive', checkDrive);
     }
     const conf = readText(files.conf);

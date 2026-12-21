@@ -125,8 +125,22 @@ uploads)
   trap 'rm -f "$CONF"; rm -rf "${T:-}"' EXIT
   net >/dev/null || { echo UPLOADS=UNKNOWN; exit 46; }
   T=$(mktemp -d) || exit 1
+  # Smaller ones too, by hand (AGORA_SIZES): what passes, and the first words of the proxy's page.
+  for SIZE in ${AGORA_SIZES:-}; do
+    mkdir -p "$T/s$SIZE"; head -c "$SIZE" /dev/urandom > "$T/s$SIZE/agora-upload-test-$$-$SIZE.bin"
+    if SAID=$(timeout 100 rclone copy "$T/s$SIZE" "$TO" --config "$CONF" --retries 1 --low-level-retries 1 2>&1); then
+      rclone deletefile "${TO}agora-upload-test-$$-$SIZE.bin" --config "$CONF" >/dev/null 2>&1; echo "SIZE_$SIZE=PASSED"
+    else echo "SIZE_$SIZE=REFUSED $(grep -o '403 with body: *<.\{0,160\}' <<< "$SAID" | head -1 | sed 's/<[^>]*>/ /g' | tr -s ' ')"; fi
+  done
+  # And 3 MB in pieces (AGORA_CHUNKS, such as 1M or 256k): a proxy may read only so much of one request.
+  for C in ${AGORA_CHUNKS:-}; do
+    mkdir -p "$T/c$C"; head -c 3000000 /dev/urandom > "$T/c$C/agora-upload-test-$$-c$C.bin"
+    if SAID=$(timeout 100 rclone copy "$T/c$C" "$TO" --config "$CONF" --drive-upload-cutoff 256k --drive-chunk-size "$C" --retries 1 --low-level-retries 1 2>&1); then
+      rclone deletefile "${TO}agora-upload-test-$$-c$C.bin" --config "$CONF" >/dev/null 2>&1; echo "CHUNK_$C=PASSED"
+    else echo "CHUNK_$C=REFUSED $(grep -o '40[0-9][^:]*: *.\{0,120\}' <<< "$SAID" | head -1 | sed 's/<[^>]*>/ /g' | tr -s ' ')"; fi
+  done
   N="agora-upload-test-$$.bin"; head -c 3000000 /dev/urandom > "$T/$N"
-  if SAID=$(timeout 100 rclone copy "$T" "$TO" --config "$CONF" --retries 1 --low-level-retries 1 2>&1); then
+  if SAID=$(timeout 100 rclone copy "$T/$N" "$TO" --config "$CONF" --retries 1 --low-level-retries 1 2>&1); then
     rclone deletefile "$TO$N" --config "$CONF" >/dev/null 2>&1
     echo UPLOADS=ALL
   elif grep -qi '403 with body: *<' <<< "$SAID"; then echo UPLOADS=TEXT

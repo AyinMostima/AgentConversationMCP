@@ -18,6 +18,7 @@ import {
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { systemNotification } from './alerts.mjs';
+import { driveUsable } from './thunder-setup.mjs';
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'thunder');
 // Where Colab mounts Drive; Thunder instances mount it there too.
@@ -275,6 +276,8 @@ export function startThunder({
   let syncBusy = false;
   let tickBusy = false;
   let liveTokenState = 'missing';
+  // Saved and not refused: a look that did not get through stops nothing.
+  const tokenUsable = () => liveTokenState === 'ok' || liveTokenState === 'unreachable';
   let postedNotReady = false;
   try {
     if (existsSync(configFile))
@@ -490,7 +493,7 @@ export function startThunder({
       per_hour_usd: round(Math.max(0, config.limits.max_per_hour_usd - per), 4),
     };
     const result = {
-      ready: liveTokenState === 'ok',
+      ready: tokenUsable(),
       instances: values.length,
       gpus,
       per_hour: per,
@@ -574,7 +577,7 @@ export function startThunder({
   }
   async function postState() {
     if (stopped || typeof adminToken !== 'function') return;
-    const ready = liveTokenState === 'ok';
+    const ready = tokenUsable();
     if (!ready && postedNotReady) return;
     const body = ready ? stateView(false) : { ready: false, instances: 0 };
     try {
@@ -752,7 +755,7 @@ export function startThunder({
   // The credential goes over stdin (umask 077) and leaves with a drained unmount.
   async function driveAction(i, action, { remote: wanted, path: wantedPath } = {}) {
     const setupValue = await setupState();
-    if (setupValue.drive?.state !== 'ok')
+    if (!driveUsable(setupValue.drive))
       throw new Refusal('SETUP_INCOMPLETE', 'Drive is not set up at the console');
     const remote = wanted ?? i.drive?.remote ?? defaultDriveRemote(setupValue);
     const path = wantedPath ?? i.drive?.path ?? DRIVE_PATH;
@@ -1091,7 +1094,7 @@ export function startThunder({
   }
   async function callOp(args, who, operator = false) {
     const requestedOp = args?.op;
-    if (requestedOp !== 'catalog' && liveTokenState !== 'ok')
+    if (requestedOp !== 'catalog' && !tokenUsable())
       throw new Refusal(
         'SETUP_INCOMPLETE',
         'the operator has not finished Thunder setup at the console',
@@ -1292,7 +1295,7 @@ export function startThunder({
     }
   }
   async function sync() {
-    if (syncBusy || stopped || liveTokenState !== 'ok') return;
+    if (syncBusy || stopped || !tokenUsable()) return;
     syncBusy = true;
     try {
       await loadCatalog();
@@ -1827,7 +1830,7 @@ export function startThunder({
       async ensureDrive(i) {
         if (i.drive?.state === 'fuse') return { state: 'fuse', path: i.drive.path, remote: i.drive.remote };
         const setupValue = await setupState();
-        if (setupValue.drive?.state !== 'ok') return { state: 'none', why: 'Drive is not set up at the console' };
+        if (!driveUsable(setupValue.drive)) return { state: 'none', why: 'Drive is not set up at the console' };
         try {
           return await driveAction(i, 'mount');
         } catch (error) {

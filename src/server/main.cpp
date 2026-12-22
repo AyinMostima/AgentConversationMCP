@@ -24,7 +24,7 @@ namespace {
 using acm::json;
 using Callback = std::function<void(const drogon::HttpResponsePtr&)>;
 
-constexpr const char* kVersion = "0.16.0";
+constexpr const char* kVersion = "0.17.0";
 
 struct Options {
     std::filesystem::path data_dir;

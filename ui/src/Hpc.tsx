@@ -7,7 +7,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { CodeSourceSummary, HpcCopy, HpcFiles, HpcJob, HpcJobDetail, HpcPlace, HpcPlatform, HpcPreset, HpcQuota, HpcState, HpcSubmitted } from './api';
 import { ConfirmDialog, Dialog, useConsole } from './App';
 import { useCached } from './cached';
-import { CloudFolds, CloudMachine, CloudMachineHead, CloudMeter, CloudMix, CloudProvider, CloudTile, CloudTime, type CloudFold } from './CloudParts';
+import { CloudFolds, CloudMachine, CloudMachineList, CloudMeter, CloudMix, CloudProvider, CloudTile, CloudTime, type CloudFold } from './CloudParts';
 import { ActionButton, Icon, MoreButton, Pill, SubmitButton, formatBytes, formatTime, useBusy } from './format';
 import { HELD, LOGIN_TONE, UNDER_WAY, useChange, yuan } from './HpcShared';
 import { useI18n } from './i18n';
@@ -728,12 +728,9 @@ export function HpcBlock({ state, name, failed, onState, onRefresh }: { state: H
           <button type="button" className="btn btn-sm" onClick={() => openSettings('hpc')}>{t.hpc.addAccount}</button>
         </div>
       ) : platform.jobs.length === 0 ? <p className="cloud-empty">{t.hpc.noJobs}</p> : (
-        <>
-          <CloudMachineHead first={t.hpc.jobId} />
-          <ul className="cloud-machines">
-            {platform.jobs.map((job) => <JobRow key={job.key} job={job} label={accounts.length > 1 ? accounts.find((one) => one.place === job.cluster)?.label ?? null : null} onChanged={refresh} />)}
-          </ul>
-        </>
+        <CloudMachineList first={t.hpc.jobId}>
+          {platform.jobs.map((job) => <JobRow key={job.key} job={job} label={accounts.length > 1 ? accounts.find((one) => one.place === job.cluster)?.label ?? null : null} onChanged={refresh} />)}
+        </CloudMachineList>
       )}
       <CloudFolds folds={folds} initial={accounts.length > 0 && !ready && name === 'pi' ? 'accounts' : null} />
       {submitting !== null && <SubmitDialog state={state} platform={platform} preset={submitting} onState={onState} onDone={refresh} onClose={() => setSubmitting(null)} />}

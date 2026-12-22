@@ -443,7 +443,7 @@ await shot('flow-running', 'light', desktop, async (page) => {
   }
   // Each card says how the application stands, in one of the known words.
   const standings = await page.locator('.run-app .status').allTextContents();
-  const known = /^(Out of quota|Task possibly stalled|Wake failed|Working|Connected|Idle|Inactive|Running locally)$/;
+  const known = /^(Out of quota|\d+ account\(s\) out of quota|Task possibly stalled|Wake failed|Working|Connected|Idle|Inactive|Running locally)$/;
   if (!standings.every((text) => known.test(text.trim()))) {
     throw new Error(`an application has no known standing: ${standings.join(' | ')}`);
   }

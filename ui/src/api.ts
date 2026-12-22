@@ -647,6 +647,112 @@ export interface HpcSubmitted {
 }
 export interface HpcCopy { id: string; cluster: string; direction: 'to_drive' | 'from_drive'; there: string; drive: string; state: string; by?: string; /** What it passed, when not straight from the cluster: this computer, or the operator's server. */ through?: string; progress?: string; error?: string }
 export interface HpcFiles { path: string; home: string; items: { name: string; kind: 'dir' | 'file' | 'link'; bytes?: number; changed_at: string }[]; total: number }
+/** Backblaze B2, the store uploads go to first: GET /connectors/b2. Only `state` and `rule` while it is not set up. The key itself never comes back. */
+export interface B2Folder { name: string; count: number; bytes: number; error?: string }
+export interface B2Upload { at: string; source?: string; path?: string; bytes?: number; files?: number; by?: string; state?: string; through?: string; error?: string }
+/** A short-lived key AGORA lent to a machine; `id` is masked. */
+export interface B2LentKey { id: string; name: string; purpose: string; by: string; made_at: string; expires_at: string; prefix?: string }
+export interface B2Lifecycle { prefix: string; hide_after_days: number | null; delete_hidden_after_days: number | null }
+/** One account's disk on the supercomputer. */
+export interface StorageAccount {
+  place: string; cluster: string; title: string; label: string; home: string | null;
+  used_gb: number | null; limit_gb: number | null; files: number | null; max_files: number | null;
+  /** Whose quota that is; null: none read. */
+  scope: 'account' | 'user' | null;
+  read_at: string | null; login: string;
+  /** Results that are there and nowhere else. */
+  kept: { count: number; bytes: number };
+  waiting: { count: number; bytes: number };
+  /** How fast it reaches the upload server, as last measured. */
+  relay_mb_per_sec: number | null;
+  /** How copies between this account and B2 go: straight from the data node, or through the operator's server; null: not asked yet. */
+  b2_way: 'direct' | 'server' | null;
+}
+export interface StorageHeld { id: string; kind?: string; state: string; at?: string; for_drive?: string; files?: number; bytes?: number; since?: string; source?: string; note?: string }
+/** A copy to or from Drive (`drive`), or between the supercomputer and the bucket (`b2`, with `check` once it is there). */
+export interface StorageCopy { id: string; from: string; direction: 'to_drive' | 'from_drive' | 'to_b2' | 'from_b2' | string; there?: string; drive?: string; b2?: string; check?: string; state: string; started_at?: string; ended_at?: string; retry_at?: string; progress?: string; error?: string; by?: string; through?: string }
+/** Every place data is kept, but the bucket's own panel. */
+export interface StorageState {
+  at: string;
+  rule: string;
+  b2: { state: string; bucket: string | null; counted_at: string | null; bytes: number | null; files: number | null; storage_usd_month: number | null; lent_keys: number };
+  drive: {
+    set_up: boolean; remote?: string;
+    /** How full it is; with `error` the figures (if any) are older. */
+    about: { at?: string; tried_at?: string; total_bytes?: number | null; used_bytes?: number | null; free_bytes?: number | null; trashed_bytes?: number | null; other_bytes?: number | null; error?: string } | null;
+    cap: { state: 'ok' | 'capped' | 'unknown' | string; since?: string; checked_at?: string; how?: string; was_capped?: string; refused_at?: string; small_ok_at?: string };
+  };
+  hpc: {
+    on: boolean; accounts: StorageAccount[];
+    relay: { enabled: boolean; mode: 'fallback' | 'always'; state: string; checked_at: string | null; transfers: number; chunk_mb: number; memory_mb: number | null; google_ok: boolean | null } | null;
+    login_cpu: { budget: number; used: number } | null;
+  };
+  /** `waiting` counts what waits for Drive once: records here and copies that wait without one. */
+  held: { open: number; kept: { count: number; bytes: number; size_unknown?: number }; waiting: { count: number; bytes: number; size_unknown?: number }; items: StorageHeld[] };
+  copies: { running: number; waiting: number; resend_minutes: number | null; items: StorageCopy[] };
+  limits: {
+    b2: { upload_per_day_gb: null; storage_usd_tb_month: number; free_storage_gb: number; free_egress_times_stored: number; egress_usd_gb: number; max_file_tb: number; part_mb: [number, number] };
+    drive: { upload_per_day_gb: number; max_file_tb: number };
+  };
+}
+/** Uploads counted: how many, how much, and how many of them were not confirmed. */
+export interface B2Sum { uploads: number; bytes: number; files: number; failed: number }
+export interface B2Stats {
+  day: B2Sum;
+  week: B2Sum;
+  /** The last fourteen days, oldest first. */
+  daily: (B2Sum & { day: string })[];
+  by_platform: (B2Sum & { name: string })[];
+  by_session: (B2Sum & { name: string })[];
+  bytes_per_second?: number;
+  growth_bytes_per_day?: number;
+  in_30_days?: { bytes: number; storage_usd_month: number };
+}
+/** A job whose results are on their way to the bucket, or in one place only. */
+export interface B2Job { run_id: string; name?: string; target?: string; path?: string; by?: string; since?: string; important?: boolean; why?: string; tries?: number; next_try_at?: string; has?: 'b2' | 'drive' | string; waits?: string }
+/** What is under way for the bucket and what comes next. */
+export interface B2Schedule {
+  counting: boolean;
+  counted_at?: string;
+  next_count_at?: string;
+  keys: { lent: number; next_expiry?: string };
+  syncing?: B2Job[];
+  ending?: B2Job[];
+  retrying?: B2Job[];
+  both_pending?: B2Job[];
+  drive_cap?: { state: 'ok' | 'capped' | 'unknown' | string; since?: string; checked_at?: string };
+  to_drive?: { id: string; from: string; path: string; state: string; started_at?: string; retry_at?: string; by?: string }[];
+  kept?: { count: number; bytes: number; items: { id: string; at?: string; for_drive?: string; files?: number; bytes?: number; since?: string }[] };
+  waiting_for_drive?: { count: number; bytes: number };
+}
+export interface B2State {
+  state: 'not_set_up' | 'ok' | 'unchecked' | string;
+  rule: string;
+  bucket?: string;
+  /** Masked. */
+  key_id?: string;
+  endpoint?: string | null;
+  saved_at?: string;
+  checked?: { state: string; at: string } | null;
+  bucket_info?: { type: string; encryption: string | null; lifecycle: B2Lifecycle[]; object_lock: boolean; replication: boolean; revision?: number } | null;
+  /** Whether a key lent as to a machine could write and read back, tried from this computer. */
+  lend_check?: { state: 'ok' | 'failed' | string; at: string; why?: string; code?: string } | null;
+  /** `tree`: the folders below the top ones, down to the third level, by path. */
+  usage?: { at: string; total: { count: number; bytes: number }; folders: B2Folder[]; loose?: { count: number; bytes: number }; tree?: { path: string; count: number; bytes: number }[] } | null;
+  costs?: { storage_usd_month: number; free_egress_gb_month: number; usd_per_tb?: number; price: string } | null;
+  lent_keys?: B2LentKey[];
+  /** What was removed from the bucket lately, newest first. */
+  removed?: { at: string; path: string; by: string; files: number; bytes: number; note?: string; left?: number }[];
+  /** Oldest first. */
+  uploads?: B2Upload[];
+  uploaded?: { count: number; bytes: number };
+  /** The bucket's size at each count, oldest first. */
+  history?: { at: string; bytes: number; count: number }[];
+  stats?: B2Stats | null;
+  schedule?: B2Schedule | null;
+}
+/** One level of the bucket; `more` when it holds more than was sent. */
+export interface B2Listing { path: string; count: number; items: { path: string; dir: boolean; size?: number; at?: string; sha1?: string | null }[]; more?: number }
 export interface HpcPlatform {
   name: 'pi' | 'siyuan';
   title: string;
@@ -1249,6 +1355,12 @@ export interface Api {
   hpcState(mcpUrl: string): Promise<HpcState>;
   hpc<T = HpcState>(mcpUrl: string, method: 'POST' | 'PUT', path: string, body?: object): Promise<T>;
   setHpcSessions(allowed: boolean): Promise<Bootstrap['settings']>;
+  /** Backblaze B2: its state, and a change by its path under /connectors/b2 (most answer with the new state). */
+  b2State(mcpUrl: string): Promise<B2State>;
+  b2<T = B2State>(mcpUrl: string, path: string, body?: object): Promise<T>;
+  /** Where data is kept: the bucket, Drive and the supercomputer's disks. `storageRefresh` asks Drive anew. */
+  storageState(mcpUrl: string): Promise<StorageState>;
+  storageRefresh(mcpUrl: string): Promise<StorageState>;
   /** Whether sessions may operate Thunder through the service. */
   setThunderSessions(allowed: boolean): Promise<Bootstrap['settings']>;
 }
@@ -1448,6 +1560,10 @@ export function createApi(token: string): Api {
     },
     hpcState: (mcpUrl) => thunderRequest<HpcState>(mcpUrl, 'GET', '/connectors/hpc'),
     hpc: <T,>(mcpUrl: string, method: 'POST' | 'PUT', path: string, body?: object) => thunderRequest<T>(mcpUrl, method, `/connectors/hpc/${path}`, body ?? {}),
+    b2State: (mcpUrl) => thunderRequest<B2State>(mcpUrl, 'GET', '/connectors/b2'),
+    storageState: (mcpUrl) => thunderRequest<StorageState>(mcpUrl, 'GET', '/connectors/storage'),
+    storageRefresh: (mcpUrl) => thunderRequest<StorageState>(mcpUrl, 'POST', '/connectors/storage/refresh', {}),
+    b2: <T,>(mcpUrl: string, path: string, body?: object) => thunderRequest<T>(mcpUrl, 'POST', `/connectors/b2/${path}`, body ?? {}),
     thunderState: (mcpUrl) => thunderRequest<ThunderState>(mcpUrl, 'GET', '/connectors/thunder'),
     thunderSettings: (mcpUrl, body) => thunderRequest<{ settings: ThunderSettings }>(mcpUrl, 'POST', '/connectors/thunder/settings', body),
     thunderCreate: (mcpUrl, body) => thunderRequest<{ instance?: ThunderInstance; preview?: Record<string, unknown> }>(mcpUrl, 'POST', '/connectors/thunder/instances', body),

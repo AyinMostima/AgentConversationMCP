@@ -21,6 +21,10 @@ import { classify } from './hpc-shell.mjs';
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'hpc', 'relay.sh');
 const FIELDS = ['enabled', 'mode', 'host', 'port', 'user', 'via', 'key_file', 'password', 'passphrase', 'clear_passphrase', 'transfers', 'chunk_mb'];
 const CHUNKS = [8, 16, 32, 64, 128];
+/** Google's refusal of uploads past 750 GB a day (or of too many at once): it passes with time. */
+export const DRIVE_CAP = /uploadLimitExceeded|userRateLimitExceeded|upload limit|User rate limit exceeded/i;
+// Google named its daily upload limit (rclone says so with --drive-stop-on-upload-limit).
+export const UPLOAD_CAP = /uploadLimitExceeded|upload limit/i;
 // Not tried again by itself with the same login: the server may ban an address that keeps trying.
 const HOLDS = new Set(['denied', 'host_key', 'key_permissions', 'key_unreadable']);
 
@@ -211,6 +215,8 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
     knocking.set(key, turn);
     try {
       await before;
+      // Stopped while it waited for its turn: it does not begin.
+      if (options.wanted && !options.wanted()) return { code: 1, stdout: '', stderr: 'stopped', connected: true };
       // Refused for the one before: not sent again, but for a check of the operator.
       if (!options.anyway && mine === entered && HOLDS.has(status().state) && status().key === key) return { code: 255, stdout: '', stderr: 'this login was refused before', connected: false };
       return await knock(cfg, words, { ...options, heard: (stdout) => {
@@ -245,7 +251,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
   };
 
   /** What a probe and a copy hand over: the login of the supercomputer, and for a copy Drive. */
-  function papers(from, connections, driveLines) {
+  function papers(from, connections, driveLines, extra = []) {
     const line = (key, value) => (value ? [`${key} = ${value}`] : []);
     const conf = [
       '[HPCSFTP]', 'type = sftp',
@@ -255,7 +261,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
       ] : ['ssh = ssh -F @DIR@/ssh.conf -o BatchMode=yes -o ProxyCommand=false hpc'] /* through the one login or not at all */),
       // No checksums are computed there: the platform forbids heavy work on its nodes.
       'shell_type = none', 'disable_hashcheck = true', `connections = ${connections}`, `idle_timeout = ${from.key ? '5m' : 0}`,
-      ...(driveLines ? ['', '[gdrive]', ...driveLines] : []), '',
+      ...(driveLines ? ['', '[gdrive]', ...driveLines] : []), ...(extra.length ? ['', ...extra] : []), '',
     ].join('\n');
     // The one login of an account with a password, which every connection of rclone goes through.
     const ssh = [
@@ -394,7 +400,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
           told = await inTurn(from, async (heard) => {
             free();
             if (!wanted() || stopped) return { code: 1, stdout: '', stderr: 'stopped', connected: true };
-            const done = await run(cfg, ['upload', b64(there), b64(to), cfg.transfers, cfg.chunk_mb, b64(id)], { payload: papers(from, cfg.transfers, relayDriveLines(lines, url)), forward, hold: true, on, adopt, heard });
+            const done = await run(cfg, ['upload', b64(there), b64(to), cfg.transfers, cfg.chunk_mb, b64(id)], { payload: papers(from, cfg.transfers, relayDriveLines(lines, url)), forward, hold: true, on, adopt, heard, wanted });
             const failed = loginOf(done.stdout, from.stamp);
             if (failed) probed(place, failed);
             return done;
@@ -403,6 +409,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
           broker.close();
         }
         if (told.code === 0) return { code: 0, detail: '', through };
+        const capped = DRIVE_CAP.test(told.stderr);
         const login = loginOf(told.stdout, from.stamp);
         if (login) return { code: told.code || 1, detail: login.detail, through };
         // Cut off on the way: rclone goes on with what is missing. A password goes out again only after a login that stood.
@@ -416,7 +423,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
         if (!told.connected) detail = `the upload server could not be used (${status().state}): ${detail}`;
         else if (refusedThere(told.stderr)) probed(place, { ok: false, detail, ...refusalOf(told.stderr, from.stamp) });
         else if (/^TUNNEL=NO\s*$/m.test(told.stdout) && /token expired|invalid_grant|couldn't fetch token|\b401\b/i.test(told.stderr)) detail = `the access to Drive ended after an hour, and the server allows no tunnel to renew it: AllowTcpForwarding yes in its sshd_config (${detail})`;
-        return { code: told.code || 1, detail, through };
+        return { code: told.code || 1, detail: capped && !DRIVE_CAP.test(detail) ? `Drive's upload limit (750 GB a day) is reached: ${detail}` : detail, through, ...(capped ? { capped } : {}) };
       }
     } finally {
       uploading -= 1;
@@ -456,9 +463,121 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
     }
   }
 
+  /**
+   * Files of another machine of the operator (a Thunder instance) that Drive did not take, put on
+   * the supercomputer at `to`: a stream through the server, which keeps the instance's key in
+   * memory while it runs. `list` names them under `root` there. Resolves with { code, detail }.
+   */
+  async function park({ place, machine, root, list, to, on, adopt, wanted = () => true }) {
+    const cfg = getConfig();
+    if (cfg?.enabled !== true) throw refusal('NOT_SET_UP', 'the upload server is switched off', 409);
+    const now = status();
+    if (HOLDS.has(now.state) && now.key === loginKey(cfg)) throw refusal('RELAY_HELD', `the upload server refused the login (${now.state}): the operator looks at it at the console`, 503);
+    uploading += 1;
+    let from;
+    try {
+      from = await source(place);
+      const held = refusalFor(from);
+      if (held !== undefined) throw refusal('RELAY_HELD', 'the supercomputer does not let the upload server in now: the operator checks it at the console (Settings, SJTU)', 503);
+      const thunder = ['[THUNDER]', 'type = sftp', `host = ${machine.host}`, `port = ${machine.port}`, `user = ${machine.user}`, 'key_file = @DIR@/thunder_key', 'known_hosts_file = @DIR@/thunder_hosts', 'shell_type = none', 'disable_hashcheck = true', 'connections = 4'];
+      if (!wanted() || stopped) return { code: 1, detail: 'stopped' };
+      const told = await inTurn(from, async (heard) => {
+        const done = await run(cfg, ['park', b64(root), b64(to)], { payload: { ...papers(from, 4, undefined, thunder), thunder_key: machine.key, thunder_hosts: machine.known, files_list: `${list.join('\n')}\n` }, hold: true, on, adopt, heard, wanted });
+        const failed = loginOf(done.stdout, from.stamp);
+        if (failed) probed(place, failed);
+        return done;
+      });
+      if (told.code === 0) return { code: 0, detail: '' };
+      const said = spoken(told.stderr);
+      const detail = loginOf(told.stdout, from.stamp)?.detail ?? short(bare(said.filter((line) => /ERROR|CRITICAL|Failed/i.test(line)).at(-1) ?? said.at(-1) ?? ''), 240);
+      return { code: told.code || 1, detail: told.connected ? detail : `the upload server could not be used (${status().state}): ${detail}` };
+    } finally {
+      uploading -= 1;
+      await from?.done?.();
+    }
+  }
+
+  /**
+   * A folder of the supercomputer to Backblaze B2, as a stream through the server: `lend()` gives
+   * the lines of a remote B2STORE with a key lent for this copy, held in memory there only.
+   * `to` is "bucket/path". Resolves with { code, detail, through }.
+   */
+  async function store({ id = randomBytes(6).toString('hex'), place, there, to, lend, on, adopt, wanted = () => true, back = false }) {
+    const cfg = getConfig();
+    if (cfg?.enabled !== true) throw refusal('NOT_SET_UP', 'the upload server is switched off', 409);
+    const now = status();
+    if (HOLDS.has(now.state) && now.key === loginKey(cfg)) throw refusal('RELAY_HELD', `the upload server refused the login (${now.state}): the operator looks at it at the console`, 503);
+    const through = `vps (${cfg.host})`;
+    uploading += 1;
+    let from;
+    try {
+      from = await source(place);
+      const held = refusalFor(from);
+      if (held !== undefined) throw refusal('RELAY_HELD', 'the supercomputer does not let the upload server in now: the operator checks it at the console (Settings, SJTU)', 503);
+      if (!wanted() || stopped) return { code: 1, detail: 'stopped', through };
+      const lines = await lend();
+      const told = await inTurn(from, async (heard) => {
+        if (!wanted() || stopped) return { code: 1, stdout: '', stderr: 'stopped', connected: true };
+        // `back`: the other way, from the bucket to the supercomputer, with a key that may only read.
+        const done = await run(cfg, back ? ['bring', b64(to), b64(there), cfg.transfers, b64(id)] : ['store', b64(there), b64(to), cfg.transfers, b64(id), Math.max(5, Number(cfg.chunk_mb) || 64)], { payload: papers(from, cfg.transfers, undefined, lines), hold: true, on, adopt, heard, wanted });
+        const failed = loginOf(done.stdout, from.stamp);
+        if (failed) probed(place, failed);
+        return done;
+      });
+      if (told.code === 0) return { code: 0, detail: '', through };
+      const said = spoken(told.stderr);
+      const detail = loginOf(told.stdout, from.stamp)?.detail ?? short(bare(said.filter((line) => /ERROR|CRITICAL|Failed/i.test(line)).at(-1) ?? said.at(-1) ?? ''), 240);
+      return { code: told.code || 1, detail: told.connected ? detail : `the upload server could not be used (${status().state}): ${detail}`, through };
+    } finally {
+      uploading -= 1;
+      await from?.done?.();
+    }
+  }
+
+  /**
+   * What Backblaze B2 holds at `from` ("bucket/path") to Drive at `to`, through the server and
+   * in its memory only: for what is important, and so kept in both. `lend()` gives the lines of
+   * a remote B2STORE with a key lent for this copy. Resolves with { code, detail, through, capped }.
+   */
+  async function promote({ id = randomBytes(6).toString('hex'), from, to, lend, on, adopt, wanted = () => true }) {
+    const cfg = getConfig();
+    if (cfg?.enabled !== true) throw refusal('NOT_SET_UP', 'the upload server is switched off', 409);
+    const now = status();
+    if (HOLDS.has(now.state) && now.key === loginKey(cfg)) throw refusal('RELAY_HELD', `the upload server refused the login (${now.state}): the operator looks at it at the console`, 503);
+    const through = `vps (${cfg.host})`;
+    uploading += 1;
+    try {
+      const { lines, renew } = await drive();
+      const { broker, forward } = await way(renew);
+      let told;
+      try {
+        const url = renew && `http://127.0.0.1:${forward.there}/token/${broker.nonce}`;
+        if (!wanted() || stopped) return { code: 1, detail: 'stopped', through };
+        const store = await lend();
+        const conf = ['[gdrive]', ...relayDriveLines(lines, url), '', ...store, ''].join('\n');
+        told = await run(cfg, ['promote', b64(from), b64(to), cfg.transfers, cfg.chunk_mb, b64(id)], { payload: { 'rclone.conf': conf }, forward, hold: true, on, adopt, wanted });
+      } finally {
+        broker.close();
+      }
+      if (told.code === 0) return { code: 0, detail: '', through };
+      const capped = DRIVE_CAP.test(told.stderr);
+      const said = spoken(told.stderr);
+      let detail = short(bare(said.filter((line) => /ERROR|CRITICAL|Failed|limit/i.test(line)).at(-1) ?? said.at(-1) ?? ''), 240);
+      if (!told.connected) detail = `the upload server could not be used (${status().state}): ${detail}`;
+      return { code: told.code || 1, detail: capped && !DRIVE_CAP.test(detail) ? `Drive's upload limit (750 GB a day) is reached: ${detail}` : detail, through, ...(capped ? { capped } : {}) };
+    } finally {
+      uploading -= 1;
+    }
+  }
+
   return {
     on: () => getConfig()?.enabled === true,
     code,
+    park,
+    store,
+    /** What the bucket holds at `to` ("bucket/path"), to the folder `there` of the supercomputer. */
+    bring: (asked) => store({ ...asked, back: true }),
+    promote,
     always: () => getConfig()?.enabled === true && getConfig().mode === 'always',
     host: () => getConfig()?.host,
     view() {

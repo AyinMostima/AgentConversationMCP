@@ -1,11 +1,12 @@
-// What is set up once for Google Colab and Thunder Compute, the Google Drive access that Thunder and
+// What is set up once for Backblaze B2, Google Colab and Thunder Compute, the Google Drive access that Thunder and
 // the supercomputer share, and the sources of code. The Cloud page shows what comes of it.
-import { useEffect, useState } from 'react';
-import type { ColabPlaygroundStatus, ThunderSettings, ThunderState } from './api';
-import { useConsole } from './App';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import type { B2State, ColabPlaygroundStatus, ThunderSettings, ThunderState } from './api';
+import { ConfirmDialog, useConsole } from './App';
+import { B2_TONE, b2Problem, useB2Change } from './B2';
 import { useCached } from './cached';
 import { CodeSources } from './CodeSources';
-import { ActionButton, Icon, MoreButton, Pill, Switch, formatTime } from './format';
+import { ActionButton, Icon, MoreButton, Pill, SubmitButton, Switch, formatTime, useBusy } from './format';
 import { useI18n } from './i18n';
 import { AmountField, FieldRow, Group, Row } from './SettingParts';
 import { thunderError } from './Thunder';
@@ -222,12 +223,121 @@ function Thunder() {
   );
 }
 
+/**
+ * Backblaze B2, where uploads go first: the key and the bucket. The gateway checks them when they
+ * are saved and keeps nothing that fails. The Application Key is written only: it is held in this
+ * form until it is sent, goes in the body of that one request, and never comes back.
+ */
+function B2() {
+  const { api, data, notify } = useConsole();
+  const { t } = useI18n();
+  const mcpUrl = data.service.mcp_url;
+  const { value: state, failed, put } = useCached<B2State>(mcpUrl === undefined ? undefined : `b2:${mcpUrl}`, mcpUrl === undefined ? undefined : () => api.b2State(mcpUrl));
+  const change = useB2Change(put);
+  const [editing, setEditing] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [given, setGiven] = useState({ key_id: '', key: '', bucket: '' });
+  const [problem, setProblem] = useState<ReturnType<typeof b2Problem> | null>(null);
+  const [busy, track] = useBusy();
+  const s = t.b2;
+  const group = (note: ReactNode, tools?: ReactNode, below?: ReactNode) => (
+    <Group id="b2" title="Backblaze B2" hint={s.hint}>
+      <Row title={s.access} note={note} below={below}>{tools}</Row>
+    </Group>
+  );
+  if (mcpUrl === undefined || state === null) {
+    return group(mcpUrl === undefined || failed ? s.unavailable : t.settings.colabChecking);
+  }
+  const set = state.state !== 'not_set_up';
+  const close = () => {
+    // The key does not stay in the page longer than the form is open.
+    setGiven({ key_id: '', key: '', bucket: '' });
+    setProblem(null);
+    setEditing(false);
+  };
+  const open = () => {
+    if (editing) return close();
+    setGiven({ key_id: '', key: '', bucket: state.bucket ?? '' });
+    setProblem(null);
+    return setEditing(true);
+  };
+  const keyId = given.key_id.trim();
+  const bucket = given.bucket.trim();
+  const ready = bucket !== '' && (set ? keyId !== '' || given.key !== '' || bucket !== state.bucket : keyId !== '' && given.key !== '');
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!ready || busy) return;
+    setProblem(null);
+    // What is left empty is not sent: the gateway keeps what it has.
+    const body = { ...(keyId !== '' ? { key_id: keyId } : {}), ...(given.key !== '' ? { key: given.key } : {}), bucket };
+    void track(api.b2(mcpUrl, 'save', body).then(
+      (next) => {
+        put(next);
+        close();
+        notify('ok', s.saved);
+      },
+      (error: unknown) => setProblem(b2Problem(error, t)),
+    ));
+  };
+  const facts = set ? [s.facts(state.bucket ?? '-', state.key_id ?? '-'), state.saved_at !== undefined ? s.factSaved(formatTime(state.saved_at, t.dateLocale)) : null, state.checked?.at !== undefined ? s.factChecked(formatTime(state.checked.at, t.dateLocale)) : null].filter((part) => part !== null).join(' \u00b7 ') : s.enterFirst;
+  return group(
+    <><Pill tone={B2_TONE[state.state] ?? 'warn'}>{s.state[state.state] ?? state.state}</Pill><span className="setting-brief">{facts}</span></>,
+    <>
+      {set && <ActionButton className="btn btn-quiet btn-sm" onAction={() => change('check', undefined, s.checked)}>{s.checkAgain}</ActionButton>}
+      <button type="button" className={`btn btn-sm ${set ? 'btn-quiet' : ''} ${editing ? 'is-open' : ''}`} aria-expanded={editing} onClick={open}>{set ? t.thunderSetup.replace : t.thunderSetup.enter}</button>
+      {set && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setRemoving(true)}>{t.thunderSetup.remove}</button>}
+    </>,
+    <div className="setting-drive">
+      {editing && (
+        <form className="thunder-setup-form b2-form" onSubmit={submit} autoComplete="off">
+          <div className="field-row">
+            <label className="field">
+              <span>{s.keyIdField}</span>
+              <input type="text" className="mono" name="b2-key-id" autoComplete="off" spellCheck={false} autoFocus maxLength={40} value={given.key_id} placeholder={set && state.key_id !== undefined ? s.keyIdKept(state.key_id) : ''} onChange={(event) => setGiven({ ...given, key_id: event.target.value })} />
+            </label>
+            <label className="field">
+              <span>{s.bucketField}</span>
+              <input type="text" className="mono" name="b2-bucket" autoComplete="off" spellCheck={false} maxLength={63} value={given.bucket} placeholder="my-bucket" onChange={(event) => setGiven({ ...given, bucket: event.target.value })} />
+            </label>
+          </div>
+          <label className="field">
+            <span>{s.keyField}</span>
+            <input type="password" className="mono" name="b2-application-key" autoComplete="new-password" spellCheck={false} maxLength={200} value={given.key} placeholder={set ? s.keyKept : s.keyPlaceholder} aria-invalid={problem !== null ? true : undefined} onChange={(event) => setGiven({ ...given, key: event.target.value })} />
+          </label>
+          <p className="thunder-setup-hint">{s.formHint}</p>
+          {problem !== null && (
+            <div className="b2-problem" role="alert">
+              <p className="form-error"><Icon name="alert" size={15} />{problem.text}</p>
+              {problem.detail !== undefined && <p className="thunder-setup-hint">{problem.detail}</p>}
+              {problem.missing.length > 0 && <p className="b2-missing"><span>{s.missing}</span>{problem.missing.map((one) => <span className="tag mono" key={one}>{one}</span>)}</p>}
+            </div>
+          )}
+          <div className="thunder-setup-foot">
+            <SubmitButton busy={busy} disabled={!ready}>{t.common.save}</SubmitButton>
+            <button type="button" className="btn btn-quiet" onClick={close}>{t.common.cancel}</button>
+          </div>
+        </form>
+      )}
+      {removing && (
+        <ConfirmDialog
+          title={s.removeTitle}
+          message={s.removeMsg}
+          confirmLabel={t.thunderSetup.remove}
+          onClose={() => setRemoving(false)}
+          onConfirm={() => change('remove', undefined, s.removed).then((next) => { if (next !== undefined) close(); })}
+        />
+      )}
+    </div>,
+  );
+}
+
 export function CloudSettings() {
   const { api, data } = useConsole();
   const { t } = useI18n();
   const s = t.settings.cloudSet;
   return (
     <div className="setting-groups">
+      <B2 />
       <Group id="drive" title="Google Drive" hint={s.driveHint}>
         <ThunderSetup part="drive" />
       </Group>

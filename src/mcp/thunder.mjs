@@ -18,7 +18,7 @@ import {
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { systemNotification } from './alerts.mjs';
-import { driveUsable } from './thunder-setup.mjs';
+import { confOnly, driveUsable } from './thunder-setup.mjs';
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'thunder');
 // Where Colab mounts Drive; Thunder instances mount it there too.
@@ -767,7 +767,9 @@ export function startThunder({
       const confPath = join(dir, 'rclone.conf');
       if (!existsSync(confPath))
         throw new Refusal('SETUP_INCOMPLETE', 'Drive is not set up at the console');
-      const conf = readFileSync(confPath, 'utf8');
+      // Only the remote that is mounted goes there, with what it is built on: the operator's other remotes stay here.
+      const conf = confOnly(readFileSync(confPath, 'utf8'), remote);
+      if (conf === undefined) throw new Refusal('INVALID_ARGUMENT', `the Drive settings hold no remote named ${String(remote).split(':')[0]}`, {}, 409);
       const marker = `AGORA_${randomBytes(6).toString('hex')}`;
       input += `(umask 077; mkdir -p ~/.config/rclone; cat > ~/.config/rclone/rclone.conf <<'${marker}'\n${conf}\n${marker}\n)\n`;
     }
@@ -1014,6 +1016,8 @@ export function startThunder({
   }
   // Jobs that compute_exec still runs on an instance (set by the exec layer).
   let jobsOn = () => [];
+  // Where files Drive did not take are put meanwhile: the supercomputer (set by the service).
+  let parker;
   // Instances being deleted: no new work goes to them.
   const deleting = new Set();
   async function remove(args, who, operator = false) {
@@ -1063,7 +1067,7 @@ export function startThunder({
         throw new Refusal(
           'DRIVE_BUSY',
           unsent
-            ? `${unsent} files written there never reached Drive: mount Drive again (op drive) to send them, or pass force true to lose them.`
+            ? (instance.parked?.state === 'checked' ? `${unsent} files written there never reached Drive; ${instance.parked.files} were parked on the supercomputer (${instance.parked.to}) at ${instance.parked.at}, checked there, and go on to Drive from there: force true loses nothing written before then.` : instance.parked?.state === 'parking' ? `${unsent} files written there never reached Drive and are being parked on the supercomputer (${instance.parked.to}): wait for AGORA's word that they are checked there.` : `${unsent} files written there never reached Drive: op park puts them on the supercomputer (they go on to Drive from there), mount Drive again (op drive) to send them, or pass force true to lose them.`)
             : 'Drive uploads are still pending. Retry later or pass force true to lose pending uploads.',
         );
       }
@@ -1149,6 +1153,61 @@ export function startThunder({
       if (!['mount', 'status', 'unmount'].includes(a.action))
         throw new Refusal('INVALID_ARGUMENT', 'drive action is mount, status or unmount');
       return driveAction(i, a.action, { remote: a.remote, path: a.path });
+    }
+    if (op === 'park') {
+      // Files written to Drive there that Drive did not take (its daily limit): put on the
+      // supercomputer through the operator's server, and sent on to Drive from there later.
+      const i = resolveInstance(a.instance);
+      if (!operator) ensureMine(i, who);
+      if (parker === undefined) throw new Refusal('NOT_SET_UP', 'the supercomputer is not set up in AGORA', {}, 409);
+      const running = jobsOn(i);
+      if (running.length > 0 && a.force !== true) throw new Refusal('JOB_RUNNING', `jobs still run there (${running.join(', ')}) and may still write: park once they have ended, or pass force true`, { run_ids: running }, 409);
+      const mount = String(i.drive?.remote ?? defaultDriveRemote(await setupState())).split(':')[0];
+      const listed = async (hash) => {
+        const result = await ssh(i, `[ -d "$HOME/.cache/rclone/vfsMeta" ] || { echo PARK_LISTED; exit 0; }
+cd "$HOME/.cache/rclone" || { echo 'PARK_BAD the cache of rclone cannot be read'; exit 0; }
+L=$(grep -rlE '"Dirty": *true' vfsMeta); [ $? -le 1 ] || { echo 'PARK_BAD the list of unsent files cannot be read'; exit 0; }
+printf '%s\\n' "$L" | while IFS= read -r M; do
+  [ -n "$M" ] || continue
+  R="\${M#vfsMeta/}"; F="vfs/$R"
+  [ -f "$F" ] || { printf 'PARK_BAD no data for %s\\n' "$R"; continue; }
+  S=$(stat -c %s "$F") || { printf 'PARK_BAD unreadable %s\\n' "$R"; continue; }
+  if [ ${hash ? 1 : 0} = 1 ]; then H=$(nice -n 10 sha256sum "$F" | cut -c1-64); [ \${#H} = 64 ] || { printf 'PARK_BAD unreadable %s\\n' "$R"; continue; }; else H=-; fi
+  printf 'F %s %s %s\\n' "$S" "$H" "$R"
+done
+echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
+        if (!/PARK_LISTED/.test(result.stdout)) throw new Refusal('UNREACHABLE', `the instance did not answer: ${short(result.stderr, 200)}`, {}, 502);
+        const bad = result.stdout.split('\n').filter((line) => line.startsWith('PARK_BAD ')).map((line) => line.slice(9));
+        const files = result.stdout.split('\n').flatMap((line) => {
+          const one = /^F (\d+) ([0-9a-f]{64}|-) (.+)$/.exec(line);
+          return one && one[3].startsWith(`${mount}/`) ? [{ size: Number(one[1]), sha256: one[2], path: one[3] }] : [];
+        });
+        // Nothing is parked while a file it should take cannot be read: it would be left behind unsaid.
+        if (hash && bad.length > 0) throw new Error(`${bad.length} unsent files there cannot be read: ${bad.slice(0, 3).join('; ')}`);
+        return Object.assign(files, { bad });
+      };
+      const found = await listed(false);
+      if (found.bad.length > 0) throw new Refusal('UNREADABLE', `${found.bad.length} unsent files there cannot be read, so they cannot be parked: ${found.bad.slice(0, 3).join('; ')}`, { unreadable: found.bad.slice(0, 20) }, 409);
+      const gb = Math.round(found.reduce((sum, one) => sum + one.size, 0) / 1e7) / 100;
+      if (found.length === 0) return { files: 0, note: 'every file written to Drive there has reached it: nothing to park' };
+      const to = String(a.to ?? 'hpc:pi');
+      if (a.yes !== true) {
+        return { preview: { instance: i.name, files: found.length, gb, to, way: "the operator's server copies them from the instance to the supercomputer's data node; nothing passes this computer", note: 'the instance keeps its files. AGORA writes when they are on the supercomputer, checked; from then on stopping or deleting the instance loses nothing of them, and they go on to Drive by themselves once Drive takes uploads again' } };
+      }
+      const machine = { host: i.ip, port: i.port, user: config.ssh_user || 'ubuntu', key: readFileSync(i.key_file ?? keyFile(), 'utf8'), known: existsSync(hostsFile(i)) ? readFileSync(hostsFile(i), 'utf8') : '' };
+      if (!machine.host || !machine.port || machine.known.trim() === '') throw new Refusal('SSH_UNAVAILABLE', 'the instance has not been reached by ssh from here yet: run a command there first (op run)', {}, 409);
+      // Said to be safe only once the supercomputer has checked them.
+      const settled = (state) => {
+        if (i.parked?.parking === started?.parking) {
+          i.parked = { ...i.parked, state };
+          saveRegistry();
+        }
+      };
+      let started;
+      started = await parker({ place: to, name: i.name, machine, root: '.cache/rclone/vfs', list: () => listed(true), owner: who, by: who.label ?? who.window ?? 'session', settled: (state) => setImmediate(() => settled(state)) });
+      i.parked = { ...started, state: 'parking', files: found.length, gb, at: new Date().toISOString() };
+      saveRegistry();
+      return { ...started, files: found.length, gb, note: "runs on: the instance's files are hashed there, copied and checked on the supercomputer; AGORA writes when that is done" };
     }
     if (op === 'ports') {
       const i = resolveInstance(a.instance);
@@ -1815,6 +1874,9 @@ export function startThunder({
     handle,
     console: consoleCall,
     told: () => postState(),
+    parkWith(fn) {
+      parker = fn;
+    },
     // What compute_exec needs: an instance of the caller, a shell on it, Drive where Colab has it.
     exec: {
       instance(key, who) {

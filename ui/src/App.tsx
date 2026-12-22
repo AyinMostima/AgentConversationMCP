@@ -9,6 +9,7 @@ import { ManageView } from './Manage';
 import { OverviewView } from './Overview';
 import { RunningView } from './Running';
 import { SettingsView, type SettingsTab } from './Settings';
+import { StorageView } from './Storage';
 import { CloudView } from './Cloud';
 import { ActionButton, AvatarContext, Icon, Pill } from './format';
 import { Guard } from './Guard';
@@ -26,7 +27,7 @@ const TOAST_LIFE = { ok: 3200, danger: 7000 };
 type Connection = 'connecting' | 'live' | 'reconnecting';
 type Theme = 'system' | 'light' | 'dark';
 // 'thunder' is the earlier name of the cloud view: still shown as it.
-type View = 'workspace' | 'overview' | 'running' | 'cloud' | 'thunder' | 'manage' | 'agents' | 'events' | 'settings';
+type View = 'workspace' | 'overview' | 'running' | 'cloud' | 'storage' | 'thunder' | 'manage' | 'agents' | 'events' | 'settings';
 
 interface Toast {
   id: number;
@@ -508,6 +509,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
     { id: 'overview', label: t.nav.overview, icon: 'chart' },
     { id: 'running', label: t.nav.running, icon: 'terminal' },
     { id: 'cloud', label: t.nav.cloud, icon: 'cloud' },
+    { id: 'storage', label: t.nav.storage, icon: 'archive' },
     { id: 'manage', label: t.nav.manage, icon: 'checks' },
     { id: 'agents', label: t.nav.agents, icon: 'agents', badge: pending },
     { id: 'events', label: t.nav.events, icon: 'pulse' },
@@ -575,6 +577,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
               {view === 'overview' && <OverviewView />}
               {view === 'running' && <RunningView />}
               {(view === 'cloud' || view === 'thunder') && <CloudView />}
+              {view === 'storage' && <StorageView />}
               {view === 'manage' && <ManageView />}
               {view === 'agents' && <AgentsView />}
               {view === 'events' && <EventsView />}

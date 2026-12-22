@@ -5,8 +5,8 @@
 // Run: node --test test/mcp/lean.spec.mjs
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
+import { TOOL_CONTRACT } from '../../src/mcp/tools.mjs';
 
 // What all clients carry at all times, in bytes. Raise a budget only for something a
 // caller cannot do without; a longer explanation is not that.
@@ -26,7 +27,18 @@ const INSTRUCTIONS_BYTES = 2200;
 // code ledger: one tool for both, which no caller can do without) and the Drive refusals it brought.
 // 38300: raised for hpc_call (the supercomputer's queues, jobs, files and billing, which no caller can
 // reach otherwise; the operator asked that sessions can work all of it) and its targets in compute_exec.
-const TOOL_LIST_BYTES = 38300;
+// 38600: raised for Drive's daily upload limit (hpc_call drive_cap and held, thunder_call park): the operator
+// asked that every session knows to keep data on the supercomputer, recorded, while Drive refuses it.
+// 39500: raised for b2_call (the operator's Backblaze B2 bucket, where uploads go first) and compute_exec's
+// important: the operator asked that every session uploads to B2 first and keeps core results on B2 and Drive.
+// 39600: raised for b2_call stores (B2, Drive and the supercomputer's disks with their limits), compute_exec's
+// b2_in and hpc_call's copies to and from the bucket: the operator asked that the state and the limits of every
+// store are told, and that machines use what is in the bucket. The older texts were shortened to make room.
+const TOOL_LIST_BYTES = 39600;
+// The tool list as of this contract number. A client keeps the list it was given until its bridge tells it the
+// number changed: a tool added, removed or changed without a new number is one no running session ever sees.
+// When this fails: raise TOOL_CONTRACT (src/mcp/tools.mjs) and kToolContract (src/core/control_service.hpp), then put both here.
+const TOOL_LIST_AS_OF = { contract: 24, digest: '5bd696587370e389' };
 const DESCRIPTION_BYTES = 1100;
 
 const runId = randomBytes(4).toString('hex');
@@ -88,7 +100,7 @@ describe('what a session is handed stays lean', { concurrency: false }, () => {
       assert.ok(instructions.includes(word), `the instructions name ${word}`);
     }
     const { tools } = await codex.listTools();
-    assert.equal(tools.length, 37);
+    assert.equal(tools.length, 38);
     assert.ok(bytes(tools) <= TOOL_LIST_BYTES, `the tool list is ${bytes(tools)} bytes`);
     for (const listed of tools) {
       assert.ok(listed.description.length > 20 && bytes(listed.description) <= DESCRIPTION_BYTES, `${listed.name}: ${bytes(listed.description)} bytes of description`);
@@ -102,6 +114,14 @@ describe('what a session is handed stays lean', { concurrency: false }, () => {
     const send = tools.find((listed) => listed.name === 'send_message');
     assert.deepEqual([send.inputSchema.properties.body.minLength, send.inputSchema.properties.body.maxLength], [1, 65536]);
     assert.deepEqual(send.inputSchema.required, ['conversation_id', 'body', 'idempotency_key']);
+  });
+
+  it('gives the tool list a new contract number whenever it changes, the same number in the core', async () => {
+    const { tools } = await codex.listTools();
+    const digest = createHash('sha256').update(JSON.stringify(tools.map((one) => [one.name, one.description, one.inputSchema]))).digest('hex').slice(0, 16);
+    assert.deepEqual({ contract: TOOL_CONTRACT, digest }, TOOL_LIST_AS_OF, 'the tool list changed: raise TOOL_CONTRACT and kToolContract, then update TOOL_LIST_AS_OF');
+    const core = Number(/kToolContract = (\d+);/.exec(readFileSync(join(repoRoot, 'src', 'core', 'control_service.hpp'), 'utf8'))?.[1]);
+    assert.equal(core, TOOL_CONTRACT, 'kToolContract in src/core/control_service.hpp');
   });
 
   it('gives a conversation the shared rules once per version, then a pointer to them', async () => {

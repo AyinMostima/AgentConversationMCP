@@ -7,6 +7,9 @@
 #   drive.sh unmount MOUNTPOINT CONF WORK         waits for uploads, unmounts, removes CONF
 #   drive.sh copy    FROM TO CONF WORK            starts a copy that goes on by itself; removes CONF at its end
 #   drive.sh copying WORK                         how that copy stands
+#   drive.sh b2reach                              whether Backblaze B2 answers from here
+#   drive.sh b2copy  FROM TO CONF WORK [keep]     the same copy, between this machine and the bucket;
+#                                                 keep: a file that is there with other content stays (an error)
 #   drive.sh reach                                whether Google Drive answers from here
 #   drive.sh probe                                the same, and what a mount needs besides
 # Traffic goes from this machine to Google, through one of AGORA_PROXY (a list) where there is no
@@ -67,7 +70,56 @@ net() {
   return 1
 }
 
+# Backblaze B2 from here: as the environment says (the data nodes name the platform's proxy), or
+# through one of the cluster's proxies. Only with a certificate of a public issuer: a proxy that
+# answers with one of its own would read the key along, and is not used.
+B2_URL="${AGORA_B2_URL:-https://api.backblazeb2.com/b2api/v4/b2_authorize_account}"
+b2answers() {
+  local SAID
+  SAID=$(curl -sv -o /dev/null --max-time 10 "$B2_URL" 2>&1) || return 1
+  [ -n "${AGORA_B2_ANY_ISSUER:-}" ] || grep -qiE "issuer:.*(Let's Encrypt|ISRG|DigiCert|Sectigo|GlobalSign|Amazon|Google Trust|GoDaddy|Entrust)" <<< "$SAID"
+}
+b2net() {
+  local P
+  if b2answers; then if [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ]; then echo B2_NET=PROXY; else echo B2_NET=DIRECT; fi; return 0; fi
+  for P in ${AGORA_PROXY:-}; do
+    export http_proxy="$P" https_proxy="$P" HTTP_PROXY="$P" HTTPS_PROXY="$P" no_proxy=localhost,127.0.0.1
+    if b2answers; then echo B2_NET=PROXY; return 0; fi
+  done
+  echo B2_NET=NONE; return 1
+}
+# A copy that goes on by itself: its sign of life, its log, its end, and CONF gone with it.
+goes_on() {
+  setsid bash -c '
+    rclone copy "$FROM" "$TO" --config "$CONF" --exclude "*.agora-secret" $FLAGS --retries 5 --low-level-retries 20 --stats 15s --stats-one-line \
+      --stats-log-level NOTICE </dev/null >"$WORK/copy.log" 2>&1 & P=$!
+    while kill -0 "$P" 2>/dev/null; do
+      touch "$WORK/beat"
+      [ -e "$WORK/stop" ] && kill "$P" 2>/dev/null
+      sleep 2
+    done
+    wait "$P"; E=$?
+    rm -f "$CONF"
+    echo "$E" > "$WORK/exit"' </dev/null >/dev/null 2>&1 &
+  echo COPY=STARTED
+}
+
 case "$ACTION" in
+b2reach)
+  b2net || exit 46
+  ;;
+b2copy)
+  FROM="$1"; TO="$2"; CONF="$3"; WORK="$4"
+  if [ -e "$WORK/beat" ]; then echo COPY=STARTED; exit 0; fi
+  command -v rclone >/dev/null 2>&1 || { rm -f "$CONF"; echo COPY=NO_RCLONE; exit 44; }
+  b2net || { rm -f "$CONF"; echo COPY=NO_NET; exit 46; }
+  mkdir -p "$WORK" && touch "$WORK/beat" || exit 1
+  # Nothing is ever deleted by a copy; large files go in parts of 64 MB, four at a time.
+  FLAGS="--transfers 4 --checkers 8 --b2-chunk-size 64M --b2-upload-cutoff 200M --b2-upload-concurrency 4"
+  [ "${5:-}" != keep ] || FLAGS="$FLAGS --immutable"
+  export FROM TO CONF WORK FLAGS
+  goes_on
+  ;;
 reach)
   net || exit 46
   ;;
@@ -153,20 +205,9 @@ copy)
   command -v rclone >/dev/null 2>&1 || { rm -f "$CONF"; echo COPY=NO_RCLONE; exit 44; }
   net || { rm -f "$CONF"; echo COPY=NO_NET; exit 46; }
   mkdir -p "$WORK" && touch "$WORK/beat" || exit 1
-  export FROM TO CONF WORK
-  setsid bash -c '
-    rclone copy "$FROM" "$TO" --config "$CONF" --exclude "*.agora-secret" --transfers 4 --checkers 4 --drive-chunk-size 32M \
-      --drive-stop-on-upload-limit --retries 5 --low-level-retries 20 --stats 15s --stats-one-line \
-      --stats-log-level NOTICE </dev/null >"$WORK/copy.log" 2>&1 & P=$!
-    while kill -0 "$P" 2>/dev/null; do
-      touch "$WORK/beat"
-      [ -e "$WORK/stop" ] && kill "$P" 2>/dev/null
-      sleep 2
-    done
-    wait "$P"; E=$?
-    rm -f "$CONF"
-    echo "$E" > "$WORK/exit"' </dev/null >/dev/null 2>&1 &
-  echo COPY=STARTED
+  FLAGS="--transfers 4 --checkers 4 --drive-chunk-size 32M --drive-stop-on-upload-limit"
+  export FROM TO CONF WORK FLAGS
+  goes_on
   ;;
 copying)
   WORK="$1"

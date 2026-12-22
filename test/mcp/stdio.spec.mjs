@@ -92,7 +92,7 @@ describe('MCP stdio bridge', { concurrency: false }, () => {
   it('exposes the same tools and reaches the same store as an HTTP client', async () => {
     const stdio = await connectStdio(['--no-autostart'], { ACM_SESSION_TOKEN: tokens.stdio });
     const names = (await stdio.listTools()).tools.map((tool) => tool.name).sort();
-    assert.equal(names.length, 37);
+    assert.equal(names.length, 38);
     assert.ok(names.includes('code_version'));
     assert.ok(names.includes('check_in') && names.includes('update_task') && names.includes('direct_message'));
     assert.ok(names.includes('send_message') && names.includes('get_inbox'));
@@ -478,7 +478,7 @@ describe('MCP stdio bridge as a relay', { concurrency: false }, () => {
     state.listUnavailable = true;
     try {
       const fallback = (await client.listTools()).tools.map((entry) => entry.name);
-      assert.equal(fallback.length, 37);
+      assert.equal(fallback.length, 38);
       assert.ok(fallback.includes('check_in') && fallback.includes('code_version'));
     } finally {
       state.listUnavailable = false;

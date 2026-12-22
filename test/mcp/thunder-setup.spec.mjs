@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
-import { classifyDrive, driveUsable, httpCall, parseRcloneConf, scrub, thunderSetup, usableState } from '../../src/mcp/thunder-setup.mjs';
+import { classifyDrive, confOnly, driveUsable, httpCall, parseRcloneConf, scrub, thunderSetup, usableState } from '../../src/mcp/thunder-setup.mjs';
 
 const TOKEN = 'tnr_test_token_0123456789abcdef';
 const SECRET = 'GOCSPX-test-secret-abcdef';
@@ -287,6 +287,27 @@ describe('Thunder Compute setup', () => {
     assert.equal(classifyDrive(CLIENT_JSON).kind, 'client');
     assert.equal(classifyDrive(CONF).kind, 'rclone');
     assert.equal(scrub(`failed with ${TOKEN}`, [TOKEN]), 'failed with ***');
+  });
+});
+
+describe('what of the Drive settings goes to a machine', () => {
+  const conf = ['[Team Drive]', 'type = drive', 'token = TEAM', '', '[Drive]', 'type = drive', 'token = PLAIN', '', '[sec]', 'type = crypt', 'remote = Team Drive:data', 'password = P', '',
+    '[b2]', 'type = b2', 'key = SECRET', '', '[u]', 'type = union', 'upstreams = sec:a "Team Drive:x y":ro', '', '[c]', 'type = combine', 'upstreams = docs=Drive:d "my files=sec:f"', '',
+    '[w]', 'type = crypt', 'remote = sec:folder b2:archive', '', '[local]', 'type = alias', 'remote = /data/b2:x', ''].join('\n');
+  const names = (text) => [...(text ?? '').matchAll(/^\[(.+)\]$/gm)].map((found) => found[1]);
+  it('is the remote that is mounted and what it is built on, by name even with spaces, and nothing else', () => {
+    assert.deepEqual(names(confOnly(conf, 'Drive:')), ['Drive']);
+    assert.deepEqual(names(confOnly(conf, 'Team Drive:folder')), ['Team Drive']);
+    // Built on "Team Drive", not on the remote whose name ends the same way.
+    assert.deepEqual(names(confOnly(conf, 'sec:')), ['sec', 'Team Drive']);
+    assert.deepEqual(names(confOnly(conf, 'u:')), ['u', 'sec', 'Team Drive']);
+    assert.deepEqual(names(confOnly(conf, 'c:')), ['c', 'Drive', 'sec', 'Team Drive']);
+    // A path that looks like another remote names none: the bucket's key stays here.
+    assert.deepEqual(names(confOnly(conf, 'w:')), ['w', 'sec', 'Team Drive']);
+    assert.deepEqual(names(confOnly(conf, 'local:')), ['local']);
+    for (const one of ['Drive:', 'sec:', 'u:', 'c:', 'w:', 'local:']) assert.ok(!confOnly(conf, one).includes('SECRET'), one);
+    assert.ok(confOnly(conf, 'sec:').includes('password = P') && confOnly(conf, 'sec:').includes('token = TEAM'));
+    assert.equal(confOnly(conf, 'gone:'), undefined);
   });
 });
 

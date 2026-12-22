@@ -11,7 +11,7 @@ const MAX_OUT = 64 * 1024 * 1024;
 const NEWLINE = 10;
 
 /** Why a login failed, from what ssh said. */
-export function classify(stderr, timedOut = false) {
+export function classify(stderr, timedOut = false, letIn = false) {
   const text = String(stderr ?? '');
   // tabby-pipe.mjs: a login lent by Tabby.
   if (/^tabby: no session/m.test(text)) return 'no_session';
@@ -20,6 +20,9 @@ export function classify(stderr, timedOut = false) {
   if (/REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed/i.test(text)) return 'host_key';
   if (/invalid format|error in libcrypto|not accessible|No such file or directory.*(?:key|id_)/i.test(text) && /Permission denied/i.test(text)) return 'key_unreadable';
   if (/Permission denied|Too many authentication failures|certificate.*(?:expired|invalid)/i.test(text)) return 'denied';
+  // Let in, and no shell yet: a busy login node takes its time over its profile scripts. There is
+  // nothing to confirm, and trying again costs nothing (ssh says "Authenticated to" at LogLevel=VERBOSE).
+  if (timedOut && (letIn || /^Authenticated to /m.test(text))) return 'slow';
   if (/timed out|refused|resolve hostname|unreachable|reset|closed by|lost connection|aborted/i.test(text)) return 'unreachable';
   // Connected, and nobody answered the login: the platform is waiting for a confirmation.
   if (timedOut) return 'confirm';
@@ -34,7 +37,7 @@ export class ShellError extends Error {
 }
 
 class Connection {
-  constructor(executable, args, { loginMs, env }) {
+  constructor(executable, args, { loginMs, slowMs = 0, env }) {
     this.busy = true;
     this.dead = false;
     this.usedAt = Date.now();
@@ -44,6 +47,7 @@ class Connection {
     this.child.stdin.on('error', () => undefined);
     this.child.stderr.on('data', (chunk) => {
       this.stderr = `${this.stderr}${chunk}`.slice(-4000);
+      if (!this.letIn && /^Authenticated to /m.test(this.stderr)) this.letIn = true;
     });
     this.child.stdout.on('data', (chunk) => this.take(chunk));
     this.child.on('error', (error) => {
@@ -52,10 +56,12 @@ class Connection {
     });
     this.child.on('close', () => this.end());
     const mark = `AGORA_${randomBytes(9).toString('hex')}`;
-    this.ready = this.expect(mark, loginMs).then((seen) => {
+    // Once let in, the shell is waited for longer: what is slow then is the node, not the login.
+    this.ready = this.expect(mark, loginMs, () => (this.letIn ? slowMs : 0)).then((seen) => {
       if (seen.ok) return;
       this.close();
-      throw new ShellError(classify(this.stderr, seen.timedOut), this.stderr.trim().split('\n').slice(-3).join(' ').slice(0, 300) || (seen.timedOut ? 'the login was not answered' : 'the connection closed'));
+      const said = this.stderr.trim().split('\n').filter((line) => !/^(?:Authenticated to |Transferred: |Bytes per second: )/.test(line)).slice(-3).join(' ').slice(0, 300);
+      throw new ShellError(classify(this.stderr, seen.timedOut, this.letIn), said || (seen.timedOut ? (this.letIn ? 'let in, and no shell started in time' : 'the login was not answered') : 'the connection closed'));
     });
     this.child.stdin.write(`printf '\\n${mark} 0 \\n'\n`);
   }
@@ -73,11 +79,18 @@ class Connection {
   }
 
   // Collects output until the line that starts with `mark`: "<mark> <exit> <stderr, base64>".
-  expect(mark, timeoutMs) {
+  // `more()`: asked once when the time is up, how much longer to wait (0: no longer).
+  expect(mark, timeoutMs, more = () => 0) {
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.waiting?.done({ ok: false, timedOut: true });
-      }, timeoutMs);
+      let timer;
+      const arm = (ms, last) => {
+        timer = setTimeout(() => {
+          const extra = last ? 0 : more();
+          if (extra > 0) arm(extra, true);
+          else this.waiting?.done({ ok: false, timedOut: true });
+        }, ms);
+      };
+      arm(timeoutMs, false);
       const waiting = {
         mark: Buffer.from(`\n${mark} `),
         chunks: [],
@@ -149,7 +162,7 @@ else printf '\\n${mark} 125 '; printf '%s' 'the command could not be written to 
  * denied, confirm, host_key, key_permissions, key_unreadable, unreachable (no login); lost,
  * timeout, too_long (it may have run). `retry`: run it once more on a new login when it was lost.
  */
-export function shellPool({ launch, connect = (host, attempt) => attempt(launch(host)), dear = () => false, idleMs = 5 * 60_000, dearIdleMs = 4 * 3600_000, patienceMs = 15_000, perHost = 2, loginMs = 75_000 }) {
+export function shellPool({ launch, connect = (host, attempt) => attempt(launch(host)), dear = () => false, idleMs = 5 * 60_000, dearIdleMs = 4 * 3600_000, patienceMs = 15_000, perHost = 2, loginMs = 75_000, slowMs = 0, keptMs = () => undefined }) {
   const hosts = new Map();
   let stopped = false;
   const of = (host) => {
@@ -159,7 +172,7 @@ export function shellPool({ launch, connect = (host, attempt) => attempt(launch(
   const sweep = setInterval(() => {
     for (const [host, entry] of hosts) {
       for (const one of entry.open) {
-        if (!one.busy && Date.now() - one.usedAt > (dear(host) ? dearIdleMs : idleMs)) one.close();
+        if (!one.busy && Date.now() - one.usedAt > (dear(host) ? dearIdleMs : keptMs(host) ?? idleMs)) one.close();
       }
       entry.open = entry.open.filter((one) => !one.dead);
     }
@@ -205,7 +218,7 @@ export function shellPool({ launch, connect = (host, attempt) => attempt(launch(
     entry.opening.add(opening);
     const attempt = async ([executable, args, own = {}]) => {
       if (opening.closed) throw new ShellError('lost', 'closed');
-      opening.made = new Connection(executable, args, { loginMs: own.loginMs ?? loginMs, env: own.env });
+      opening.made = new Connection(executable, args, { loginMs: own.loginMs ?? loginMs, slowMs, env: own.env });
       try {
         await opening.made.ready;
       } catch (error) {

@@ -35,8 +35,11 @@ const instant = z
 // Version of the tool contract below: raise it whenever a tool is added or
 // removed or the parameters of one change, together with kToolContract in
 // src/core/control_service.hpp. A client keeps the bridge it started with, so
-// this is how the console recognises one that has to be restarted.
-export const TOOL_CONTRACT = 23;
+// this is how the console recognises one that has to be restarted, and how a
+// bridge knows to tell its client to list the tools again (no reconnect needed).
+// test/mcp/lean.spec.mjs holds the list's digest beside this number: a change of
+// the list without a new number fails there.
+export const TOOL_CONTRACT = 24;
 
 const toWindows = z
   .array(z.string().min(1))
@@ -311,7 +314,7 @@ export const TOOLS = [
     readOnly: false,
     input: {
       conversation_id: conversationId,
-      summary: z.string().min(1).max(6000).optional().describe('Plain text, at most 6000 characters'),
+      summary: z.string().min(1).max(6000).optional().describe('Plain text, at most 6000 bytes (UTF-8)'),
       upto_seq: z.number().int().min(1).optional().describe('Last sequence number the digest covers; default the latest'),
       keep: z.array(z.number().int().min(1)).max(200).optional().describe('Sequence numbers'),
       drop: z.array(z.number().int().min(1)).max(200).optional().describe('Sequence numbers'),
@@ -428,18 +431,18 @@ export const TOOLS = [
   {
     name: 'thunder_call',
     title: 'Thunder Compute operation',
-    description: 'Thunder operations. Previews until args.yes: create {name, gpu, gpus?, vcpus?, disk_gb?, template?, snapshot?, hours?}, delete {instance, force?}, snapshot {instance, name}, delete_snapshot {snapshot}, ports {instance, add?, remove?}, stop_sandbox {id}. Other ops: keep {instance, hours|null}, run {instance, command, timeout_sec?}, drive {instance, action: mount|status|unmount, remote?} (mounts at /content/drive/MyDrive, as on Colab), catalog {}, sandboxes {}. Instance accepts a name, id or uuid from thunder_status. Only your instances may change, except any session may keep one or delete one AGORA flagged idle (owner notified). Limits belong to the operator. Code, files and long jobs: compute_exec. Refusals include OVER_LIMIT (ask the operator), THUNDER_LOCKED, SETUP_INCOMPLETE, DRIVE_BUSY, DRIVE_NO_FUSE, DRIVE_MOUNTED (unmount before a snapshot), JOB_RUNNING.',
+    description: 'Thunder operations. Previews until args.yes: create {name, gpu, gpus?, vcpus?, disk_gb?, template?, snapshot?, hours?}, delete {instance, force?}, snapshot {instance, name}, delete_snapshot {snapshot}, ports {instance, add?, remove?}, stop_sandbox {id}, park {instance, to?} (Drive-refused files to hpc, sent on later). Other ops: keep {instance, hours|null}, run {instance, command, timeout_sec?}, drive {instance, action: mount|status|unmount, remote?} (mounts at /content/drive/MyDrive, as on Colab), catalog {}, sandboxes {}. Instance: name, id or uuid. Only your instances may change, except any session may keep one or delete one AGORA flagged idle (owner notified). Limits belong to the operator. Code, files and long jobs: compute_exec. Refusals include OVER_LIMIT (ask the operator), THUNDER_LOCKED, SETUP_INCOMPLETE, DRIVE_BUSY, DRIVE_NO_FUSE, DRIVE_MOUNTED (unmount before a snapshot), JOB_RUNNING.',
     readOnly: false,
     gateway: true,
     input: {
-      op: z.enum(['create', 'delete', 'keep', 'run', 'drive', 'snapshot', 'delete_snapshot', 'ports', 'catalog', 'sandboxes', 'stop_sandbox']),
+      op: z.enum(['create', 'delete', 'keep', 'run', 'drive', 'snapshot', 'delete_snapshot', 'ports', 'catalog', 'sandboxes', 'stop_sandbox', 'park']),
       args: z.record(z.string(), z.any()).optional().describe('Operation arguments; set yes true to execute a preview'),
     },
   },
   {
     name: 'compute_exec',
     title: 'Run code on Colab, Thunder or the supercomputer',
-    description: 'Work on a Colab runtime or Thunder instance, Colab paths on both (/content/work/<run_id>, Drive at /content/drive/MyDrive). Previews until args.yes. exec {command, python?, cwd?, timeout_sec?} waits. job {command, results?, name?} runs in the background, results a MyDrive folder; told when it ends. jobs: [{name, target?, ...}], up to 64: one call. poll|stop {run_id}. clean {run_id}: removes a big work folder whose results are on Drive, after its preview. upload {from, to?} (8 MB Colab, 32 MB others; more via Drive), download {from, to}. scope (project id; source?, ref?, commit? beside it) on exec/job: checks out that commit (CODE_DIR), recorded. hpc: jobs queue in Slurm: add {preset? (names in hpc_call status), queue?, cpus?, gpus?, mem_gb?, hours?, nodes?, array?, after?, options?, drive?: "mount" or {folder?, read_only?} (at $DRIVE_DIR)}, write to RESULTS_DIR; exec runs where AGORA judges safe (ran_on).',
+    description: 'Work on a Colab runtime or Thunder instance, Colab paths on both (/content/work/<run_id>, Drive at /content/drive/MyDrive). Previews until args.yes. exec {command, python?, cwd?, timeout_sec?} waits. job {command, results?, important?, b2_in?, name?} in background, results a path below MyDrive: kept on hpc, else to B2; important (core results, final data): B2 and Drive; b2_in: bucket folders to read ($B2_IN). Told at end. jobs: [{name, target?, ...}] (max 64). poll|stop {run_id}. clean {run_id}: removes a big work folder whose results are on B2 or Drive. upload {from, to?} (8 MB Colab, else 32; more via Drive), download {from, to}. scope (project id; source?, ref?, commit?) on exec/job: checks out that commit (CODE_DIR), recorded. hpc jobs queue in Slurm: add {preset? (see hpc_call status), queue?, cpus?, gpus?, mem_gb?, hours?, nodes?, array?, after?, options?, drive?: "mount" or {folder?, read_only?} (at $DRIVE_DIR)}, write to RESULTS_DIR; exec runs where AGORA judges safe (ran_on).',
     readOnly: false,
     gateway: true,
     input: {
@@ -449,9 +452,20 @@ export const TOOLS = [
     },
   },
   {
+    name: 'b2_call',
+    title: 'Backblaze B2 bucket',
+    description: 'The operator\'s Backblaze B2 bucket, where uploads from Colab and Thunder go first (no daily limit; hpc keeps its own); paths as below MyDrive. Core results and final data are kept on B2 and Drive. status {fresh?, stats?}: bucket, size by folder, cost, recent uploads; stats: by day and platform, growth, under way. list {path?, recursive?}: files, size, SHA-1. where {path}: where it is kept, what waits for Drive. to_drive {path}: to Drive too (important data). stores: B2, Drive and hpc disks now, their limits, what waits. remove {path, yes?, files?}: waste, as its owner or the scheduler decides; previews first. Jobs read it with compute_exec b2_in; keys come from AGORA.',
+    readOnly: false,
+    gateway: true,
+    input: {
+      op: z.enum(['status', 'list', 'where', 'to_drive', 'stores', 'remove']),
+      args: z.record(z.string(), z.any()).optional(),
+    },
+  },
+  {
     name: 'hpc_call',
     title: 'SJTU supercomputer',
-    description: 'SJTU supercomputer: platforms pi (default) and siyuan, each with its accounts (args cluster?, account?). Work and any command go through compute_exec. status {fresh?}: queues, free cores and GPUs, presets (ready job sizes), storage, limits, your jobs. usage. jobs {days?}: all, ended ones too. job {job_id}: state, times, memory, advice. Previews until args.yes: set {job_id, mem_gb?, hours?, hold?} (mem, hours while it waits), cancel {job_id}, files {action: list|read|size|mkdir|move|copy|delete, path, to?} (first three need no yes; changes under ~/agora), drive {action: copy|status|stop|mount|unmount, direction?: to_drive|from_drive, path?, drive?, id?, at?, read_only?} (mount any Drive folder at any empty folder), login {data?}: for the operator. any true: also other sessions\' jobs, or all of the home folder. OVER_LIMIT, SETUP_INCOMPLETE: ask the operator; LOGIN_HELD: login.',
+    description: 'SJTU supercomputer: platforms pi (default) and siyuan, each with its accounts (args cluster?, account?). Work and any command go through compute_exec. status {fresh?}: queues, free cores and GPUs, presets (ready job sizes), storage, limits, your jobs. usage. jobs {days?}: all, ended ones too. job {job_id}: state, times, memory, advice. Previews until args.yes: set {job_id, mem_gb?, hours?, hold?} (while it waits), cancel {job_id}, files {action: list|read|size|mkdir|move|copy|delete, path, to?} (first three need no yes; changes under ~/agora), drive {action: copy|status|stop|mount|unmount, direction?: to_drive|from_drive|to_b2|from_b2, path?, drive?, b2?, id?, at?, read_only?} (mount any Drive folder at any empty folder), login {data?}: for the operator. Results stay here, recorded (held); important ones go to B2 and Drive, waiting here while Drive refuses uploads (drive_cap). any true: also other sessions\' jobs, or all of the home folder. OVER_LIMIT, SETUP_INCOMPLETE: ask the operator; LOGIN_HELD: login.',
     readOnly: false,
     gateway: true,
     input: {

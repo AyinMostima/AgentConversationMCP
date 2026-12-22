@@ -8,9 +8,10 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { after, before, test } from 'node:test';
+import { after, before, beforeEach, test } from 'node:test';
 import { startExec } from '../../src/mcp/exec.mjs';
 import { startHpc } from '../../src/mcp/hpc.mjs';
+import { judgeSums } from '../../src/mcp/b2.mjs';
 import { createUploadRelay, relayDriveLines, startTokenBroker, validateRelayInput } from '../../src/mcp/hpc-relay.mjs';
 import { miniSshd } from '../support/mini-sshd.mjs';
 
@@ -78,11 +79,75 @@ const visits = () => (existsSync(join(base, 'vps.log')) ? readFileSync(join(base
 const inMemory = () => Number(wsl('ls -d /dev/shm/agora-relay.* 2>/dev/null | wc -l'));
 const sha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 const VPS = { host: 'vps.example.test', port: 22, user: 'root', via: 'key', key_file: vpsKey };
+// Backblaze B2 as the supercomputer sees it: keys lent as the lines of a remote, here a folder.
+const bucket = { on: false, lent: [], uploads: [], asked: [] };
+// What the service wrote to its log.
+const said = [];
+const b2 = {
+  set: () => bucket.on,
+  bucket: () => 'labdata',
+  lend: async (asked) => {
+    const { name } = asked;
+    const id = `k${bucket.asked.length + 1}-${Date.now()}`;
+    bucket.asked.push(asked);
+    bucket.lent.push(id);
+    return { id, lines: [`[${name}]`, 'type = alias', `remote = ${root}/b2store`, ''] };
+  },
+  giveBack: async (id) => {
+    bucket.lent = bucket.lent.filter((one) => one !== id);
+    return true;
+  },
+  lentNow: () => bucket.now ?? [],
+  list: async (path) => {
+    const out = wsl(`cd '${root}/b2store/labdata/${path}' 2>/dev/null && find . -type f -printf '%s %P\\n' | while read -r S P; do printf '%s %s %s\\n' "$S" "$(sha1sum "$P" | cut -c1-40)" "$P"; done || true`);
+    const items = out.split('\n').filter(Boolean).map((line) => { const [size, sha1, ...rest] = line.split(' '); return { path: rest.join(' '), dir: false, size: Number(size), sha1 }; });
+    return { path, count: items.length, items };
+  },
+  verify: async (path, made) => (made === undefined ? { on_b2: `labdata/${path}`, files: 0, bytes: 0, verified: false, checked_by: 'b2', why: 'no list' } : judgeSums(`labdata/${path}`, made, (await b2.list(path)).items)),
+  noteUpload: (one) => bucket.uploads.push(one),
+};
 function start() {
-  const say = (line) => { if (process.env.HPC_SPEC_LOG) console.log(line); };
-  hpc = startHpc({ coreUrl: 'http://core', adminToken: () => 'x', dataDir, setup, callCore, env, fetchImpl, tickMs: 3600_000, copyPollMs: 400, say, notifyUser: () => undefined });
-  exec = startExec({ dataDir, callCore, coreUrl: 'http://core', adminToken: () => 'x', hpc: hpc.exec, code: codeSource, github: { state: () => ({ state: 'ok' }), value: () => '', gitEnv: () => ({}) }, setup, env, fetchImpl, say, tickMs: 300, pollMs: 300 });
+  const say = (line) => { said.push(String(line)); if (said.length > 400) said.shift(); if (process.env.HPC_SPEC_LOG) console.log(line); };
+  hpc = startHpc({ coreUrl: 'http://core', adminToken: () => 'x', dataDir, setup, callCore, env, fetchImpl, tickMs: 3600_000, copyPollMs: 400, say, notifyUser: () => undefined, b2 });
+  exec = startExec({ dataDir, callCore, coreUrl: 'http://core', adminToken: () => 'x', hpc: hpc.exec, code: codeSource, github: { state: () => ({ state: 'ok' }), value: () => '', gitEnv: () => ({}) }, setup, env, fetchImpl, say, tickMs: 300, pollMs: 300, b2 });
 }
+/**
+ * The supercomputer's SFTP side: rclone serving a folder. With `--dir-cache-time 0s` it stopped answering in the
+ * middle of a run (busy, every listing empty), and the tests after it waited for minutes and failed for no fault of
+ * the product: at 0s rclone 1.76 clears each folder's cache without pause, thousands of threads waiting for one lock
+ * (seen in what it wrote on SIGQUIT). Hence 100ms, which is as good as none here. And before each test it is asked
+ * for a listing all the same: one that does not answer in time is made to write where every part
+ * of it is (kept beside the test's folder as sftp-stuck-<id>-N.txt), is ended, and a new one takes its place on the same port.
+ */
+const standIn = {
+  port: 0,
+  restarts: [],
+  command() {
+    const keys = toWsl(join(base, 'keys'));
+    return `exec ${root}/rclone serve sftp ${root}/srv -L --addr 127.0.0.1:${this.port} --authorized-keys ${keys}/id_hpc-cert.pub --user student --pass "$(cat ${keys}/pw)" --key ${root}/hostkey --dir-cache-time 100ms 2>>${root}/sftp.err`;
+  },
+  start() {
+    servers.push(spawn('wsl', ['-d', 'Ubuntu', '-e', 'bash', '-c', this.command()], { windowsHide: true, stdio: 'ignore' }));
+  },
+  answers() {
+    const keys = toWsl(join(base, 'keys'));
+    try {
+      return wsl(`timeout 20 ${root}/rclone lsf ":sftp,host=127.0.0.1,port=${this.port},user=student,pass=$(${root}/rclone obscure "$(cat ${keys}/pw)"):/" --max-depth 1 --contimeout 5s --low-level-retries 1 --retries 1 2>/dev/null || true`).includes('tmp/');
+    } catch { return false; }
+  },
+  async check(before_) {
+    if (this.port === 0 || this.answers()) return;
+    const n = this.restarts.length + 1;
+    // "[s]erve": the pattern must not match the shell that runs pkill, whose command line holds it.
+    wsl(`pkill -QUIT -f '[s]erve sftp ${root}/srv ' ; sleep 2; cp ${root}/sftp.err '${toWsl(dirname(base))}/sftp-stuck-${id}-${n}.txt' 2>/dev/null; pkill -KILL -f '[s]erve sftp ${root}/srv ' ; : > ${root}/sftp.err; true`);
+    this.restarts.push(before_);
+    console.log(`# the stand-in SFTP server did not answer before "${before_}": ended and started again (${n})`);
+    this.start();
+    await until(() => this.answers(), 'the stand-in SFTP server, started again', 80);
+  },
+};
+beforeEach(async (t) => { if (!skip) await standIn.check(t.name); });
+
 /** A program in WSL that prints a port when it is ready. */
 async function serving(args) {
   const child = spawn('wsl', ['-d', 'Ubuntu', '-e', ...args], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -98,14 +163,18 @@ before(async () => {
   execFileSync('ssh-keygen', ['-q', '-s', join(base, 'keys', 'ca'), '-I', 'test', '-n', 'tester', '-V', '+2d', `${key}.pub`]);
   // Drive is a folder: the stand-in server calls it by its path there.
   writeFileSync(join(base, 'rclone'), `#!/bin/bash
-[ "$1" != copy ] || { echo "$*" >> ${root}/copies; sed -i 's#^remote = .*#remote = ${toWsl(driveDir)}#' "$5"; cp "$5" ${root}/seen.conf; stat -c '%a %n' "\${5%/*}"/* > ${root}/seen.modes; }
+[ "$1" != copy ] || { echo "$*" >> ${root}/copies; sed -i '/^\\[gdrive\\]/,/^\\[/ s#^remote = .*#remote = ${toWsl(driveDir)}#' "$5"; cp "$5" ${root}/seen.conf; stat -c '%a %n' "\${5%/*}"/* > ${root}/seen.modes; }
 [ ! -e ${root}/slow ] || export RCLONE_BWLIMIT=1M
 [ ! -e ${root}/google ] || . ${root}/google
+# Drive at its daily limit: it refuses every upload.
+[ ! -e ${root}/capped ] || case "$3" in gdrive:*) echo '2026/12/21 23:57:00 ERROR : t.csv: Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded' >&2; exit 7 ;; esac
 exec ${root}/rclone "$@"
 `);
   // The cluster's own rclone and curl: the platform's proxy lets nothing but text out.
   writeFileSync(join(base, 'rclone-there'), `#!/bin/bash
 [ "$1" = copy ] || exit 3
+# The bucket is not Google: the proxy lets that through as it is.
+case "$2 $3" in *B2STORE:*) exec ${root}/rclone "$@" ;; esac
 A=\${2/#gdrive:/${toWsl(driveDir)}/}; B=\${3/#gdrive:/${toWsl(driveDir)}/}
 echo "$2 $3" >> ${root}/direct
 if [ "$A" = "$2" ] && find "$A" -name '*.bin' | grep -q .; then printf '2026/12/20 10:00:00 ERROR : x.bin: Failed to copy: googleapi: got HTTP response code 403 with body: <!doctype html>\\n</html>\\n' >&2; exit 1; fi
@@ -125,11 +194,15 @@ cp ${toWsl(base)}/rclone ${root}/vps/home/.agora-relay/bin/rclone; cp ${toWsl(ba
 mkdir -p ${root}/srv${root}; ln -s ${root}/home ${root}/srv${root}/home; mkdir -p ${root}/home/agora/data/in/子; head -c 10000000 /dev/urandom > ${root}/home/agora/data/in/子/r.bin; echo text > "${root}/home/agora/data/in/a b.txt"; echo no > ${root}/home/agora/data/in/x.agora-secret`);
   const port = 20000 + (parseInt(id, 16) % 20000);
   const keys = toWsl(join(base, 'keys'));
-  const sftp = spawn('wsl', ['-d', 'Ubuntu', '-e', 'bash', '-c', `cp ${keys}/host ${root}/hostkey; chmod 600 ${root}/hostkey; exec ${root}/rclone serve sftp ${root}/srv -L --addr 127.0.0.1:${port} --authorized-keys ${keys}/id_hpc-cert.pub --user student --pass "$(cat ${keys}/pw)" --key ${root}/hostkey --dir-cache-time 0s`], { windowsHide: true, stdio: 'ignore' });
   writeFileSync(join(base, 'keys', 'pw'), HPC_PASSWORD);
-  servers.push(sftp);
+  wsl(`cp ${keys}/host ${root}/hostkey; chmod 600 ${root}/hostkey`);
+  standIn.port = port;
+  standIn.start();
+  await until(() => standIn.answers(), 'the stand-in SFTP server', 80);
   writeFileSync(join(dataDir, 'hpc', 'known_hosts'), `[127.0.0.1]:${port} ${readFileSync(join(base, 'keys', 'host.pub'), 'utf8')}elsewhere ssh-ed25519 AAAA\n`);
   writeFileSync(join(dataDir, 'thunder', 'rclone.conf'), `[gdrive]\ntype = alias\nremote = ${driveDir}\n`);
+  // The bucket through the operator's server, as where a data node does not reach B2; one test below takes the straight way.
+  env.ACM_HPC_B2_DIRECT = 'off';
   Object.assign(env, { ACM_HPC_SSH: join(here, '..', 'support', 'fake-hpc', 'ssh.mjs'), ACM_HPC_RELAY_SSH: join(here, '..', 'support', 'fake-vps', 'ssh.mjs'), ACM_HPC_SFTP: `127.0.0.1:${port}`, FAKE_HPC_DIR: base, FAKE_HPC_ROOT: root, FAKE_VPS_DIR: base, FAKE_VPS_ROOT: `${root}/vps` });
   Object.assign(process.env, { FAKE_HPC_DIR: base, FAKE_HPC_ROOT: root });
   start();
@@ -241,7 +314,7 @@ test('what the proxy refuses goes through the server; downloads never do; nothin
 });
 
 test('a job: its results reach Drive through the server and are checked there', { skip }, async () => {
-  const asked = { command: 'head -c 5000000 /dev/urandom > "$RESULTS_DIR/r.bin"; echo 1,2 > "$RESULTS_DIR/t.csv"', name: 'bin', results: 'runs/vps-bin' };
+  const asked = { command: 'head -c 5000000 /dev/urandom > "$RESULTS_DIR/r.bin"; echo 1,2 > "$RESULTS_DIR/t.csv"', name: 'bin', results: 'runs/vps-bin', important: true };
   const { preview } = ok(await run('job', asked));
   assert.match(preview.drive_note, /through the operator's server vps\.example\.test/);
   const job = ok(await run('job', { ...asked, yes: true }));
@@ -251,6 +324,329 @@ test('a job: its results reach Drive through the server and are checked there', 
   }, 'the job', 160);
   assert.deepEqual([seen.state, seen.check?.verified], ['done', true], JSON.stringify(seen));
   assert.ok(existsSync(join(driveDir, 'runs', 'vps-bin', 'r.bin')));
+});
+
+test('what the supercomputer computed stays there, recorded; only important results leave it, for B2 (checked by SHA-1) and for Drive', { skip }, async () => {
+  bucket.on = true;
+  try {
+    const plain = ok(await run('job', { command: 'head -c 3000000 /dev/urandom > "$RESULTS_DIR/r.bin"; echo 1,2 > "$RESULTS_DIR/t.csv"', name: 'stays', results: 'runs/b2-a' }));
+    assert.match(plain.preview.results, /^kept on the supercomputer at \$RESULTS_DIR, recorded under held; not sent to B2 or Drive/);
+    const kept = ok(await run('job', { command: 'head -c 3000000 /dev/urandom > "$RESULTS_DIR/r.bin"; echo 1,2 > "$RESULTS_DIR/t.csv"', name: 'stays', results: 'runs/b2-a', yes: true }));
+    const one = await until(async () => { const seen = ok(await run('poll', { run_id: kept.run_id })); return seen.state !== 'running' && seen; }, 'the job', 160);
+    assert.deepEqual([one.state, one.check?.where, one.check?.kept, one.check?.files, one.check?.verified], ['done', 'hpc', true, 3, false], JSON.stringify(one.check));
+    assert.match(one.check.kept_at, /^pi@tester:.*\/results$/);
+    assert.match(one.cleanup.why, /kept here on the supercomputer and nowhere else: nothing is removed/);
+    assert.ok(!existsSync(join(driveDir, 'runs', 'b2-a')), 'not on Drive');
+    assert.equal(wsl(`ls ${root}/b2store/labdata/runs/b2-a 2>/dev/null | wc -l`).trim(), '0', 'not on B2');
+    // Written down: where it is, and where it would go.
+    const item = ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === `run_${kept.run_id}`);
+    assert.deepEqual([item.kind, item.state, item.for_drive, item.files], ['results', 'kept', 'MyDrive/runs/b2-a', 3], JSON.stringify(item));
+    assert.equal(item.held_at, one.check.kept_at);
+    assert.match(told.find((said) => said.body.includes(kept.run_id) && said.body.includes('Results kept'))?.body ?? '', /Results kept on the supercomputer at pi@tester:.* \(3 files, 3 MB\), listed under held/);
+    // Nothing of it may be cleaned away: it has no other copy.
+    assert.equal((await run('clean', { run_id: kept.run_id, yes: true })).error.code, 'NOT_VERIFIED');
+    // The only copy: deleting it is refused unless asked for by that name, and the preview says what it is.
+    const files = (args) => hpc.handle('t', 'hpc_call', { op: 'files', args });
+    const dir = one.check.kept_at.replace(/^[^:]+:/, '');
+    const look = ok(await files({ action: 'delete', path: dir.replace(/\/results$/, '') }));
+    assert.deepEqual([look.preview.only_copy[0].id, look.preview.only_copy[0].at, look.preview.only_copy[0].state], [`run_${kept.run_id}`, dir, 'kept'], JSON.stringify(look));
+    assert.match(look.preview.only_copy_note, /held here and nowhere else: send it to Drive first/);
+    // The bucket's panel is told what is kept there.
+    const stored = hpc.storage();
+    assert.ok(stored.kept.items.some((item) => item.id === `run_${kept.run_id}` && item.at === one.check.kept_at), JSON.stringify(stored));
+    assert.equal(stored.kept.count >= 1 && typeof stored.drive_cap.state === 'string', true);
+    const no = await files({ action: 'delete', path: dir, yes: true });
+    assert.equal(no.error.code, 'ONLY_COPY', JSON.stringify(no));
+    assert.match(no.error.message, /held here and nowhere else: send it to Drive first \(hpc_call drive copy\), or pass only_copy true/);
+    // Later judged important: one call sends it to Drive, and the record says where it went.
+    ok(await drive({ action: 'copy', direction: 'to_drive', path: one.check.kept_at.replace(/^[^:]+:/, ''), drive: 'runs/b2-a', yes: true }));
+    await until(async () => ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === `run_${kept.run_id}`)?.state === 'sent', 'the kept results on Drive', 160);
+    assert.equal(readFileSync(join(driveDir, 'runs', 'b2-a', 't.csv'), 'utf8'), '1,2\n');
+    assert.match(ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === `run_${kept.run_id}`).checked, /^copy cp_\w+ to MyDrive\/runs\/b2-a, the files that were kept$/);
+    // Core results: B2 and Drive, both checked.
+    const core = ok(await run('job', { command: 'echo 3,4 > "$RESULTS_DIR/final.csv"', name: 'core', results: 'runs/b2-core', important: true, yes: true }));
+    const two = await until(async () => { const seen = ok(await run('poll', { run_id: core.run_id })); return seen.state !== 'running' && seen; }, 'the important job', 160);
+    assert.equal(two.check?.verified, true, JSON.stringify(two.check));
+    assert.equal(two.check.on_drive, 'runs/b2-core');
+    assert.equal(two.check.b2, 'also on B2: labdata/runs/b2-core, checked');
+    assert.equal(wsl(`sha1sum '${root}/b2store/labdata/runs/b2-core/final.csv' | cut -c1-40`).trim(), wsl(`printf '3,4\\n' | sha1sum | cut -c1-40`).trim());
+    assert.deepEqual([bucket.uploads.at(-1).state, bucket.uploads.at(-1).path, bucket.lent.length], ['verified', 'runs/b2-core', 0]);
+    assert.equal(readFileSync(join(driveDir, 'runs', 'b2-core', 'final.csv'), 'utf8'), '3,4\n');
+  } finally {
+    bucket.on = false;
+  }
+});
+
+test('what is on B2 goes to Drive as well through the server, with a key that may only read; while Drive refuses uploads it waits, recorded, and is sent later', { skip }, async () => {
+  bucket.on = true;
+  env.ACM_HPC_RESEND_SEC = '1';
+  const owner = { session_id: 'ses_a', window: 'w-a', conversation_id: 'cnv_1' };
+  wsl(`mkdir -p ${root}/b2store/labdata/proj_a/final && printf 'a,b\\n' > ${root}/b2store/labdata/proj_a/final/table.csv && head -c 2000000 /dev/urandom > ${root}/b2store/labdata/proj_a/final/grid.bin`);
+  try {
+    const started = hpc.promote({ path: 'MyDrive/proj_a/final', owner, by: 'w-a' });
+    assert.deepEqual([started.state, started.from, started.to], ['running', 'b2:labdata/proj_a/final', 'MyDrive/proj_a/final']);
+    assert.equal(hpc.promote({ path: 'proj_a/final', owner, by: 'w-a' }).copy, started.copy, 'not started twice');
+    await until(() => told.find((one) => one.body.includes(`copy ${started.copy} done`)), 'the copy from B2', 240);
+    assert.equal(readFileSync(join(driveDir, 'proj_a', 'final', 'table.csv'), 'utf8'), 'a,b\n');
+    assert.equal(sha(join(driveDir, 'proj_a', 'final', 'grid.bin')), wsl(`sha256sum ${root}/b2store/labdata/proj_a/final/grid.bin | cut -c1-64`).trim());
+    assert.deepEqual([bucket.asked.at(-1).readOnly, bucket.asked.at(-1).prefix, bucket.lent.length], [true, 'proj_a/final', 0]);
+    // Drive at its daily limit: the copy waits, is listed with where the data is, and goes once Drive takes uploads.
+    wsl(`mkdir -p ${root}/b2store/labdata/proj_a/late && echo late > ${root}/b2store/labdata/proj_a/late/l.csv; touch ${root}/capped`);
+    const waiting = hpc.promote({ path: 'proj_a/late', owner, by: 'w-a' });
+    const item = await until(async () => ok(await drive({ action: 'status' })).held.items.find((one) => one.id === waiting.copy && one.state === 'waiting'), 'held', 240);
+    assert.deepEqual([item.held_at, item.for_drive], ['b2:labdata/proj_a/late', 'MyDrive/proj_a/late'], JSON.stringify(item));
+    assert.deepEqual(hpc.whereHeld('proj_a/late').map((one) => one.id), [waiting.copy]);
+    assert.ok(!existsSync(join(driveDir, 'proj_a', 'late', 'l.csv')));
+    wsl(`rm -f ${root}/capped`);
+    await until(async () => {
+      await drive({ action: 'status' });
+      return existsSync(join(driveDir, 'proj_a', 'late', 'l.csv'));
+    }, 'sent once Drive takes uploads', 240);
+    await until(async () => ok(await drive({ action: 'status' })).held.items.find((one) => one.id === waiting.copy)?.state === 'sent', 'noted as sent', 80);
+    await until(() => inMemory() === 0, 'nothing left in memory there', 40);
+  } finally {
+    bucket.on = false;
+    delete env.ACM_HPC_RESEND_SEC;
+    wsl(`rm -f ${root}/capped`);
+  }
+});
+
+test('a key whose copy is no longer under way is taken back; a young one, a job\'s own and one of a copy that runs are left', { skip }, async () => {
+  bucket.on = true;
+  const old = new Date(Date.now() - 10 * 60_000).toISOString();
+  try {
+    bucket.lent.push('orphan', 'orphan-old-form', 'young', 'jobs-own', 'jobs-own-2');
+    bucket.now = [
+      { id: 'orphan', purpose: 'hpc-direct-cp_gone', made_at: old, owner: 'hpc' },
+      // Lent by a version that did not yet say who lent it.
+      { id: 'orphan-old-form', purpose: 'to-drive-cp_0a1b2c3d', made_at: old },
+      { id: 'young', purpose: 'hpc-in-cp_new', made_at: new Date().toISOString(), owner: 'hpc' },
+      // A job with a scope named hpc-...: its key is its own, whatever its name looks like.
+      { id: 'jobs-own', purpose: 'hpc-paper-20261222-101010Z-ab12', made_at: old },
+      { id: 'jobs-own-2', purpose: 'hpc-direct-x-20261222-101010Z-ab12-in1', made_at: old },
+    ];
+    await hpc.keysBack();
+    assert.deepEqual(bucket.lent.filter((one) => !/^k\d/.test(one)), ['young', 'jobs-own', 'jobs-own-2']);
+    assert.ok(said.some((line) => /the key lent for hpc-direct-cp_gone was taken back/.test(line)), 'and it is written down');
+  } finally {
+    bucket.lent = bucket.lent.filter((one) => /^k\d/.test(one));
+    delete bucket.now;
+    bucket.on = false;
+  }
+});
+
+test('between the supercomputer and the bucket, asked for by name: what was kept there goes to B2 and is checked, data on B2 comes with a key that may only read, and the stores say where all of it is', { skip }, async () => {
+  bucket.on = true;
+  try {
+    const kept = ok(await run('job', { command: 'head -c 2000000 /dev/urandom > "$RESULTS_DIR/k.bin"; echo 5,6 > "$RESULTS_DIR/k.csv"', name: 'kept-then-b2', results: 'runs/b2-later', yes: true }));
+    const one = await until(async () => { const seen = ok(await run('poll', { run_id: kept.run_id })); return seen.state !== 'running' && seen; }, 'the job', 160);
+    assert.equal(one.check?.kept, true, JSON.stringify(one.check));
+    const dir = one.check.kept_at.replace(/^[^:]+:/, '');
+    // While it is kept here alone nothing from the bucket is put onto it, into it or around it.
+    for (const onto of [dir, `${dir}/sub`, dir.replace(/\/[^/]+$/, '')]) {
+      const refused = await drive({ action: 'copy', direction: 'from_b2', path: onto, b2: 'inputs/set-a', yes: true });
+      assert.deepEqual([refused.error?.code, refused.error?.details?.held], ['ONLY_COPY', `run_${kept.run_id}`], JSON.stringify(refused));
+    }
+    // Shown first: where it goes, and by which way.
+    const look = ok(await drive({ action: 'copy', direction: 'to_b2', path: dir, b2: 'MyDrive/runs/b2-later' }));
+    assert.equal(look.preview.b2, 'labdata/runs/b2-later');
+    assert.match(look.preview.note, /a key lent for this copy alone; every file is then checked by SHA-1/);
+    const asked = bucket.asked.length;
+    const up = await copied(ok(await drive({ action: 'copy', direction: 'to_b2', path: dir, b2: 'runs/b2-later', yes: true })));
+    assert.deepEqual([up.state, up.b2, up.drive], ['done', 'runs/b2-later', undefined], JSON.stringify(up));
+    assert.match(up.check, /^checked on B2: \d+ files$/);
+    assert.equal(wsl(`sha1sum '${root}/b2store/labdata/runs/b2-later/k.bin' | cut -c1-40`).trim(), wsl(`sha1sum '${dir}/k.bin' | cut -c1-40`).trim());
+    assert.deepEqual([bucket.asked[asked].prefix, bucket.asked[asked].readOnly ?? false, bucket.lent.length, bucket.uploads.at(-1).state], ['runs/b2-later', false, 0, 'verified']);
+    // It is no longer the only copy, and the record says where the other is.
+    const item = ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === `run_${kept.run_id}`);
+    assert.deepEqual([item?.state, item?.checked], ['sent', `copy ${up.id} to B2 labdata/runs/b2-later, checked, the files that were kept`], JSON.stringify(item));
+    assert.match(told.find((said) => said.body.includes(`copy ${up.id} done`))?.body ?? '', /to B2 labdata\/runs\/b2-later \(checked on B2: \d+ files\)/);
+
+    // The other way: data on the bucket comes to a folder of the job's user here.
+    wsl(`mkdir -p '${root}/b2store/labdata/inputs/set-a/sub' && echo 7,8 > '${root}/b2store/labdata/inputs/set-a/in.csv' && head -c 1500000 /dev/urandom > '${root}/b2store/labdata/inputs/set-a/sub/in.bin'`);
+    const before = bucket.asked.length;
+    const down = await copied(ok(await drive({ action: 'copy', direction: 'from_b2', path: 'data/set-a', b2: 'inputs/set-a', yes: true })));
+    assert.equal(down.state, 'done', JSON.stringify(down));
+    assert.match(down.there, /\/agora\/data\/set-a$/);
+    assert.equal(wsl(`cat '${down.there}/in.csv'`), '7,8\n');
+    assert.equal(wsl(`sha1sum '${down.there}/sub/in.bin' | cut -c1-40`).trim(), wsl(`sha1sum '${root}/b2store/labdata/inputs/set-a/sub/in.bin' | cut -c1-40`).trim());
+    assert.deepEqual([bucket.asked[before].prefix, bucket.asked[before].readOnly, bucket.asked[before].name, bucket.lent.length], ['inputs/set-a', true, 'B2STORE', 0]);
+    const brought = ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === down.id);
+    assert.deepEqual([brought?.kind, brought?.state, brought?.source], ['from_b2', 'held', 'b2:labdata/inputs/set-a'], JSON.stringify(brought));
+    // A file that is there with other content is never changed: the copy says so and ends, and the file is as it was.
+    wsl(`echo mine > '${down.there}/in.csv'`);
+    const again = await copied(ok(await drive({ action: 'copy', direction: 'from_b2', path: 'data/set-a', b2: 'inputs/set-a', yes: true })));
+    assert.equal(again.state, 'failed', JSON.stringify(again));
+    assert.equal(wsl(`cat '${down.there}/in.csv'`), 'mine\n');
+    assert.equal(bucket.lent.length, 0);
+    // Never the whole of the user's folder, no line break in a path.
+    for (const bad of ['.', './', 'data/a\nb']) assert.equal((await drive({ action: 'copy', direction: 'from_b2', path: bad, b2: 'inputs/set-a', yes: true })).error.code, 'INVALID_ARGUMENT', JSON.stringify(bad));
+    // Only below the user's own folder, only a folder of the bucket, and a job is shown this way.
+    assert.equal((await drive({ action: 'copy', direction: 'from_b2', path: '/etc/agora-in', b2: 'inputs/set-a', yes: true })).error.code, 'INVALID_ARGUMENT');
+    assert.equal((await drive({ action: 'copy', direction: 'to_b2', path: dir, b2: 'MyDrive/', yes: true })).error.code, 'INVALID_ARGUMENT');
+    const job = await run('job', { command: 'true', name: 'reads-b2', b2_in: 'inputs/set-a' });
+    assert.equal(job.error.code, 'INVALID_ARGUMENT');
+    assert.match(job.error.message, /bring the data first with hpc_call drive \{action: "copy", direction: "from_b2", b2, path\}/);
+
+    // What came from the bucket is a copy only while the bucket has every file of it as it is here: one changed here is the only copy.
+    const changedHere = await hpc.handle('t', 'hpc_call', { op: 'files', args: { action: 'delete', path: down.there, yes: true } });
+    assert.equal(changedHere.error?.code, 'ONLY_COPY', JSON.stringify(changedHere));
+    // As it came, it is removed without being called the only copy, and the record follows.
+    wsl(`echo 7,8 > '${down.there}/in.csv'`);
+    const gone = await hpc.handle('t', 'hpc_call', { op: 'files', args: { action: 'delete', path: down.there, yes: true } });
+    assert.equal(gone.ok, true, JSON.stringify(gone));
+    assert.equal(ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === down.id)?.state ?? 'removed', 'removed');
+
+    // Kept, then added to before it is sent (a receipt, a file written again): what was copied is the folder as it is, and the record says so.
+    const later = ok(await run('job', { command: 'echo 1,2 > "$RESULTS_DIR/first.csv"', name: 'kept-then-changed', results: 'runs/b2-changed', yes: true }));
+    const two = await until(async () => { const seen = ok(await run('poll', { run_id: later.run_id })); return seen.state !== 'running' && seen; }, 'the second job', 160);
+    const dir2 = two.check.kept_at.replace(/^[^:]+:/, '');
+    assert.match(ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === `run_${later.run_id}`)?.manifest ?? '', /^[0-9a-f]{12}$/);
+    wsl(`echo 3,4 > '${dir2}/first.csv.new' && mv '${dir2}/first.csv' '${dir2}/renamed.csv'`);
+    const sent2 = await copied(ok(await drive({ action: 'copy', direction: 'to_b2', path: dir2, b2: 'runs/b2-changed', yes: true })));
+    assert.equal(sent2.state, 'done', JSON.stringify(sent2));
+    const changed = ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === `run_${later.run_id}`);
+    assert.equal(changed?.state, 'sent', JSON.stringify(changed));
+    assert.match(changed?.checked ?? '', /^copy cp_\w+ to B2 labdata\/runs\/b2-changed, checked: the folder as it was copied; it changed after it was kept/);
+    // Kept, and then some of it gone before it is sent: the copy is not of all that was kept, and the record stays.
+    const third = ok(await run('job', { command: 'echo 1 > "$RESULTS_DIR/a.csv"; echo 2 > "$RESULTS_DIR/b.csv"; echo 3 > "$RESULTS_DIR/c.csv"', name: 'kept-then-fewer', results: 'runs/b2-fewer', yes: true }));
+    const three = await until(async () => { const seen = ok(await run('poll', { run_id: third.run_id })); return seen.state !== 'running' && seen; }, 'the third job', 160);
+    const dir3 = three.check.kept_at.replace(/^[^:]+:/, '');
+    const before3 = ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === `run_${third.run_id}`);
+    wsl(`rm -f '${dir3}/a.csv' '${dir3}/b.csv'`);
+    const sent3 = await copied(ok(await drive({ action: 'copy', direction: 'to_b2', path: dir3, b2: 'runs/b2-fewer', yes: true })));
+    assert.equal(sent3.state, 'done', JSON.stringify(sent3));
+    const fewer = ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === `run_${third.run_id}`);
+    assert.equal(fewer?.state, 'kept', JSON.stringify(fewer));
+    assert.match(fewer?.checked ?? '', new RegExp(`: ${before3.files - 2} files are there now, ${before3.files} were kept: some of them are gone`));
+
+    // The Storage page: Drive, the account's disk, what is held, and both copies.
+    const stores = await hpc.stores({ fresh: true });
+    assert.equal(stores.drive.set_up, true);
+    assert.ok(stores.drive.about !== null && (typeof stores.drive.about.used_bytes === 'number' || stores.drive.about.error !== undefined), JSON.stringify(stores.drive));
+    assert.equal(typeof stores.drive.cap.state, 'string');
+    const account = stores.accounts.find((entry) => entry.place === 'pi@tester');
+    assert.deepEqual([account?.cluster, typeof account?.kept.count, typeof account?.login], ['pi', 'number', 'string'], JSON.stringify(account));
+    assert.deepEqual(stores.copies.items.filter((entry) => entry.b2 !== undefined).map((entry) => [entry.id, entry.direction, entry.b2, entry.state]).sort(), [[up.id, 'to_b2', 'runs/b2-later', 'done'], [sent2.id, 'to_b2', 'runs/b2-changed', 'done'], [sent3.id, 'to_b2', 'runs/b2-fewer', 'done'], [down.id, 'from_b2', 'inputs/set-a', 'done'], [again.id, 'from_b2', 'inputs/set-a', 'failed']].sort());
+    assert.ok(!stores.held.items.some((entry) => entry.id === `run_${kept.run_id}`), 'what went to B2 is no longer listed as held');
+    assert.ok(!JSON.stringify(stores).includes('session_id'));
+    // Where the data node reaches B2 by itself the copy is made there, and the operator's server is not used.
+    Object.assign(env, { ACM_HPC_B2_DIRECT: 'on', ACM_HPC_B2_URL: 'file:///etc/hostname' });
+    const askedBefore = bucket.asked.length;
+    const look2 = ok(await drive({ action: 'copy', direction: 'to_b2', path: dir, b2: 'runs/b2-direct' }));
+    assert.match(look2.preview.note, /goes straight between the data node and B2 \(the operator's server is not used\)/);
+    const straight = await copied(ok(await drive({ action: 'copy', direction: 'to_b2', path: dir, b2: 'runs/b2-direct', yes: true })));
+    assert.equal(straight.state, 'done', JSON.stringify(straight));
+    assert.match(straight.through, /the data node, straight to B2/);
+    assert.match(straight.check, /checked on B2: 3 files/);
+    assert.equal(wsl(`sha1sum '${root}/b2store/labdata/runs/b2-direct/k.bin' | cut -c1-40`).trim(), wsl(`sha1sum '${dir}/k.bin' | cut -c1-40`).trim());
+    assert.deepEqual([bucket.asked[askedBefore].prefix, bucket.asked[askedBefore].readOnly, bucket.lent.length], ['runs/b2-direct', false, 0]);
+    const back2 = await copied(ok(await drive({ action: 'copy', direction: 'from_b2', path: 'data/set-direct', b2: 'inputs/set-a', yes: true })));
+    assert.equal(back2.state, 'done', JSON.stringify(back2));
+    assert.match(back2.through, /the data node, straight from B2/);
+    assert.equal(wsl(`cat '${back2.there}/in.csv'`), '7,8\n');
+    assert.deepEqual([bucket.asked.at(-1).readOnly, bucket.lent.length], [true, 0]);
+    // Brought data never changes a file that is there with other content, on this way as on the other.
+    wsl(`echo mine > '${back2.there}/in.csv'`);
+    const kept2 = await copied(ok(await drive({ action: 'copy', direction: 'from_b2', path: 'data/set-direct', b2: 'inputs/set-a', yes: true })));
+    assert.equal(kept2.state, 'failed', JSON.stringify(kept2));
+    assert.equal(wsl(`cat '${back2.there}/in.csv'`), 'mine\n');
+    assert.equal(wsl(`ls ${root}/home/tester/agora/.rclone/ 2>/dev/null | grep -c agora-secret || true`).trim(), '0', 'no key stays on the data node');
+    // Without the bucket nothing starts.
+    bucket.on = false;
+    assert.equal((await drive({ action: 'copy', direction: 'to_b2', path: dir, b2: 'runs/x', yes: true })).error.code, 'B2_NOT_SET_UP');
+  } finally {
+    bucket.on = false;
+    env.ACM_HPC_B2_DIRECT = 'off';
+    delete env.ACM_HPC_B2_URL;
+  }
+});
+
+test('while Drive refuses uploads, results wait on the supercomputer, recorded, and go once it takes them', { skip }, async () => {
+  ok(await ui('POST', '/relay', { mode: 'always' }));
+  await checked();
+  env.ACM_HPC_RESEND_SEC = '1';
+  wsl(`touch ${root}/capped`);
+  try {
+    const job = ok(await run('job', { command: 'echo 1,2 > "$RESULTS_DIR/t.csv"', name: 'capped', results: 'runs/capped', important: true, yes: true }));
+    const seen = await until(async () => {
+      const one = ok(await run('poll', { run_id: job.run_id }));
+      return one.state !== 'running' && one;
+    }, 'the job', 160);
+    assert.match(seen.check?.why ?? '', /AGORA copies them to Drive by itself once it takes them again \(copy cp_\w+\)/, JSON.stringify(seen));
+    const resend = /copy (cp_\w+)/.exec(seen.check.why)[1];
+    const status = ok(await drive({ action: 'status' }));
+    assert.equal(status.drive_cap.state, 'capped', JSON.stringify(status.drive_cap));
+    assert.match(status.drive_cap.rule, /^Drive first/);
+    const item = status.held.items.find((one) => one.id === resend);
+    assert.deepEqual([item.kind, item.state, item.for_drive], ['results', 'waiting', 'MyDrive/runs/capped'], JSON.stringify(item));
+    assert.match(item.source, new RegExp(job.run_id));
+    assert.match(item.held_at, /^pi@tester:.*\/results$/);
+    assert.ok(told.some((one) => one.body.includes(`copy ${resend} waits`)));
+    assert.ok(!existsSync(join(driveDir, 'runs', 'capped', 't.csv')));
+    // A few bytes pass meanwhile (Drive weighs each file against what is left of the day): that does not open it.
+    // It stays at its limit, since the same moment, and the copy is tried again by itself, still refused.
+    const small = await until(async () => {
+      const one = ok(await drive({ action: 'status' })).drive_cap;
+      return one.small_ok_at !== undefined && one;
+    }, 'the few bytes that pass', 160);
+    await new Promise((done) => setTimeout(done, 3000));
+    const later = ok(await drive({ action: 'status' })).drive_cap;
+    assert.deepEqual([small.state, later.state, later.since, typeof later.refused_at], ['capped', 'capped', status.drive_cap.since, 'string'], JSON.stringify(later));
+    assert.ok(!existsSync(join(driveDir, 'runs', 'capped', 't.csv')));
+    wsl(`rm -f ${root}/capped`);
+    const sent = await until(async () => {
+      const one = ok(await drive({ action: 'status' }));
+      return one.held.items.some((x) => x.id === resend && x.state === 'sent') && one;
+    }, 'the copy sent again', 160);
+    assert.equal(sent.drive_cap.state, 'ok');
+    assert.equal(readFileSync(join(driveDir, 'runs', 'capped', 't.csv'), 'utf8').trim(), '1,2');
+    assert.equal(told.filter((one) => one.body.includes(`copy ${resend} waits`)).length, 1, 'said once');
+    // Checked as results of a run are, once there.
+    assert.equal(sent.held.items.find((x) => x.id === resend).checked, 'verified on Drive');
+    assert.equal(ok(await run('poll', { run_id: job.run_id })).check?.verified, true);
+  } finally {
+    delete env.ACM_HPC_RESEND_SEC;
+    wsl(`rm -f ${root}/capped`);
+    ok(await ui('POST', '/relay', { mode: 'fallback' }));
+    await checked();
+  }
+});
+
+test('files a Thunder instance could not send are put on the supercomputer by the server, checked, and sent on', { skip }, async () => {
+  // The instance: an SFTP server over a folder that holds rclone's cache.
+  const port = 20000 + ((parseInt(id, 16) + 7919) % 20000);
+  const keys = toWsl(join(base, 'keys'));
+  execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'thunder', '-f', join(base, 'keys', 'id_thunder')]);
+  const made = `${root}/thunder/.cache/rclone/vfs/gdrive/proj_a/大 x`;
+  const sum = wsl(`mkdir -p '${made}' && head -c 3000000 /dev/urandom > '${made}/w.bin' && sha256sum '${made}/w.bin' | cut -c1-64`).trim();
+  servers.push(spawn('wsl', ['-d', 'Ubuntu', '-e', 'bash', '-c', `exec ${root}/rclone serve sftp ${root}/thunder --addr 127.0.0.1:${port} --authorized-keys ${keys}/id_thunder.pub --key ${root}/hostkey`], { windowsHide: true, stdio: 'ignore' }));
+  await until(() => wsl(`(echo > /dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo up || true`).includes('up'), 'the instance');
+  const before_ = visits();
+  const started = await hpc.park({
+    place: 'hpc:pi', name: 'gpu-box', root: '.cache/rclone/vfs', by: 'tester',
+    machine: { host: '127.0.0.1', port, user: 'ubuntu', key: readFileSync(join(base, 'keys', 'id_thunder'), 'utf8'), known: `[127.0.0.1]:${port} ${readFileSync(join(base, 'keys', 'host.pub'), 'utf8')}` },
+    list: async () => [{ path: 'gdrive/proj_a/大 x/w.bin', size: 3000000, sha256: sum }],
+    owner: { session_id: 'ses_a', window: 'w-a', conversation_id: 'cnv_1' },
+  });
+  assert.match(started.to, /^pi@tester:.*\/agora\/parked\/gpu-box-\d{8}T\d{6}$/);
+  const parked = await until(() => told.find((one) => /gpu-box: (1 files|parking)/.test(one.body)), 'parked', 240);
+  assert.match(parked.body, /1 files \(3 MB\) that Drive did not take are now on pi@tester at .*sha256 checked there/, parked.body);
+  const at = started.to.split(':')[1];
+  assert.equal(wsl(`sha256sum '${at}/files/gdrive/proj_a/大 x/w.bin' | cut -c1-64`).trim(), sum);
+  // On to Drive, at its own path, and checked there.
+  const item = await until(async () => ok(await drive({ action: 'status' })).held.items.find((one) => one.kind === 'parked' && ['sent', 'failed'].includes(one.state)), 'sent on', 240);
+  assert.deepEqual([item.state, item.checked], ['sent', 'all 1 files on Drive, sha256 as made'], JSON.stringify(item));
+  assert.match(item.source, /gpu-box could not send to Drive \(1 files/);
+  assert.ok(!told.some((one) => one.body.includes('waits: Drive takes no more')  && one.body.includes('parked/gpu-box')), 'no word of a limit that was not reached');
+  assert.equal(item.held_at, started.to);
+  assert.equal(sha(join(driveDir, 'proj_a', '大 x', 'w.bin')), sum);
+  // Through the server only, which keeps nothing.
+  assert.ok(visits() >= before_ + 2);
+  // What was lent is taken away just after the copy: waited for, briefly.
+  await until(() => inMemory() === 0, 'nothing left in memory there', 20);
+  assert.deepEqual(wsl(`cd ${root}/vps/home && find . -type f`).trim().split('\n'), ['./.agora-relay/bin/rclone']);
+  assert.doesNotMatch(readFileSync(join(base, 'vps.log'), 'utf8'), /PRIVATE|BEGIN/);
 });
 
 test('the code of a job comes by the server too: fetched there in memory, checked on the supercomputer, nothing here', { skip }, async () => {
@@ -267,7 +663,12 @@ git add . && git -c user.name=t -c user.email=t@t commit -q -m one && git clone 
   const before = visits();
   try {
     const job = ok(await run('job', { command: 'md5sum "$CODE_DIR/big.bin" "$CODE_DIR/crlf.txt" | cut -c1-32', name: 'code-by-server', scope: 'core', yes: true }));
-    assert.deepEqual([job.code?.checkout, job.code?.brought], ['fetched', 'by the upload server'], JSON.stringify(job));
+    // The call answers within 20 s either way: on a busy computer the checkout ends after it, and a poll says how the code came.
+    const code = job.code?.checkout !== undefined ? job.code : (await until(async () => {
+      const one = ok(await run('poll', { run_id: job.run_id }));
+      return (one.code?.checkout !== undefined || one.state !== 'running') && one;
+    }, 'the code there', 240)).code;
+    assert.deepEqual([code?.checkout, code?.brought], ['fetched', 'by the upload server'], JSON.stringify(job));
     const seen = await until(async () => {
       const one = ok(await run('poll', { run_id: job.run_id }));
       return one.state !== 'running' && one;
@@ -311,7 +712,8 @@ test('a copy that is stopped ends there too, with all that was lent', { skip }, 
   assert.equal((await ui('POST', '/relay', { host: 'other.example.test' })).body.error.code, 'COPY_RUNNING');
   assert.equal((await relayView()).host, 'vps.example.test');
   assert.equal(ok(await drive({ action: 'stop', id: copy.id })).state, 'stopped');
-  await until(() => inMemory() === 0, 'the end of it there', 40);
+  // The script gives rclone 10 s to end before it is killed, then logs out: on a busy computer that is more than 10 s.
+  await until(() => inMemory() === 0, 'the end of it there', 360);
   assert.equal(wsl(`pgrep -fc '${root}/rclon[e] copy' || true`).trim(), '0');
   wsl(`rm ${root}/slow`);
 });
@@ -492,7 +894,10 @@ test('what the supercomputer asks of the server is answered with the password on
     });
     assert.equal(inMemory(), 1);
     child.kill();
-    await until(() => inMemory() === 0, 'the end of what was lent');
+    // With real ssh the far side sees the connection end at once. The stand-in here (wsl.exe) does not always pass the
+    // end of its input on: then the run ends by its own watch, which waits 120 s for a line from AGORA and then
+    // takes 30 s at most to end. Waited for that long: the keys go either way.
+    await until(() => inMemory() === 0, 'the end of what was lent', 680);
   } finally {
     sshd.close();
   }

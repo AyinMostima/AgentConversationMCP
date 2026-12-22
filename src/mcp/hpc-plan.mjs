@@ -315,7 +315,7 @@ export function planJob(cluster, given = {}, live = {}, { defaultHours = 24, pre
     const { cpus, mem_gb, ...rest } = preset;
     args = { ...rest, ...(other ? {} : { cpus, mem_gb }), ...own };
   }
-  const mem = args.mem_gb === undefined ? undefined : Number(args.mem_gb);
+  let mem = args.mem_gb === undefined ? undefined : Number(args.mem_gb);
   if (mem !== undefined && !(mem > 0 && mem <= 6000)) throw new PlanError('INVALID_ARGUMENT', 'mem_gb is the memory per node in GB');
   const asksGpu = Number(args.gpus ?? 0) > 0;
   let queue = args.queue ?? args.partition;
@@ -361,9 +361,15 @@ export function planJob(cluster, given = {}, live = {}, { defaultHours = 24, pre
     cpus = spec.cores;
     if (spec.gpus > 0 && gpus < spec.gpus) throw new PlanError('INVALID_ARGUMENT', `exclusive takes the whole node: gpus ${spec.gpus}`);
   }
-  // Slurm there also refuses less memory: "The memory demand is lower than 1.5 TB".
+  // Slurm there also refuses less memory: "The memory demand is lower than 1.5 TB". Cost is no
+  // criterion there, so a job of enough cores is given that much (and the cores it comes with).
   if (spec.min_mem_gb !== undefined && (mem ?? cpus * spec.per_core_gb) < spec.min_mem_gb) {
-    throw new PlanError('TOO_SMALL', `${queue} takes jobs of ${spec.min_mem_gb} GB of memory or more (${Math.ceil(spec.min_mem_gb / spec.per_core_gb)} cores and up): use ${cluster === 'pi' ? 'huge or cpu' : site.cpuQueue}, or give mem_gb ${spec.min_mem_gb}`, { min_mem_gb: spec.min_mem_gb });
+    const each = Number(args.tasks ?? 1);
+    const needed = Math.ceil(Math.ceil(spec.min_mem_gb * 1024 / spec.per_core_mb) / (Number.isInteger(each) && each > 0 ? each : 1)) * (Number.isInteger(each) && each > 0 ? each : 1);
+    if (needed > spec.cores) throw new PlanError('TOO_SMALL', `${queue} takes jobs of ${spec.min_mem_gb} GB of memory or more: give mem_gb ${spec.min_mem_gb}`, { min_mem_gb: spec.min_mem_gb });
+    notes.push(`raised from ${cpus} cores${mem === undefined ? '' : ` and ${mem} GB`} to ${needed} cores and ${round(needed * spec.per_core_gb)} GB: ${queue} takes jobs of ${spec.min_mem_gb} GB or more`);
+    cpus = Math.max(cpus, needed);
+    mem = round(cpus * spec.per_core_gb);
   }
   const array = args.array === undefined ? undefined : parseArray(args.array);
   const options = extraOptions(args);

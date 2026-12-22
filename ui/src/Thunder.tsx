@@ -21,7 +21,7 @@ import {
 import {
   CloudFolds,
   CloudMachine,
-  CloudMachineHead,
+  CloudMachineList,
   CloudMeter,
   CloudMix,
   CloudProvider,
@@ -1274,20 +1274,17 @@ export function ThunderBlock({
         {state.instances.length === 0 ? (
           <p className="cloud-empty">{t.thunder.noInstances}</p>
         ) : (
-          <>
-            <CloudMachineHead />
-            <ul className="cloud-machines">
-              {state.instances.map((instance) => (
-                <InstanceRow
-                  key={instance.key}
-                  instance={instance}
-                  state={state}
-                  onRefresh={refresh}
-                  disabled={!ready}
-                />
-              ))}
-            </ul>
-          </>
+          <CloudMachineList>
+            {state.instances.map((instance) => (
+              <InstanceRow
+                key={instance.key}
+                instance={instance}
+                state={state}
+                onRefresh={refresh}
+                disabled={!ready}
+              />
+            ))}
+          </CloudMachineList>
         )}
       </div>
       <CloudFolds folds={folds} initial={null} />

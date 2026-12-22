@@ -1,7 +1,7 @@
 // Workspace view: project/conversation sidebar, message timeline, task board
 // toggle, operator composer, and member permissions inspector.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Compaction, Conversation, DigestEntry, Member, Message, SenderHistory, Session } from './api';
+import type { Compaction, Conversation, DigestEntry, Member, Message, SenderHistory, Session, WindowInfo } from './api';
 import { ConfirmDialog, Dialog, LoadFailed, explain, useConsole, useEscape, type Failure } from './App';
 import { BoardView, GoalLine, useTasks } from './Board';
 import { GrokPrefillButton } from './Grok';
@@ -667,6 +667,87 @@ const MessageItem = memo(function MessageItem({ message, members, parent, onSend
   );
 });
 
+type OwnedWindow = WindowInfo & { owner: string; session_id: string };
+// How many windows of one application are shown before the rest is asked for.
+const WINDOWS_SHOWN = 4;
+const WINDOW_RANK: Record<string, number> = { busy: 0, watching: 1, idle: 2 };
+
+/**
+ * The windows a message can be meant for. A day's work leaves well over a hundred of them, so they come by
+ * application, the ones at work first, a few of each; the rest is one press or a search away.
+ */
+function WindowPicker({ windows, picked, onToggle, onClear }: { windows: OwnedWindow[]; picked: string[]; onToggle: (id: string) => void; onClear: () => void }) {
+  const { t } = useI18n();
+  const [query, setQuery] = useState('');
+  const [open, setOpen] = useState<string[]>([]);
+  const needle = query.trim().toLowerCase();
+  const groups = useMemo(() => {
+    const byOwner = new Map<string, { owner: string; items: OwnedWindow[] }>();
+    for (const entry of windows) {
+      // A window that switched the service off takes no message; it stays only while it is chosen.
+      if (entry.acm === 'off' && !picked.includes(entry.window_id)) continue;
+      const group = byOwner.get(entry.session_id) ?? { owner: entry.owner, items: [] };
+      group.items.push(entry);
+      byOwner.set(entry.session_id, group);
+    }
+    for (const group of byOwner.values()) group.items.sort((a, b) => (WINDOW_RANK[a.state] ?? 3) - (WINDOW_RANK[b.state] ?? 3) || b.last_active_at.localeCompare(a.last_active_at));
+    return [...byOwner.entries()].map(([id, group]) => ({ id, ...group }));
+  }, [windows, picked]);
+  const shown = groups
+    .map((group) => {
+      const matching = needle === '' ? group.items : group.items.filter((entry) => [entry.name, entry.title, entry.cwd, entry.model].some((text) => (text ?? '').toLowerCase().includes(needle)));
+      const all = needle !== '' || open.includes(group.id);
+      const items = all ? matching : matching.filter((entry, index) => index < WINDOWS_SHOWN || picked.includes(entry.window_id));
+      return { ...group, items, more: matching.length - items.length, all };
+    })
+    .filter((group) => group.items.length > 0);
+  return (
+    <fieldset className="window-pick">
+      <legend>{t.workspace.composerWindowsLegend}</legend>
+      <div className="window-pick-head">
+        <label className="search-field">
+          <Icon name="search" size={13} />
+          <input type="search" value={query} placeholder={t.workspace.composerWindowsSearch(windows.length)} aria-label={t.workspace.composerWindowsSearch(windows.length)} onChange={(event) => setQuery(event.target.value)} />
+        </label>
+        {picked.length > 0 && (
+          <button type="button" className="btn btn-quiet btn-sm" onClick={onClear}>
+            {t.workspace.composerWindowsClear(picked.length)}
+          </button>
+        )}
+      </div>
+      {shown.length === 0 && <span className="muted small">{t.workspace.composerWindowsNone}</span>}
+      <div className="window-pick-rows">
+        {shown.map((group) => (
+          <div key={group.id} className="window-pick-row">
+            <span className="window-pick-owner" title={group.owner}>{group.owner}</span>
+            <div className="window-pick-chips">
+              {group.items.map((entry) => {
+                const on = picked.includes(entry.window_id);
+                return (
+                  <button key={entry.window_id} type="button" className={`pick ${on ? 'is-on' : ''}`} aria-pressed={on} title={[t.agents.windowState[entry.state] ?? entry.state, entry.title, entry.cwd].filter(Boolean).join(' · ')} onClick={() => onToggle(entry.window_id)}>
+                    {on ? <Icon name="check" size={12} /> : entry.state === 'busy' && <i className="pick-live" aria-hidden="true" />}
+                    <span className="pick-name">{entry.name}</span>
+                  </button>
+                );
+              })}
+              {group.more > 0 && (
+                <button type="button" className="pick pick-more" aria-expanded={false} title={t.workspace.composerWindowsMore(group.more)} onClick={() => setOpen((current) => [...current, group.id])}>
+                  +{group.more}
+                </button>
+              )}
+              {needle === '' && group.all && group.items.length > WINDOWS_SHOWN && (
+                <button type="button" className="pick pick-more" aria-expanded title={t.workspace.composerWindowsLess} onClick={() => setOpen((current) => current.filter((id) => id !== group.id))}>
+                  {t.workspace.composerWindowsLess}
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
 function Composer({ conversation }: { conversation: Conversation }) {
   const { api, data, run } = useConsole();
   const { t } = useI18n();
@@ -683,7 +764,10 @@ function Composer({ conversation }: { conversation: Conversation }) {
   const draft = useRef({ signature: '', key: '' });
   const readers = conversation.members.filter((member) => member.can_read);
   // The windows of the sessions that can read here: a message can be meant for some of them only.
-  const windows = readers.flatMap((member) => (data.client_hooks.find((entry) => entry.session_id === member.session_id)?.windows ?? []).map((entry) => ({ ...entry, owner: member.display_name })));
+  // With readers chosen, only their windows: the others would not see the message.
+  const windows: OwnedWindow[] = readers
+    .filter((member) => recipients.length === 0 || recipients.includes(member.session_id))
+    .flatMap((member) => (data.client_hooks.find((entry) => entry.session_id === member.session_id)?.windows ?? []).map((entry) => ({ ...entry, owner: member.display_name, session_id: member.session_id })));
   useEffect(() => {
     setRecipients([]);
     setToWindows([]);
@@ -782,20 +866,7 @@ function Composer({ conversation }: { conversation: Conversation }) {
                 );
               })}
             </fieldset>
-            {windows.length > 0 && (
-              <fieldset className="recipients">
-                <legend>{t.workspace.composerWindowsLegend}</legend>
-                {windows.map((entry) => {
-                  const picked = toWindows.includes(entry.window_id);
-                  return (
-                    <button key={entry.window_id} type="button" className={`pick ${picked ? 'is-on' : ''}`} aria-pressed={picked} title={entry.cwd ?? undefined} onClick={() => setToWindows((current) => (picked ? current.filter((id) => id !== entry.window_id) : [...current, entry.window_id]))}>
-                      {picked && <Icon name="check" size={12} />}
-                      {entry.owner} · {entry.name}
-                    </button>
-                  );
-                })}
-              </fieldset>
-            )}
+            {windows.length > 0 && <WindowPicker windows={windows} picked={toWindows} onToggle={(id) => setToWindows((current) => (current.includes(id) ? current.filter((one) => one !== id) : [...current, id]))} onClear={() => setToWindows([])} />}
           </div>
         )}
         <div className="composer-bar">

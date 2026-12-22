@@ -98,6 +98,51 @@ export function parseRcloneConf(text) {
   }));
 }
 
+/**
+ * The part of an rclone.conf a machine needs for one remote: its section, and the sections it is
+ * built on (an alias, crypt or union names others as `name:`). Every other remote, with whatever
+ * it holds, stays on this computer. Undefined when the remote is not in it.
+ */
+export function confOnly(text, remote) {
+  const sections = new Map();
+  let name;
+  for (const raw of String(text).split(/\r?\n/)) {
+    const head = /^\s*\[(.+)\]\s*$/.exec(raw);
+    if (head !== null) {
+      name = head[1].trim();
+      sections.set(name, [raw.trim()]);
+    } else if (name !== undefined && raw.trim() !== '') sections.get(name).push(raw);
+  }
+  const wanted = [];
+  // The remote a value names: all before its first colon, when that is a section (a name may hold spaces; a path
+  // of the machine or a remote made on the spot, ":s3,...", names none).
+  const named = (value) => {
+    const at = value.indexOf(':');
+    const name = at > 0 ? value.slice(0, at).trim() : undefined;
+    return name !== undefined && sections.has(name) ? name : undefined;
+  };
+  // The parts of `upstreams`: apart by spaces, one with spaces in double quotes.
+  const parts = (value) => [...value.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((found) => found[1] ?? found[2]);
+  const take = (one) => {
+    if (!sections.has(one) || wanted.includes(one)) return;
+    wanted.push(one);
+    const lines = sections.get(one).slice(1);
+    const type = lines.map((line) => /^\s*type\s*=\s*(\S+)/i.exec(line)?.[1]).find(Boolean);
+    for (const line of lines) {
+      const pair = /^\s*(remote|upstreams)\s*=\s*(.*?)\s*$/i.exec(line);
+      if (pair === null) continue;
+      // `remote` is one remote and its path, whatever stands in the path; `upstreams` is several (in combine: folder=remote:path).
+      const values = pair[1].toLowerCase() === 'remote' ? [pair[2]] : parts(pair[2]).map((part) => (type === 'combine' && part.includes('=') ? part.slice(part.indexOf('=') + 1) : part));
+      for (const value of values) {
+        const other = named(value);
+        if (other !== undefined) take(other);
+      }
+    }
+  };
+  take(String(remote).split(':')[0]);
+  return wanted.length === 0 ? undefined : `${wanted.map((one) => sections.get(one).join('\n')).join('\n\n')}\n`;
+}
+
 /** What the operator pasted or picked: an rclone.conf, or a Google OAuth client JSON. */
 export function classifyDrive(text) {
   const trimmed = String(text ?? '').trim();

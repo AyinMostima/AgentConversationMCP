@@ -153,7 +153,8 @@ describe('Thunder gateway service contract', { concurrency: false }, () => {
 
   before(async () => {
     mkdirSync(fakeSshDir, { recursive: true });
-    writeFileSync(confPath, '[drive]\ntype = drive\nmarker = RCLONE-CONF-MARKER\ntoken = {"refresh_token":"fixture-refresh"}\n');
+    // The operator's settings hold more than the Drive that is mounted: none of the rest may leave this computer.
+    writeFileSync(confPath, '[drive]\ntype = drive\nmarker = RCLONE-CONF-MARKER\ntoken = {"refresh_token":"fixture-refresh"}\n\n[other]\ntype = s3\nsecret_access_key = OTHER-REMOTE-MARKER\n');
     api = await startFakeThunderApi({ token: 'thunder-good' });
     process.env.ACM_THUNDER_API = `${api.url}/v1`;
     process.env.ACM_THUNDER_SSH = join(repoRoot, 'test', 'support', 'fake-ssh.mjs');
@@ -371,6 +372,7 @@ describe('Thunder gateway service contract', { concurrency: false }, () => {
     assert.equal(logs.includes('RCLONE-CONF-MARKER'), true);
     const records = logs.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
     assert.equal(records.some((record) => record.stdin.includes('RCLONE-CONF-MARKER')), true);
+    assert.equal(logs.includes('OTHER-REMOTE-MARKER'), false, 'a remote that is not mounted is not sent');
     assert.equal(records.some((record) => JSON.stringify(record.argv).includes('RCLONE-CONF-MARKER')), false);
     assert.equal(mounted.result.path, '/content/drive/MyDrive', 'where Colab has Drive');
     // A snapshot would keep the credential the mount needs: refused until Drive is unmounted.

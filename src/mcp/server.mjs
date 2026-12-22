@@ -20,11 +20,13 @@ import { ngrokComponent, startRemoteAccess } from './remote.mjs';
 import { startAlerts } from './alerts.mjs';
 import { startCockpitLink } from './cockpit.mjs';
 import { startColab } from './colab.mjs';
-import { thunderSetup, SetupError } from './thunder-setup.mjs';
+import { driveUsable, thunderSetup, SetupError } from './thunder-setup.mjs';
 import { codeVersions, LedgerError } from './code-versions.mjs';
 import { githubToken, TokenError } from './github-token.mjs';
 import { startExec } from './exec.mjs';
 import { startHpc } from './hpc.mjs';
+import { startB2 } from './b2.mjs';
+import { startStorage } from './storage.mjs';
 import { startThunder } from './thunder.mjs';
 import { stopProcess } from './stop-process.mjs';
 import { companionsState, startCompanions } from './companions.mjs';
@@ -75,6 +77,7 @@ let thunder;
 let hpc;
 // compute_exec: run code and jobs on any of them, recorded against the code ledger.
 let exec;
+let storage;
 const execOff = { status: 503, ok: false, error: { code: 'EXEC_UNAVAILABLE', message: 'compute_exec is not served by this service (Colab, Thunder and the supercomputer are off, or the service is still starting)', details: {} } };
 const colabOff = { status: 503, ok: false, error: { code: 'COLAB_UNAVAILABLE', message: 'Colab is not served by this service (ACM_COLAB is off, or the service is still starting)', details: {} } };
 const thunderOff = { status: 503, ok: false, error: { code: 'THUNDER_UNAVAILABLE', message: 'Thunder is not served by this service (ACM_THUNDER is off, or the service is still starting)', details: {} } };
@@ -107,6 +110,9 @@ const callCore = createCoreClient(coreUrl, {
     }
     if (tool === 'compute_exec') {
       return exec === undefined ? execOff : exec.handle(token, tool, args, origin);
+    }
+    if (tool === 'b2_call') {
+      return b2.handle(token, tool, args, origin);
     }
     if (tool === 'hpc_call') {
       return hpc === undefined ? hpcOff : hpc.handle(token, tool, args, origin);
@@ -225,6 +231,13 @@ let stopAlerts = () => undefined;
 let stopCockpit = () => undefined;
 // The Thunder Compute setup the operator enters in the console (nothing runs until asked).
 const thunderSetupLayer = thunderSetup({ dataDir: options.dataDir });
+// Backblaze B2, where uploads go first: its key is entered at the console and kept encrypted here.
+const b2 = startB2({
+  dataDir: options.dataDir,
+  callCore,
+  rcloneExe: async () => (await thunderSetupLayer.state().catch(() => ({}))).tools?.rclone?.path ?? process.env.ACM_RCLONE,
+  say: (line) => console.log(`[OK] ${line}`),
+});
 // One GitHub token for every source: mirrors here use it, the exec layer hands it to VMs.
 const github = githubToken({ dataDir: options.dataDir, sources: () => (code === undefined ? [] : code.sources().sources.filter((source) => !source.removed_at)) });
 code = codeVersions({ dataDir: options.dataDir, gitEnv: () => github.gitEnv() });
@@ -421,6 +434,42 @@ const http = createServer((request, response) => {
         }
       })
       .catch(fail);
+  } else if (/^\/connectors\/storage(\/|$)/.test(path) && (request.method === 'GET' || request.method === 'POST')) {
+    // Where data is kept: the bucket, Drive and the supercomputer's disks, with their limits.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        const action = `${request.method} ${path.replace(/^\/connectors\/storage/, '') || '/'}`;
+        if (storage === undefined || !['GET /', 'POST /refresh'].includes(action)) {
+          sendJson(response, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'no such endpoint' } }, consoleCors);
+          return;
+        }
+        try {
+          sendJson(response, 200, { ok: true, result: await storage.view({ fresh: action === 'POST /refresh' }) }, consoleCors);
+        } catch (error) {
+          sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 300) } }, consoleCors);
+        }
+      })
+      .catch(fail);
+  } else if (/^\/connectors\/b2(\/|$)/.test(path) && (request.method === 'GET' || request.method === 'POST')) {
+    // Backblaze B2: the key goes in once and never comes out; answers carry states and names.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        try {
+          const body = request.method === 'POST' ? ((await readJsonBody(request)) ?? {}) : {};
+          sendJson(response, 200, { ok: true, result: await b2.console({ method: request.method, path, body }) }, consoleCors);
+        } catch (error) {
+          sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 300), details: error.details ?? {} } }, consoleCors);
+        }
+      })
+      .catch(fail);
   } else if (/^\/connectors\/(thunder|hpc)(\/|$)/.test(path) && request.method !== 'OPTIONS') {
     const [provider, off] = path.startsWith('/connectors/hpc') ? [hpc, hpcOff] : [thunder, thunderOff];
     void operator(request)
@@ -567,6 +616,7 @@ async function stop(exitCode) {
   await exec?.stop().catch(() => undefined);
   await thunder?.stop().catch(() => undefined);
   await hpc?.stop().catch(() => undefined);
+  b2.stop();
   await stopRemote();
   http.close();
   http.closeAllConnections();
@@ -696,9 +746,22 @@ try {
       setup: thunderSetupLayer,
       callCore,
       tickMs: Number(process.env.ACM_HPC_TICK_MS ?? 60000),
+      b2,
       say: (line) => console.log(`[OK] ${line}`),
     });
   }
+  // Every place data is kept, in one view: for the Storage page and for b2_call stores.
+  storage = startStorage({ b2, hpc: () => hpc, driveSetUp: async () => driveUsable((await thunderSetupLayer.state()).drive) });
+  b2.storesWith(() => storage.brief());
+  // The bucket's panel shows what the other layers have under way for it.
+  b2.flowWith(() => ({ ...(exec?.storage?.() ?? {}), ...(hpc?.storage?.() ?? {}) }));
+  // What is on B2 goes to Drive through the supercomputer's upload server; what waits for Drive is said with it.
+  if (hpc !== undefined) {
+    b2.toDriveWith(hpc.promote);
+    b2.others(async (path) => hpc.whereHeld(path).map((one) => ({ waits_for_drive: one })));
+  }
+  // Files a Thunder instance could not send to Drive can wait on the supercomputer.
+  if (thunder !== undefined && hpc !== undefined) thunder.parkWith(hpc.park);
   if (colab !== undefined || thunder !== undefined || hpc !== undefined) {
     exec = startExec({
       dataDir: options.dataDir,
@@ -707,6 +770,7 @@ try {
       adminToken,
       thunder: thunder?.exec,
       hpc: hpc?.exec,
+      b2,
       colab: colab === undefined ? undefined : { sh: colab.sh },
       code,
       github,

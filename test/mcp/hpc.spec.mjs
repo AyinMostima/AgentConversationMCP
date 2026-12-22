@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { startExec } from '../../src/mcp/exec.mjs';
 import { monthStart, placeFor, readCertificate, remoteLines, startHpc } from '../../src/mcp/hpc.mjs';
-import { choicesFor, placeJob, roomOn, CLUSTERS, homeOfQueue, judgeState, parseArray, parseAssoc, parseQuota, parseSinfo, parseWaiting, PRESETS, roomNow, arrayHoursLeft, planHours, planJob, planTotals, slurmHours, slurmOptions, slurmTime, usageBetween } from '../../src/mcp/hpc-plan.mjs';
+import { choicesFor, placeJob, roomOn, CLUSTERS, homeOfQueue, judgeState, parseArray, parseAssoc, parseQuota, parseSinfo, parseWaiting, PRESETS, roomNow, arrayHoursLeft, planHours, planJob, planMb, planTotals, slurmHours, slurmOptions, slurmTime, usageBetween } from '../../src/mcp/hpc-plan.mjs';
 import { classify, shellPool } from '../../src/mcp/hpc-shell.mjs';
 import { passwordKeeper } from '../../src/mcp/hpc-secrets.mjs';
 import { createRequire } from 'node:module';
@@ -131,7 +131,7 @@ echo '*  issuer: C=US; O=Google Trust Services; CN=WR2' >&2
     const port = await freePort();
     copyFileSync(`${key}-cert.pub`, join(base, 'keys', 'authorized'));
     execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', join(base, 'keys', 'host')]);
-    sftp = spawn(rclone, ['serve', 'sftp', join(base, 'srv'), '--addr', `127.0.0.1:${port}`, '--authorized-keys', join(base, 'keys', 'authorized'), '--key', join(base, 'keys', 'host'), '--dir-cache-time', '0s'], { windowsHide: true, stdio: process.env.HPC_SPEC_LOG ? 'inherit' : 'ignore' });
+    sftp = spawn(rclone, ['serve', 'sftp', join(base, 'srv'), '--addr', `127.0.0.1:${port}`, '--authorized-keys', join(base, 'keys', 'authorized'), '--key', join(base, 'keys', 'host'), '--dir-cache-time', '100ms'], { windowsHide: true, stdio: process.env.HPC_SPEC_LOG ? 'inherit' : 'ignore' });
     env.ACM_HPC_SFTP = `127.0.0.1:${port}`;
     mkdirSync(join(dataDir, 'hpc'), { recursive: true });
     writeFileSync(join(dataDir, 'hpc', 'known_hosts'), `[127.0.0.1]:${port} ${readFileSync(join(base, 'keys', 'host.pub'), 'utf8')}`);
@@ -201,10 +201,15 @@ test('what Slurm prints is read, and a job is completed to what its queue gives'
   assert.deepEqual([roomOn(planJob('pi', { cpus: 16 }), live.cpu), roomOn(planJob('pi', { cpus: 24 }), live.cpu), roomOn(planJob('pi', { cpus: 8, exclusive: true }), live.cpu)], [1, 0, 0]);
   const place = (given) => placeJob('pi', given, live, { best: true });
   assert.deepEqual([place({ mem_gb: 1536 }).queue, place({ mem_gb: 1536 }).cpus, place({ mem_gb: 1536 }).notes.at(-1)], ['192c6t', 50, '192c6t: room now on 1 node, huge has none'], 'the strongest machine with room now');
-  // 192c6t refuses fewer than 20 cores and less than 1.5 TB: smaller work goes elsewhere.
-  assert.deepEqual([place({ cpus: 16 }).queue, place({ cpus: 24 }).queue], ['cpu', 'cpu']);
+  // 192c6t refuses fewer than 20 cores and less than 1.5 TB: work of fewer cores goes elsewhere, and
+  // work of 20 or more is given its 1.5 TB (50 cores), cost being no criterion there.
+  assert.equal(place({ cpus: 16 }).queue, 'cpu');
+  assert.deepEqual([place({ cpus: 24 }).queue, place({ cpus: 24 }).cpus, place({ cpus: 24 }).mem_gb], ['192c6t', 50, 1550]);
   assert.throws(() => planJob('pi', { queue: '192c6t', cpus: 4 }), { code: 'TOO_SMALL' });
-  assert.throws(() => planJob('pi', { queue: '192c6t', cpus: 24 }), { code: 'TOO_SMALL', message: /1536 GB/ });
+  const raised = planJob('pi', { queue: '192c6t', cpus: 24, mem_gb: 100 });
+  assert.deepEqual([raised.cpus, raised.mem_gb, planMb(raised) >= 1536 * 1024], [50, 1550, true]);
+  assert.match(raised.notes.join(' '), /raised from 24 cores and 100 GB to 50 cores and 1550 GB/);
+  assert.equal(planJob('pi', { queue: '192c6t', cpus: 24, tasks: 12 }).cpus, 60, 'a whole number of cores per task');
   assert.equal(place({ cpus: 64 }).queue, 'huge', 'no node has 64 free: the usual queue, which waits');
   assert.match(roomNow(place({ cpus: 64 }), { pi: live }), /no node of huge has room for it now/);
   assert.deepEqual([place({}).queue, place({}).cpus, place({}).notes.at(-1)], ['192c6t', 63, 'no node idle now: 192c6t has 63 cores free on one node, taken'], 'no size: the most a node gives, cores with their memory');
@@ -277,7 +282,7 @@ test('nothing is asked of the platform before the account is entered, and the ke
 
 test('a job is previewed with its cost, waits, runs at the commit and its results reach Drive', { skip }, async () => {
   ok(await ui('POST', '/settings', { prices: { 'pi/cpu': 0.1 } }));
-  const asked = { command: 'cat "$CODE_DIR/hello.txt" > "$RESULTS_DIR/out.txt"; echo "$http_proxy"; echo done', name: 'first', queue: 'cpu', mem_gb: 12, hours: 2, results: 'runs/first', scope: 'core' };
+  const asked = { command: 'cat "$CODE_DIR/hello.txt" > "$RESULTS_DIR/out.txt"; echo "$http_proxy"; echo done', name: 'first', queue: 'cpu', mem_gb: 12, hours: 2, results: 'runs/first', important: true, scope: 'core' };
   const preview = ok(await run('job', asked)).preview;
   assert.deepEqual([preview.plan.queue, preview.plan.cpus, preview.at_most.yuan], ['cpu', 3, 0.6]);
   const started = ok(await run('job', { ...asked, yes: true }));
@@ -299,10 +304,10 @@ test('a job is previewed with its cost, waits, runs at the commit and its result
   // This computer's last look at Drive did not get through: the platform's own way is not stopped by it.
   try {
     driveLook = 'unreachable';
-    const through = ok(await run('job', { command: 'true', queue: 'cpu', cpus: 1, hours: 1, name: 'look-failed-here', results: 'runs/look-failed-here', yes: true }));
+    const through = ok(await run('job', { command: 'true', queue: 'cpu', cpus: 1, hours: 1, name: 'look-failed-here', results: 'runs/look-failed-here', important: true, yes: true }));
     assert.doesNotMatch(JSON.stringify(await settled(through.run_id)), /DRIVE_UNAVAILABLE/);
     driveLook = 'reauthorise';
-    const lapsed = ok(await run('job', { command: 'true', queue: 'cpu', cpus: 1, hours: 1, name: 'grant-lapsed', results: 'runs/grant-lapsed', yes: true }));
+    const lapsed = ok(await run('job', { command: 'true', queue: 'cpu', cpus: 1, hours: 1, name: 'grant-lapsed', results: 'runs/grant-lapsed', important: true, yes: true }));
     assert.match(JSON.stringify(await settled(lapsed.run_id)), /DRIVE_UNAVAILABLE.*not set up/, 'a lapsed grant does');
   } finally {
     driveLook = 'ok';
@@ -804,7 +809,7 @@ test('without a way to Google nothing passes this computer unless the operator s
   // That proxy lets text through and refuses the rest: said, and not taken for a fault of Drive.
   wsl(`touch ${root}/textonly; echo x > ${root}/home/agora/data/in/y.bin`);
   assert.match((await copied(ok(await call('drive', { ...asked, drive: 'binary' })).id)).error, /files that are not text/);
-  assert.match(ok(await run('job', { command: 'true', results: 'runs/x' })).preview.drive_note, /files that are not text/);
+  assert.match(ok(await run('job', { command: 'true', results: 'runs/x', important: true })).preview.drive_note, /files that are not text/);
   wsl(`rm ${root}/textonly ${root}/home/agora/data/in/y.bin`);
   // A mount hides no files, goes nowhere near what AGORA keeps, and a session's stays in its folder.
   wsl(`mkdir -p ${root}/home/agora/full; touch ${root}/home/agora/full/x`);
@@ -834,7 +839,7 @@ test('without a way to Google nothing passes this computer unless the operator s
   wsl(`rm ${root}/opened; touch ${root}/nonet`);
   ok(await ui('POST', '/check', { place: 'pi@tester' }));
   for (let n = 0; n < 40 && ok(await ui('GET', '')).platforms[0].accounts[0].drive_reach !== 'none'; n += 1) await pause(250);
-  assert.match((await settled(ok(await run('job', { command: 'true', results: 'runs/none', yes: true })).run_id)).error, /no way to Google/);
+  assert.match((await settled(ok(await run('job', { command: 'true', results: 'runs/none', important: true, yes: true })).run_id)).error, /no way to Google/);
   ok(await ui('POST', '/settings', { relay_here: true }));
   const through = await copied(ok(await call('drive', asked)).id);
   assert.equal(through.state, 'done', JSON.stringify(through));
@@ -847,7 +852,7 @@ test('without a way to Google nothing passes this computer unless the operator s
 });
 
 test('an array runs its parts, each with its own state and log, and its results reach Drive together', { skip }, async () => {
-  const started = ok(await run('job', { command: 'echo "part $SLURM_ARRAY_TASK_ID" | tee "$RESULTS_DIR/$SLURM_ARRAY_TASK_ID.txt"; [ "$SLURM_ARRAY_TASK_ID" != 2 ]', name: 'sweep', array: '1-3', hours: 1, results: 'runs/sweep', yes: true }));
+  const started = ok(await run('job', { command: 'echo "part $SLURM_ARRAY_TASK_ID" | tee "$RESULTS_DIR/$SLURM_ARRAY_TASK_ID.txt"; [ "$SLURM_ARRAY_TASK_ID" != 2 ]', name: 'sweep', array: '1-3', hours: 1, results: 'runs/sweep', important: true, yes: true }));
   const seen = await settled(started.run_id);
   assert.deepEqual([seen.state, seen.slurm, seen.parts], ['done', 'FAILED', { asked: 3, failed: 1, completed: 2 }], JSON.stringify(seen));
   assert.deepEqual(readdirSync(join(driveDir, 'runs', 'sweep')).sort(), ['1.txt', '2.txt', '3.txt', 'run-1.log', 'run-2.log', 'run-3.log']);
@@ -931,7 +936,7 @@ test('jobs started together at a new commit share one upload of it, sent in piec
   assert.equal(new Set(dirs).size, 1, `one checkout: ${dirs}`);
   assert.ok(dirs[0], JSON.stringify(seen[0]));
   assert.equal(wsl(`find ${root} -name '*.upload*' | wc -l`).trim(), '0', 'no upload left');
-  // A run left a file in the shared checkout: the next run gets a clean copy made there from it,
+  // A run left a file in the shared checkout: the next runs share a clean one made there from it,
   // without the archive (here the repository is out of reach).
   const shared = dirs[0];
   wsl(`touch ${shared}/left-by-a-run.json`);
@@ -939,7 +944,8 @@ test('jobs started together at a new commit share one upload of it, sent in piec
   renameSync(repo, away);
   try {
     const own = ok(await run('job', { command: 'md5sum "$CODE_DIR/big.bin" | cut -c1-32; git -C "$CODE_DIR" status --porcelain | wc -l', name: 'own-copy', scope: 'core', hours: 1, yes: true }));
-    assert.match(own.code?.checkout ?? '', /own copy/, JSON.stringify(own));
+    assert.match(own.code?.checkout ?? '', /^another shared checkout/, JSON.stringify(own));
+    assert.equal(own.code.dir, `${shared}.s2`);
     const done = await settled(own.run_id);
     assert.deepEqual([done.state, done.log_tail?.trim()], ['done', `${want}\n0`], JSON.stringify(done));
   } finally {
@@ -951,7 +957,7 @@ test('jobs started together at a new commit share one upload of it, sent in piec
 });
 
 test('several jobs in one call: on other queues and the other platform, previewed together, handed in at once', { skip }, async () => {
-  const asked = { command: 'echo done > "$RESULTS_DIR/q.txt"', name: 'many', results: 'runs/many', hours: 1, jobs: [{ queue: 'cpu', cpus: 2 }, { queue: 'huge', cpus: 4 }, { target: 'hpc:siyuan', cpus: 2 }, { name: 'bad', queue: 'nosuch' }] };
+  const asked = { command: 'echo done > "$RESULTS_DIR/q.txt"', name: 'many', results: 'runs/many', important: true, hours: 1, jobs: [{ queue: 'cpu', cpus: 2 }, { queue: 'huge', cpus: 4 }, { target: 'hpc:siyuan', cpus: 2 }, { name: 'bad', queue: 'nosuch' }] };
   const { preview } = ok(await run('job', asked));
   assert.deepEqual(preview.jobs.map((one) => [one.name, one.plan?.queue ?? one.error?.code]), [['many-1', 'cpu'], ['many-2', 'huge'], ['many-3', '64c512g'], ['bad', 'UNKNOWN_QUEUE']], JSON.stringify(preview));
   assert.equal(preview.refused, 1);
@@ -1348,6 +1354,24 @@ test('a delete does not reach into Drive, and a budget counts accounts that are 
   await hpc.stop();
   change((state) => { state['pi@tester'].seen = seen; });
   start();
+});
+
+test('a login by key that works ends an old "confirmation needed": it is tried, and the record is cleared', { skip }, async () => {
+  await exec.stop();
+  await hpc.stop();
+  const file = join(dataDir, 'hpc', 'state.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  // Written down hours ago, when the login node did not answer in time; a key needs no confirmation in an app.
+  state['pi@tester'].login = { ...state['pi@tester'].login, state: 'confirm', at: new Date(Date.now() - 5 * 3600_000).toISOString() };
+  writeFileSync(file, JSON.stringify(state));
+  start();
+  const login = async () => ok(await ui('GET', '')).platforms.find((one) => one.name === 'pi').accounts.find((one) => one.id === 'tester').login.state;
+  assert.equal(await login(), 'confirm', 'as it was written down');
+  // Work is not refused for it: the connection is tried, and it works.
+  const listed = await call('files', { action: 'list', path: 'agora' });
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  assert.equal(await login(), 'ok', 'and the old record is gone');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8'))['pi@tester'].login.state, 'ok', 'on disk too');
 });
 
 test('a copy that was stopped ends there though the service went away at that moment', { skip }, async () => {

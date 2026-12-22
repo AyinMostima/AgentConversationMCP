@@ -27,11 +27,17 @@ import { open } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { proxyFor } from './wake.mjs';
 import { driveUsable } from './thunder-setup.mjs';
+import { parseSums, receiptFiles, RECEIPT_NAMES_NONE, storePath, sumsScript } from './b2.mjs';
+
+// AGORA's own client for the bucket, for Colab (see b2Tool): sent with the script that needs it.
+const B2_PY = readFileSync(new URL('../../scripts/exec/agora-b2.py', import.meta.url)).toString('base64');
 
 export const EXEC_TOOLS = new Set(['compute_exec']);
 const OPS = ['exec', 'upload', 'download', 'job', 'poll', 'stop', 'clean'];
 // What one answer carries of a program's output; the whole log stays on the machine.
 const OUT_BYTES = 6000;
+// Fetched beyond what is shown of a log's end, and dropped again: a key cut in two at the start is in it (a key has 31 characters).
+const LEAD = 64;
 // The most one upload or download moves: Drive is the way for anything larger.
 const HPC_POLL_MS = 120_000;
 const MOVE_BYTES = { thunder: 32 * 1024 * 1024, colab: 8 * 1024 * 1024 };
@@ -44,11 +50,13 @@ const NEUTRAL = '* -text -eol -filter -ident -export-subst -export-ignore -worki
 const GOOGLE = 'https://www.googleapis.com';
 
 // The shell's status as the colab command line hands it back; CLI_UNREACHED: the code never ran.
+// The script may hold a key lent to the run: it is handed to the shell in its environment (which only the
+// process's own user reads) and taken out of it at once, never as an argument, which every user of a machine can list.
 export const CLI_UNREACHED = 255;
 export function cliWrapper(script) {
-  return `import base64, subprocess, sys
+  return `import base64, os, subprocess, sys
 s = base64.b64decode(${JSON.stringify(Buffer.from(script, 'utf8').toString('base64'))}).decode('utf-8')
-p = subprocess.run(['bash', '-c', s], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+p = subprocess.run(['bash', '-c', 'AGORA_SH_="$AGORA_SH"; unset AGORA_SH; eval "$AGORA_SH_"'], env={**os.environ, 'AGORA_SH': s}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 sys.stdout.write(p.stdout.decode('utf-8', 'replace')[-400000:])
 sys.stdout.write('\\n__SH_EXIT=%d\\n' % p.returncode)
 sys.stdout.flush()
@@ -102,6 +110,8 @@ if [ -d "$D/.git" ] && [ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ]; t
   ST=$(git -C "$D" status --porcelain --untracked-files=all 2>/dev/null) && [ -z "$ST" ] || { echo CODE=DIRTY; exit 3; }
   echo CODE=REUSED; echo "CODE_HEAD=$C"; exit 0
 fi
+# Something else stands there (no checkout of this commit): it is never removed here, another place is taken.
+[ -e "$D" ] && [ -n "$(ls -A "$D" 2>/dev/null)" ] && { echo CODE=DIRTY; exit 3; }
 command -v git >/dev/null 2>&1 || { DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y -qq git >/dev/null 2>&1; }
 T="$D.part.$$"; rm -rf "$T"; mkdir -p "$T" && git -C "$T" init -q || { echo CODE=NO_DIR; exit 1; }
 if [ -n "\${GT:-}" ]; then
@@ -130,14 +140,20 @@ echo CODE=FETCHED; echo "CODE_HEAD=$H"
 export function archiveScript({ dir, archive, archiveSha, commit, commitObject }) {
   return `set -u
 # Low priority: on a shared node this must not stand out.
-renice -n 15 -p $$ >/dev/null 2>&1; ionice -c3 -p $$ >/dev/null 2>&1
+renice -n 15 -p $$ >/dev/null 2>&1; ionice -c2 -n7 -p $$ >/dev/null 2>&1
 D=${q(dir)}; C=${q(commit)}; A=${q(archive)}; S=${q(archiveSha)}
 if [ -d "$D/.git" ] && [ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ]; then
   ST=$(git -C "$D" status --porcelain --untracked-files=all 2>/dev/null) && [ -z "$ST" ] || { echo CODE=DIRTY; exit 3; }
   echo CODE=REUSED; echo "CODE_HEAD=$C"; exit 0
 fi
+# Something else stands there (no checkout of this commit): it is never removed here, another place is taken.
+[ -e "$D" ] && [ -n "$(ls -A "$D" 2>/dev/null)" ] && { echo CODE=DIRTY; exit 3; }
 [ -f "$A" ] || { echo "CODE=NO_ARCHIVE: $A is not there (is Drive mounted at /content/drive?)"; exit 1; }
-T="$D.part.$$"; rm -rf "$T" "$T.tgz"; mkdir -p "$T"
+T="$D.part.$$"; rm -rf "$T" "$T.tgz"
+# What an unpack that broke off left of this checkout (the node went, or the account had no files left).
+find "$(dirname "$D")" -maxdepth 1 -name "$(basename "$D").part.*" -mmin +360 -exec rm -rf {} + 2>/dev/null
+trap 'rm -rf "$T" "$T.tgz" 2>/dev/null' EXIT
+mkdir -p "$T"
 cp "$A" "$T.tgz" || { echo CODE=COPY_FAILED; exit 1; }
 [ "$(sha256sum "$T.tgz" | cut -c1-64)" = "$S" ] || { rm -rf "$T" "$T.tgz"; echo CODE=ARCHIVE_SHA_MISMATCH; exit 1; }
 tar -xzf "$T.tgz" -C "$T" && rm -f "$T.tgz" || { echo CODE=EXTRACT_FAILED; exit 1; }
@@ -152,6 +168,9 @@ echo "$C" > .git/shallow
 git update-ref refs/heads/acm "$C" && git symbolic-ref HEAD refs/heads/acm
 H=$(git rev-parse HEAD)
 [ "$H" = "$C" ] || { echo "CODE=MISMATCH $H"; exit 1; }
+# One pack for all objects: a file each doubles the number of files, which is what runs out on a cluster.
+git repack -a -d -q >/dev/null 2>&1 && git prune-packed -q >/dev/null 2>&1
+[ "$(git rev-parse HEAD 2>/dev/null)" = "$C" ] || { echo "CODE=MISMATCH after packing"; exit 1; }
 cd / && rm -rf "$D" && mkdir -p "$(dirname "$D")" && mv "$T" "$D" || { rm -rf "$T"; echo CODE=PUBLISH_FAILED; exit 1; }
 [ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ] || { echo CODE=PUBLISH_FAILED; exit 1; }
 echo CODE=FETCHED; echo "CODE_HEAD=$H"
@@ -166,14 +185,18 @@ echo CODE=FETCHED; echo "CODE_HEAD=$H"
 export function copyScript({ dir, from, commit }) {
   return `set -u
 # Low priority: on a shared node this must not stand out.
-renice -n 15 -p $$ >/dev/null 2>&1; ionice -c3 -p $$ >/dev/null 2>&1
+renice -n 15 -p $$ >/dev/null 2>&1; ionice -c2 -n7 -p $$ >/dev/null 2>&1
 D=${q(dir)}; F=${q(from)}; C=${q(commit)}
 if [ -d "$D/.git" ] && [ "$(git -C "$D" rev-parse HEAD 2>/dev/null)" = "$C" ]; then
   ST=$(git -C "$D" status --porcelain --untracked-files=all 2>/dev/null) && [ -z "$ST" ] || { echo CODE=DIRTY; exit 3; }
   echo CODE=REUSED; echo "CODE_HEAD=$C"; exit 0
 fi
+# Something else stands there (no checkout of this commit): it is never removed here, another place is taken.
+[ -e "$D" ] && [ -n "$(ls -A "$D" 2>/dev/null)" ] && { echo CODE=DIRTY; exit 3; }
 [ "$(git -C "$F" rev-parse HEAD 2>/dev/null)" = "$C" ] || { echo "CODE=NO_ARCHIVE: no checkout of it here"; exit 1; }
-T="$D.part.$$"; rm -rf "$T"; mkdir -p "$T"
+T="$D.part.$$"; rm -rf "$T"
+trap 'rm -rf "$T" 2>/dev/null' EXIT
+mkdir -p "$T"
 no() { cd /; rm -rf "$T"; echo "CODE=NO_ARCHIVE: $1"; exit 1; }
 cd "$T" && git init -q && mkdir -p .git/info && echo ${q(NEUTRAL)} > .git/info/attributes || no "git init"
 git fetch -q --depth 1 "$F" HEAD 2>/dev/null && [ "$(git rev-parse FETCH_HEAD)" = "$C" ] || no "the commit could not be taken from the checkout here"
@@ -243,10 +266,17 @@ export function startExec({
   listFiles,
   retryMs = 30_000,
   colabCli,
+  // Backblaze B2 (b2.mjs): where results go first.
+  b2,
 }) {
+  // Drive refused an upload somewhere: the supercomputer keeps that in its status.
+  const capSeen = hpc?.capSeen;
   const DRIVE = `${root}/content/drive/MyDrive`;
   // Where things are on a machine: Colab's folders, unless it has its own.
   const COLAB_PATHS = { work: `${root}/content/work`, code: `${root}/content/envs/code`, drive: DRIVE };
+  // An instance whose user is not root has no /content until Drive is mounted there: made once, the user's own.
+  // Never asks for a password (sudo -n): where it cannot be made, the step that needs it says so.
+  const CONTENT_READY = `[ -w ${q(`${root}/content`)} ] || { S=$([ "$(id -u)" = 0 ] || echo 'sudo -n'); $S mkdir -p ${q(`${root}/content/work`)} ${q(`${root}/content/envs`)} && $S chown "$(id -u):$(id -g)" ${q(`${root}/content`)} ${q(`${root}/content/work`)} ${q(`${root}/content/envs`)}; } >/dev/null 2>&1\n`;
   const dir = join(dataDir, 'exec');
   const jobsFile = join(dir, 'jobs.json');
   const shippedFile = join(dir, 'shipped.json');
@@ -277,7 +307,7 @@ export function startExec({
       Object.assign(entry, { unsure: 0, next_at: Date.now() });
       continue;
     }
-    Object.assign(entry, { state: 'failed', phase: 'failed', error: 'the service restarted before the job started' });
+    Object.assign(entry, entry.withdrawn ? { state: 'stopped', phase: 'withdrawn', ended_at: new Date().toISOString() } : { state: 'failed', phase: 'failed', error: 'the service restarted before the job started' });
   }
   const save = () => {
     mkdirSync(dir, { recursive: true });
@@ -291,20 +321,69 @@ export function startExec({
   };
   const token = () => (['ok', 'unreachable'].includes(github?.state?.().state) ? github.value() : undefined);
   const secrets = () => [token(), ...(thunder?.secrets?.() ?? [])].filter((value) => typeof value === 'string' && value.length >= 6);
+  // A key lent for the bucket that a job printed (its own settings, say): never passed on, in a log tail or an answer.
+  const lentSecrets = new Set();
+  const noteLent = (lent) => {
+    for (const line of lent?.lines ?? []) {
+      const key = /^key\s*=\s*(\S{12,})$/.exec(line)?.[1];
+      if (key !== undefined) lentSecrets.add(key);
+    }
+    if (lentSecrets.size > 400) for (const old of [...lentSecrets].slice(0, lentSecrets.size - 400)) lentSecrets.delete(old);
+    return lent;
+  };
   const clean = (text) => {
     let out = String(text ?? '');
-    for (const secret of secrets()) {
+    for (const secret of [...secrets(), ...lentSecrets]) {
       out = out.split(secret).join('***');
     }
-    return out;
+    // After a restart the keys lent before are not known here any more: a B2 application key is told by its form.
+    return out.replace(/\bK00[0-9][A-Za-z0-9+\/]{27}(?![A-Za-z0-9+\/])/g, '***');
   };
-  thunder?.jobsOn?.((instance) => jobs.filter((job) => job.state === 'running' && job.target === `thunder:${instance.name}`).map((job) => job.run_id));
+  // The end of a file as it was fetched from a machine (`tail -c`, with LEAD bytes more than are shown): secrets
+  // are cut out of all of it first, and then the start goes, where the cut may stand in the middle of a key that
+  // no pattern tells any more. What is shown is clean; the file on the machine is as the command wrote it.
+  const ending = (raw, bytes) => {
+    const value = String(raw ?? '');
+    const text = clean(value);
+    return tail(Buffer.byteLength(value) > bytes ? text.slice(Math.min(LEAD, Math.max(0, text.length - 1))) : text, bytes);
+  };
+  // Results written beside a job that did not reach the bucket are on that machine alone.
+  const onlyThere = (job) => job.via_b2 === true && Boolean(job.results) && job.state !== 'running' && job.check !== undefined && job.b2?.verified !== true && job.cleanup?.removed !== true
+    && Date.now() - Date.parse(job.ended_at ?? job.started_at) < 24 * 3600_000;
+  thunder?.jobsOn?.((instance) => jobs.filter((job) => job.target === `thunder:${instance.name}` && (job.state === 'running' || onlyThere(job))).map((job) => (job.state === 'running' ? job.run_id : `${job.run_id} (ended; its results are only on this instance)`)));
 
   hpc?.forOperator?.(async (place, args) => {
     const box = await hpc.box(place);
     return job(box, args, { label: 'operator' }, `hpc:${box.name}`);
   });
   hpc?.followed?.(() => jobs.filter((job) => job.state === 'running').map((job) => job.run_id));
+  // Results that Drive refused for its daily limit, sent later from the supercomputer: checked as
+  // results of a run are, and the run's record says so.
+  hpc?.resentWith?.(async (runId) => {
+    const entry = jobs.find((job) => job.run_id === runId);
+    if (entry === undefined || !entry.results) return { verified: false, why: 'the run is no longer listed' };
+    // Sent from the bucket: Drive is compared with the bucket, and the machine is not asked.
+    if (entry.via_b2 === true) {
+      const mine = await ownInBucket(entry);
+      const seen = mine.ok ? await driveMatchesB2(entry) : mine;
+      entry.drive_copy = seen.ok ? { state: 'checked', text: `also on Drive: MyDrive/${entry.results} (${seen.files} files, as on B2)` } : { state: 'unchecked', text: `copied to Drive, not confirmed there: ${seen.why}` };
+      if (entry.check) {
+        entry.check.drive = entry.drive_copy.text;
+        if (seen.ok && entry.b2?.verified === true) {
+          entry.check.verified = true;
+          delete entry.check.why;
+          entry.phase = 'verified';
+        }
+      }
+      save();
+      return { verified: seen.ok, why: seen.why };
+    }
+    const box = await hpc.box(parseTarget(entry.target).name);
+    await finish({ ...box, toDrive: undefined }, entry);
+    if (entry.check?.verified && entry.state !== 'running') entry.phase = 'verified';
+    save();
+    return { verified: entry.check?.verified === true, why: entry.check?.why ?? entry.check?.receipt };
+  });
 
   // ---- the kinds of machine, behind one shell -----------------------------------------------
 
@@ -315,7 +394,7 @@ export function startExec({
       const folder = join(dir, 'cli');
       mkdirSync(folder, { recursive: true });
       const file = join(folder, `${randomBytes(6).toString('hex')}.py`);
-      writeFileSync(file, cliWrapper(script));
+      writeFileSync(file, cliWrapper(script), { mode: 0o600 });
       try {
         const posix = process.platform === 'win32' ? `/mnt/${file[0].toLowerCase()}${file.slice(2).replaceAll('\\', '/')}` : file;
         const command = `colab exec -s ${q(name)} --timeout 0 -f ${q(posix)}`;
@@ -353,7 +432,7 @@ export function startExec({
         limit: MOVE_BYTES.thunder,
         canTakeSecret: true,
         sh: async (script, { input = '', timeoutMs = 15 * 60_000 } = {}) => {
-          const result = await thunder.sh(instance, script, { input, timeoutMs });
+          const result = await thunder.sh(instance, `${CONTENT_READY}${script}`, { input, timeoutMs });
           // stderr only where the shell itself failed: markers in stdout stay last.
           return { code: result.code, out: `${result.stdout ?? ''}${result.code !== 0 && result.stderr ? `\n${result.stderr}` : ''}` };
         },
@@ -368,6 +447,13 @@ export function startExec({
     const viaCli = async (script, timeoutMs, retry) => {
       for (let attempt = 0; ; attempt += 1) {
         const result = await cli.sh(target.name, script, { timeoutMs });
+        // Playground does not know it and the command line has no such session: the runtime is no more
+        // (Colab took it back, or it was stopped). Trying again does not bring it back.
+        if (result.code === CLI_UNREACHED && /Session '[^']*' not found/.test(result.out)) {
+          // Not the command line's either: asked of Playground again next time (a runtime that was still starting is its own).
+          cliRuntimes.delete(target.name);
+          return { ...result, gone: true };
+        }
         if (result.code !== CLI_UNREACHED || !retry || attempt >= 3) return result;
         await new Promise((done) => setTimeout(done, Math.min(retryMs, 20_000)));
       }
@@ -428,7 +514,7 @@ export function startExec({
   const putOnDrive = putFile ?? rcloneCopy;
   // What Drive itself holds under a folder of MyDrive, read from this computer: each file with
   // size, time and sha256, and the text of RECEIPT.json if there is one.
-  async function rcloneList(path) {
+  async function rcloneList(path, hash = 'sha256') {
     const state = (await setup?.state?.()) ?? {};
     if (!driveUsable(state.drive)) return undefined;
     const exe = state.tools?.rclone?.path ?? env.ACM_RCLONE ?? 'rclone';
@@ -442,7 +528,7 @@ export function startExec({
         env: { ...env, ...(proxy ? { HTTPS_PROXY: proxy.href, HTTP_PROXY: proxy.href, NO_PROXY: 'localhost,127.0.0.1,::1' } : {}) },
       }, (error, stdout) => done(error ? undefined : String(stdout)));
     });
-    const listed = await run(['lsjson', '-R', '--files-only', '--hash', '--hash-type', 'sha256', remote]);
+    const listed = await run(['lsjson', '-R', '--files-only', '--hash', '--hash-type', hash, remote]);
     if (listed === undefined) return undefined;
     let entries;
     try {
@@ -514,16 +600,21 @@ export function startExec({
   // uploads to the same place would spoil each other.
   const checkingOut = new Map();
   async function checkout(box, resolved, runId) {
-    const shared = `${box.paths.code}/${resolved.cache}`;
-    const key = `${box.kind}:${box.name}|${shared}`;
-    if (!checkingOut.has(key)) checkingOut.set(key, checkoutAt(box, resolved, shared).finally(() => checkingOut.delete(key)));
-    const first = await checkingOut.get(key);
-    if (first.dirty) {
-      // Copied there from the shared one, which is at the commit: nothing to send again.
-      const own = await checkoutAt(box, resolved, `${shared}.${runId}`, shared);
-      return { ...own, checkout: 'own copy (the shared checkout was modified)', own_dir: true };
+    const base = `${box.paths.code}/${resolved.cache}`;
+    // A run that wrote into the shared checkout spoils it for the next ones. Another shared one is then
+    // made beside it (three at most), so that not every later run copies all of the code for itself.
+    const spoiled = [];
+    for (const shared of [base, `${base}.s2`, `${base}.s3`]) {
+      const key = `${box.kind}:${box.name}|${shared}`;
+      // Copied there from the first one, which is at the commit: nothing to send again.
+      if (!checkingOut.has(key)) checkingOut.set(key, checkoutAt(box, resolved, shared, shared === base ? undefined : base).finally(() => checkingOut.delete(key)));
+      const got = await checkingOut.get(key);
+      if (!got.dirty) return spoiled.length === 0 ? got : { ...got, checkout: `another shared checkout (a run wrote into ${spoiled.join(' and ')}: its owner moves what matters to the results and removes the rest)` };
+      spoiled.push(shared);
     }
-    return first;
+    const own = await checkoutAt(box, resolved, `${base}.${runId}`, base);
+    if (own.dirty) throw new ExecRefusal('CODE_CHECKOUT_FAILED', `${base}.${runId} holds something that is no checkout of ${resolved.commit.slice(0, 12)}: nothing is removed there, look at it on the machine`, {}, 409);
+    return { ...own, checkout: 'own copy (runs wrote into every shared checkout)', own_dir: true };
   }
 
   async function checkoutAt(box, resolved, where, from = undefined) {
@@ -574,7 +665,8 @@ export function startExec({
     }
     const head = /CODE_HEAD=([0-9a-f]{40})/.exec(result.out)?.[1];
     if (result.code !== 0 || head !== resolved.commit) {
-      throw new ExecRefusal('CODE_CHECKOUT_FAILED', `the code could not be checked out at ${resolved.commit.slice(0, 12)}: ${short(clean(tail(result.out, 400)), 400)}`, {}, 502);
+      const said = short(tail(clean(result.out), 400), 400);
+      throw new ExecRefusal('CODE_CHECKOUT_FAILED', `the code could not be checked out at ${resolved.commit.slice(0, 12)}: ${said !== '' ? said : result.timed_out || result.code === 124 ? 'the machine did not finish unpacking it in 20 minutes (it is busy, or its disk is slow): try again, or on another platform' : `it ended with ${result.code} and said nothing`}`, {}, 502);
     }
     return {
       source: resolved.source,
@@ -627,6 +719,8 @@ export function startExec({
     // Given as the path it has on a Colab machine, it is the same folder.
     const folder = parts.join('/').replace(/^(?:content\/drive\/)?MyDrive(?:\/|$)/, '');
     if (folder === '') throw new ExecRefusal('INVALID_ARGUMENT', 'results must be a folder under MyDrive, not MyDrive itself');
+    // The bucket has the same paths as below MyDrive: a folder called MyDrive there would be another place in it.
+    if (/^MyDrive(?:\/|$)/.test(folder)) throw new ExecRefusal('INVALID_ARGUMENT', 'results is a path below MyDrive; a folder called MyDrive in MyDrive is not taken');
     return folder;
   }
   const runIdFor = (scope) => `${scope ?? 'exec'}-${stamp()}-${randomBytes(2).toString('hex')}`;
@@ -646,26 +740,28 @@ export function startExec({
     const results = resultsOf(args);
     if (box.kind === 'hpc' && results) throw new ExecRefusal('INVALID_ARGUMENT', 'results need a job there: use op job');
     if (args.yes !== true) {
-      return { preview: { target, op: 'exec', timeout_sec: seconds, ...(launch ? { runs_on: launch.where } : {}), ...(args.scope ? { scope: args.scope, code: 'resolved, checked out and recorded as a run when yes' } : {}), ...(results ? { results: `${DRIVE}/${results}` } : {}) } };
+      return { preview: { target, op: 'exec', timeout_sec: seconds, ...(launch ? { runs_on: launch.where } : {}), ...(args.scope ? { scope: args.scope, code: 'resolved, checked out and recorded as a run when yes' } : {}), ...(results ? { results: b2?.set() ? `B2 ${b2.bucket()}/${storePath(results)}, copied from $RESULTS_DIR when the command ends, checked by SHA-1${args.important === true ? `; important: also MyDrive/${results}` : '; not to Drive (important: true for core results and final data)'}` : `${DRIVE}/${results}` } : {}) } };
     }
     const runId = runIdFor(args.scope);
     const startedAt = new Date().toISOString();
-    const drive = results ? await box.ensureDrive() : undefined;
+    const viaB2 = results !== undefined && b2?.set() === true;
+    const drive = results && !viaB2 ? await box.ensureDrive() : undefined;
     if (drive?.state === 'none') {
       throw new ExecRefusal('DRIVE_UNAVAILABLE', `results go to Drive, which is not mounted there: ${drive.why ?? 'unknown'}`, {}, 409);
     }
-    const resultsDir = results ? `${drive.path ?? DRIVE}/${results}` : undefined;
+    const resultsDir = results ? (viaB2 ? `${box.paths.work}/${runId}/results` : `${drive.path ?? DRIVE}/${results}`) : undefined;
     const codeInfo = args.scope ? await checkout(box, await resolveCode(args), runId) : undefined;
     const run = `${box.paths.work}/${runId}`;
-    const recorded = codeInfo ? await record(who, { kind: 'run', source: codeInfo.source, commit: codeInfo.commit, scope: args.scope, run_id: runId, target, ...(results ? { receipt: `drive:${results}` } : {}) }) : undefined;
+    const recorded = codeInfo ? await record(who, { kind: 'run', source: codeInfo.source, commit: codeInfo.commit, scope: args.scope, run_id: runId, target, ...(results ? { receipt: `${viaB2 ? 'b2' : 'drive'}:${results}` } : {}) }) : undefined;
     const file = args.python === true ? 'command.py' : 'command.sh';
     const script = `set -u
-R=${q(run)}; mkdir -p "$R/logs" "$R/.agora"
+R=${q(run)}
+W=$( { mkdir -p "$R/logs" "$R/.agora"${viaB2 ? ' "$R/results"' : ''} && : > "$R/logs/exec.log"; } 2>&1 ) || { printf 'AGORA_NO_WORK_FOLDER %s\n__EXIT=122\n' "$(printf '%s' "$W" | tail -1)"; exit 0; }
 printf '%s' ${q(b64(args.command))} | base64 -d > "$R/.agora/${file}"
 export RUN_ID=${q(runId)} RUN_DIR="$R"${resultsDir ? ` RESULTS_DIR=${q(resultsDir)}` : ''}${codeInfo ? ` CODE_DIR=${q(codeInfo.dir)} CODE_COMMIT=${q(codeInfo.commit)}` : ''}
 cd ${q(args.cwd ?? codeInfo?.dir ?? run)} 2>/dev/null || cd "$R"
 ${launch ? `${launch.before}\n` : ''}timeout ${seconds + (launch?.wait ?? 0)} ${launch?.prefix ?? ''}${args.python === true ? 'python3' : 'bash'} "$R/.agora/${file}" > "$R/logs/exec.log" 2>&1; E=$?
-tail -c ${OUT_BYTES} "$R/logs/exec.log"
+tail -c ${OUT_BYTES + LEAD} "$R/logs/exec.log"
 printf '\\n__EXIT=%s\\n' "$E"
 `;
     const release = launch?.plan ? box.hold(launch.plan) : () => undefined;
@@ -679,21 +775,32 @@ printf '\\n__EXIT=%s\\n' "$E"
       run_id: runId,
       exit,
       ...(exit === null ? { error: `the shell ended before the command did (exit ${result.code})` } : {}),
+      // No folder for it: the disk is full, or (more often) the account has no files left to make.
+      ...(/^AGORA_NO_WORK_FOLDER /m.test(output) ? { error: `the command did not run: its work folder could not be made there (${short(clean(/^AGORA_NO_WORK_FOLDER (.*)$/m.exec(output)[1]), 160) || 'no reason given'}). The disk or its number of files is at the limit${target.startsWith('hpc:') ? ': hpc_call status shows both' : ''}; files have to go first (compute_exec clean, or hpc_call files delete, each after its preview)` } : {}),
       ...(exit === 124 ? { timed_out: true } : {}),
       ...(launch ? { ran_on: launch.where } : {}),
       ...(launch?.plan && exit !== 0 && /Unable to allocate|Requested nodes are busy|allocation.*(?:revoked|cancel)/i.test(output) ? { note: 'no free place within two minutes: hand it in as a job, which waits its turn' } : {}),
-      output: clean(tail(output)),
+      output: ending(output, OUT_BYTES),
       log: `${run}/logs/exec.log`,
       ...(codeInfo ? { code: { source: codeInfo.source, commit: codeInfo.commit, dir: codeInfo.dir, checkout: codeInfo.checkout, ...(codeInfo.brought ? { brought: codeInfo.brought } : {}) }, recorded } : {}),
     };
+    if (codeInfo?.own_dir) {
+      const own = { code_dir: codeInfo.dir };
+      await tidyCode(box, own).catch(() => undefined);
+      if (own.code_copy) answer.code.copy = own.code_copy;
+    } else if (codeInfo) {
+      const wrote = await sharedWrote(box, codeInfo.dir).catch(() => undefined);
+      if (wrote) answer.code.wrote = wrote;
+    }
     if (results) {
       // Like a job: checked on Drive; what is large can be removed later (op clean).
-      const entry = { run_id: runId, target, started_at: startedAt, run_dir: run, results, results_dir: resultsDir, ...(drive.remote ? { drive_remote: drive.remote } : {}), ...(codeInfo ? { scope: args.scope, source: codeInfo.source, commit: codeInfo.commit, clean_over_gb: codeInfo.clean_over_gb, ...(codeInfo.own_dir ? { code_dir: codeInfo.dir } : {}) } : {}), owner: { session_id: who.session_id, window: who.window } };
+      const entry = { run_id: runId, target, started_at: startedAt, run_dir: run, results, results_dir: resultsDir, ...(drive?.remote ? { drive_remote: drive.remote } : {}), ...(viaB2 ? { via_b2: true } : {}), ...(args.important === true ? { important: true } : {}), owner: { session_id: who.session_id, label: who.label, window: who.window, conversation_id: who.conversation_id }, ...(codeInfo ? { scope: args.scope, source: codeInfo.source, commit: codeInfo.commit, clean_over_gb: codeInfo.clean_over_gb, ...(codeInfo.own_dir ? { code_dir: codeInfo.dir } : {}) } : {}), owner: { session_id: who.session_id, window: who.window } };
       await finish(box, entry);
       answer.check = entry.check;
       answer.cleanup = entry.cleanup;
-      if (entry.cleanup?.folders) {
-        jobs.push({ name: 'exec', state: 'done', phase: 'verified', ended_at: new Date().toISOString(), ...entry });
+      // Listed when something of it is left to decide on: folders to clean, or results that are in one place only.
+      if (entry.cleanup?.folders || entry.check?.verified !== true) {
+        jobs.push({ name: 'exec', state: 'done', phase: entry.check?.verified ? 'verified' : 'done', ended_at: new Date().toISOString(), ...entry });
         save();
       }
     }
@@ -796,6 +903,13 @@ printf '\\n__EXIT=%s\\n' "$E"
       throw new ExecRefusal('INVALID_ARGUMENT', 'command is the shell to run as the job');
     }
     const results = resultsOf(args);
+    const inputs = b2Inputs(args, box);
+    // What a job reads is not where it writes: its key for the results would let it change its own input.
+    if (results !== undefined && inputs.length > 0) {
+      const out = storePath(results);
+      const clash = inputs.find((one) => `${one}/`.startsWith(`${out}/`) || `${out}/`.startsWith(`${one}/`));
+      if (clash !== undefined) throw new ExecRefusal('INVALID_ARGUMENT', `results (${out}) and b2_in (${clash}) are the same folder or one inside the other: give the results a folder of their own`);
+    }
     const planned = box.plan?.(args);
     if (planned) {
       const folder = args.drive?.folder;
@@ -805,14 +919,16 @@ printf '\\n__EXIT=%s\\n' "$E"
       box.ensureRoom(planned.plan);
     }
     if (args.yes !== true) {
-      return { preview: { target, op: 'job', ...(planned ? { plan: planned.plan, at_most: planned.cost, ...(await box.estimate?.(planned.plan).catch(() => ({}))), ...(box.driveNote?.(args) ? { drive_note: box.driveNote(args) } : {}) } : {}), ...(results ? { results: box.kind === 'hpc' ? `MyDrive/${results}, copied when the job ends` : `${DRIVE}/${results}` } : { note: 'without results nothing is checked on Drive and the work folder is kept' }), ...(args.scope ? { scope: args.scope } : {}) } };
+      return { preview: { target, op: 'job', ...(inputs.length > 0 ? { b2_in: b2InNames(inputs), b2_in_note: b2InNote(box) } : {}), ...(planned ? { plan: planned.plan, at_most: planned.cost, ...(await box.estimate?.(planned.plan).catch(() => ({}))), ...(box.driveNote?.(args) ? { drive_note: box.driveNote(args) } : {}) } : {}), ...(results ? (box.kind === 'hpc' ? { results: args.important === true ? `important: copied from $RESULTS_DIR when the job ends, to ${b2?.set() ? `B2 ${b2.bucket()}/${storePath(results)} and ` : ''}MyDrive/${results}, and checked there` : 'kept on the supercomputer at $RESULTS_DIR, recorded under held; not sent to B2 or Drive (important: true for core results and final data)' } : b2?.set() ? { results: `B2 ${b2.bucket()}/${storePath(results)}, copied from $RESULTS_DIR every 10 min and when the job ends, checked by SHA-1${args.important === true ? `; important: also MyDrive/${results}` : '; not to Drive (important: true for core results and final data, kept in both)'}` } : { results: `${DRIVE}/${results}` }) : { note: 'without results nothing is checked on B2 or Drive and the work folder is kept' }), ...(args.scope ? { scope: args.scope } : {}) } };
     }
     const runId = runIdFor(args.scope);
     const resolved = args.scope ? await resolveCode(args) : undefined;
     const run = `${box.paths.work}/${runId}`;
     let drivePath = DRIVE;
     // On the supercomputer the job writes its results beside it, and AGORA copies them to Drive.
-    let resultsDir = results ? (box.kind === 'hpc' ? `${run}/results` : `${drivePath}/${results}`) : undefined;
+    // With B2 the same holds on every machine: written beside the job, sent to the bucket from there.
+    const viaB2 = results !== undefined && box.kind !== 'hpc' && b2?.set() === true;
+    let resultsDir = results ? (box.kind === 'hpc' || viaB2 ? `${run}/results` : `${drivePath}/${results}`) : undefined;
     const entry = {
       run_id: runId,
       target,
@@ -822,7 +938,7 @@ printf '\\n__EXIT=%s\\n' "$E"
       preparing: true,
       started_at: new Date().toISOString(),
       run_dir: run,
-      ...(results ? { results, results_dir: resultsDir } : {}),
+      ...(results ? { results, results_dir: resultsDir, ...(args.important === true ? { important: true } : {}), ...(viaB2 ? { via_b2: true } : {}) } : {}),
       ...(resolved ? { scope: args.scope, source: resolved.source, commit: resolved.commit, clean_over_gb: resolved.clean_over_gb } : {}),
       owner: { session_id: who.session_id, label: who.label, window: who.window, conversation_id: who.conversation_id },
       next_at: Date.now() + pollMs,
@@ -833,38 +949,52 @@ printf '\\n__EXIT=%s\\n' "$E"
     jobs.push(entry);
     save();
     // The code, the start and the run record happen here; a long checkout does not hold the call.
+    // Stopped while it was being prepared: nothing more is done for it.
+    const wanted = () => {
+      if (entry.withdrawn) throw new ExecRefusal('WITHDRAWN', 'stopped before it started', {}, 409);
+    };
     const begun = (async () => {
       try {
         // Drive first (Thunder mounts it where Colab has it); a job with results needs it.
-        const drive = results !== undefined || box.kind !== 'hpc' ? await box.ensureDrive() : { state: 'none' };
-        if (results !== undefined && drive.state === 'none') {
+        const keptThere = box.kind === 'hpc' && args.important !== true;
+        const drive = (results !== undefined && !keptThere) || box.kind !== 'hpc' ? await box.ensureDrive() : { state: 'none' };
+        if (results !== undefined && drive.state === 'none' && !viaB2 && !keptThere) {
           throw new ExecRefusal('DRIVE_UNAVAILABLE', `results go to Drive, which is not mounted there: ${drive.why ?? 'unknown'}`, {}, 409);
         }
         drivePath = drive.path ?? DRIVE;
-        if (results && box.kind !== 'hpc') {
+        if (results && box.kind !== 'hpc' && !viaB2) {
           resultsDir = `${drivePath}/${results}`;
           entry.results_dir = resultsDir;
           if (drive.remote) entry.drive_remote = drive.remote;
         }
+        wanted();
         const codeInfo = resolved ? await checkout(box, resolved, runId) : undefined;
+        if (codeInfo?.own_dir) entry.code_dir = codeInfo.dir;
+        wanted();
         if (codeInfo) {
           entry.code = { source: codeInfo.source, commit: codeInfo.commit, dir: codeInfo.dir, checkout: codeInfo.checkout, ...(codeInfo.brought ? { brought: codeInfo.brought } : {}) };
           if (codeInfo.own_dir) entry.code_dir = codeInfo.dir;
           // Written down before it runs: a run that cannot be recorded does not start.
-          entry.recorded = await record(who, { kind: 'run', source: codeInfo.source, commit: codeInfo.commit, scope: args.scope, run_id: runId, target, ...(results ? { receipt: `drive:${results}` } : {}) });
+          entry.recorded = await record(who, { kind: 'run', source: codeInfo.source, commit: codeInfo.commit, scope: args.scope, run_id: runId, target, ...(results ? { receipt: `${box.kind === 'hpc' ? (args.important === true ? 'drive' : 'hpc') : viaB2 ? 'b2' : 'drive'}:${results}` } : {}) });
         }
+        wanted();
         entry.phase = 'starting';
         const hooks = args.drive !== undefined ? await box.driveHooks?.(run, args.drive, entry.plan?.array !== undefined) : undefined;
+        // A key of the run's own for the bucket, so that what is written reaches it while the job runs.
+        if (viaB2) entry.b2_key = await b2Kit(box, entry).catch((error) => { say(`[WARN] exec ${runId}: B2 while the job runs is not set up there (${short(error.message, 160)}); the results go when it ends`); return undefined; });
+        // What it reads from the bucket: without it the job has nothing to work on, so it does not start.
+        if (inputs.length > 0) await b2InKit(box, entry, inputs);
         const runner = jobScript({
-          drive: box.kind === 'hpc' ? run : drivePath,
+          drive: box.kind === 'hpc' || viaB2 ? run : drivePath,
           array: entry.plan?.array !== undefined,
-          before: [box.before, hooks?.before].filter(Boolean).join('\n'),
-          after: hooks?.after,
+          before: [box.before, hooks?.before, entry.b2_key ? b2Before(`${b2.bucket()}/${storePath(results)}`) : '', inputs.length > 0 ? b2InBefore(inputs) : ''].filter(Boolean).join('\n'),
+          after: [hooks?.after, entry.b2_key ? B2_AFTER : '', inputs.length > 0 ? 'rm -f "$R/.agora/b2in.conf"' : ''].filter(Boolean).join('\n'),
           runDir: run,
           cwd: args.cwd ?? codeInfo?.dir ?? run,
           results: resultsDir,
           env: { ...box.env, ...(hooks ? { DRIVE_DIR: hooks.path } : {}), RUN_ID: runId, RUN_DIR: run, ...(resultsDir ? { RESULTS_DIR: resultsDir } : box.kind === 'hpc' ? { RESULTS_DIR: `${run}/results` } : {}), ...(codeInfo ? { CODE_DIR: codeInfo.dir, CODE_COMMIT: codeInfo.commit } : {}) },
         });
+        wanted();
         if (box.submit) {
           await handIn(box, entry, { command: args.command, runner, driveMode: args.drive });
           return;
@@ -884,14 +1014,22 @@ echo "JOB_STARTED=$(cat "$R/.agora/pid" 2>/dev/null)"
         }
         entry.phase = 'running';
       } catch (error) {
-        entry.state = 'failed';
-        entry.phase = 'failed';
+        // Withdrawn: whatever the step under way ended with, the job was stopped, not failed.
+        const withdrawn = entry.withdrawn !== undefined;
+        entry.state = withdrawn ? 'stopped' : 'failed';
+        entry.phase = withdrawn ? 'withdrawn' : 'failed';
         entry.ended_at = new Date().toISOString();
-        entry.error = short(clean(`${error.code ?? 'FAILED'}: ${error.message}`), 300);
-        await tell(entry, `${entry.name} (${runId}) on ${target} did not start: ${entry.error}`);
+        if (!withdrawn) entry.error = short(clean(`${error.code ?? 'FAILED'}: ${error.message}`), 300);
+        // Never started: the keys go back, and their files on the machine with them.
+        if (entry.run_dir) await box.sh(`rm -f ${['b2in.conf', 'b2.conf', 'b2-end.conf'].map((name) => q(`${entry.run_dir}/.agora/${name}`)).join(' ')}`, { timeoutMs: 60_000 }).catch(() => undefined);
+        await returnKeys(entry).catch(() => undefined);
+        await tidyCode(box, entry).catch(() => undefined);
+        await tell(entry, withdrawn ? `${entry.name} (${runId}) on ${target} was stopped before it started.` : `${entry.name} (${runId}) on ${target} did not start: ${entry.error}`);
       } finally {
         delete entry.preparing;
         save();
+        // Stopped in the last moment, when it was already being started: stopped as a job that runs, at the next round (see follow).
+        if (entry.withdrawn && entry.state === 'running') entry.next_at = Date.now();
       }
     })();
     // A start without a checkout is quick: answer with how it went. With one, answer within 20 s either way.
@@ -902,8 +1040,9 @@ echo "JOB_STARTED=$(cat "$R/.agora/pid" 2>/dev/null)"
       ...(resultsDir ? { results: resultsDir } : {}),
       ...(entry.code ? { code: entry.code } : resolved ? { code: { source: resolved.source, commit: resolved.commit } } : {}),
       ...(entry.recorded ? { recorded: entry.recorded } : {}),
+      ...(inputs.length > 0 ? { b2_in: b2InNames(inputs), b2_in_note: b2InNote(box) } : {}),
       ...(entry.error ? { error: entry.error } : {}),
-      note: entry.state === 'failed' ? undefined : `AGORA follows it and writes to you when it ends: results ${box.kind === 'hpc' ? 'copied to and ' : ''}checked on Drive; the work folder stays until somebody decides to clean it. poll shows it meanwhile${box.kind === 'hpc' ? '; do not wait for it' : ''}.`,
+      note: entry.state === 'failed' ? undefined : `AGORA follows it and writes to you when it ends: results ${box.kind === 'hpc' && args.important !== true ? 'kept on the supercomputer, recorded' : viaB2 || box.toB2 ? `copied to B2 and checked there${args.important === true ? ', and to Drive as well' : ''}` : `${box.kind === 'hpc' ? 'copied to and ' : ''}checked on Drive`}; the work folder stays until somebody decides to clean it. poll shows it meanwhile${box.kind === 'hpc' ? '; do not wait for it' : ''}.`,
     };
   }
 
@@ -920,6 +1059,8 @@ echo "JOB_STARTED=$(cat "$R/.agora/pid" 2>/dev/null)"
     ...(entry.check ? { check: entry.check } : {}),
     ...(entry.cleanup ? { cleanup: entry.cleanup } : {}),
     ...(entry.commit ? { commit: entry.commit.slice(0, 12) } : {}),
+    // How the code came: a call that answered before the checkout ended learns it at the next poll.
+    ...(entry.code?.checkout ? { code: { checkout: entry.code.checkout, ...(entry.code.brought ? { brought: entry.code.brought } : {}), ...(entry.code_wrote ? { wrote: entry.code_wrote } : {}) } } : {}),
     ...(entry.recorded ? { recorded: entry.recorded } : {}),
     ...(entry.slurm_id ? { job_id: entry.slurm_id } : {}),
     ...(entry.plan ? { asked: { queue: entry.plan.queue, nodes: entry.plan.nodes, cpus: entry.plan.cpus, gpus: entry.plan.gpus, mem_gb: entry.plan.mem_gb, hours: entry.plan.hours, ...(entry.plan.array ? { array: entry.plan.array.text } : {}) } } : {}),
@@ -947,15 +1088,16 @@ echo "EXIT=$(cat "$A/exit" 2>/dev/null)"
 P=$(cat "$A/pid" 2>/dev/null); if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then echo ALIVE=1; else echo ALIVE=0; fi
 grep -qi "upload limit\\|uploadLimitExceeded" "$HOME/.cache/agora-rclone-mount.log" 2>/dev/null && echo UPLOAD_CAP=1
 echo ---LOG---
-tail -c 3000 ${q(`${entry.run_dir}/logs/run.log`)} 2>/dev/null
+tail -c ${3000 + LEAD} ${q(`${entry.run_dir}/logs/run.log`)} 2>/dev/null
 `, { timeoutMs: 120_000, retry: true });
     const phase = /PHASE=(\S+)/.exec(result.out)?.[1] ?? 'unknown';
     const alive = /ALIVE=1/.test(result.out);
     return {
+      gone: result.gone === true,
       phase: phase === 'running' && !alive ? 'lost' : phase,
       exit: /EXIT=(\d+)/.exec(result.out)?.[1],
       cap: /UPLOAD_CAP=1/.test(result.out),
-      log: clean(result.out.split('---LOG---\n')[1] ?? ''),
+      log: ending(result.out.split('---LOG---\n')[1] ?? '', 3000),
     };
   }
 
@@ -1005,36 +1147,313 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     } else if (view.receipt !== undefined) {
       let pairs = [];
       try {
-        const doc = JSON.parse(view.receipt);
         // The list of files under one of the names receipts use, else the receipt itself: a list of
-        // {path|file|name, sha256}, or a map of path to sha256.
-        const files = ['files', 'artifacts', 'outputs', 'results'].map((key) => doc?.[key]).find((one) => one !== null && typeof one === 'object') ?? doc;
-        pairs = Array.isArray(files) ? files.map((file) => [file?.path ?? file?.file ?? file?.name ?? file?.relative_path, file?.sha256]) : Object.entries(files);
+        // {path|file|name, sha256}, or a map of path to sha256. One that names no files has nothing to compare.
+        pairs = receiptFiles(JSON.parse(view.receipt)) ?? null;
       } catch {
         pairs = undefined;
       }
       const inside = (rel) => typeof rel === 'string' && rel !== '' && !rel.startsWith('/') && !/^[A-Za-z]:/.test(rel) && !rel.replaceAll('\\', '/').split('/').includes('..');
       const good = (pairs ?? []).filter(([rel, sum]) => inside(rel) && typeof sum === 'string' && byPath.get(rel.replaceAll('\\', '/'))?.Hashes?.sha256?.toLowerCase() === sum.toLowerCase()).length;
       const total = pairs?.length ?? 0;
-      receiptOk = pairs !== undefined && total > 0 && good === total;
-      check.receipt = pairs === undefined ? 'unreadable' : `${receiptOk ? 'ok' : 'bad'} (${good} of ${total} confirmed by Drive's sha256)`;
+      receiptOk = pairs === null || (pairs !== undefined && total > 0 && good === total);
+      check.receipt = pairs === null ? RECEIPT_NAMES_NONE : pairs === undefined ? 'unreadable' : `${receiptOk ? 'ok' : 'bad'} (${good} of ${total} confirmed by Drive's sha256)`;
     }
     check.verified = fresh.length > 0 && receiptOk;
     return check;
   }
 
   /** After a run with results: checked on Drive, and how large what is left on the machine is. Nothing is removed. */
+  // ---- Backblaze B2 from a machine with a shell (Thunder, Colab) -------------------------------
+  // rclone there; a Colab runtime has none, and gets it once from rclone.org.
+  const B2_TOOL = `RC=$(command -v rclone 2>/dev/null || true)
+if [ -z "$RC" ]; then
+  RC="$HOME/.cache/agora/rclone"
+  if [ ! -x "$RC" ]; then
+    T=$(mktemp -d) && mkdir -p "$HOME/.cache/agora" && curl -fsSL --retry 3 -o "$T/r.zip" https://downloads.rclone.org/rclone-current-linux-amd64.zip \\
+      && python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); n = [x for x in z.namelist() if x.endswith("/rclone")][0]; open(sys.argv[2], "wb").write(z.read(n))' "$T/r.zip" "$T/rclone" \\
+      && install -m 755 "$T/rclone" "$RC"
+    rm -rf "$T"
+  fi
+fi
+[ -x "$RC" ] || { echo B2_TOOL=NONE; exit 44; }`;
+  // Colab takes a runtime back within minutes of rclone running on it (seen twice on 2026-12-22, on a
+  // paid account, while a job without rclone ran on): there the bucket is reached over its HTTPS API by
+  // a small Python program of AGORA's own that takes the same few commands (copy, copyto, lsf, cat).
+  const B2_TOOL_COLAB = `RC=$(command -v agora-b2 2>/dev/null || true)
+if [ -z "$RC" ]; then
+  RC="$HOME/.cache/agora/agora-b2"
+  mkdir -p "$HOME/.cache/agora" && printf '%s' '${B2_PY}' | base64 -d > "$RC.py" && printf '#!/bin/sh\\nexec python3 "$0.py" "$@"\\n' > "$RC" && chmod 755 "$RC"
+fi
+[ -x "$RC" ] || { echo B2_TOOL=NONE; exit 44; }`;
+  const b2Tool = (box) => (box.kind === 'colab' ? B2_TOOL_COLAB : B2_TOOL);
+  const B2_COPY = "--transfers 4 --checkers 16 --b2-chunk-size 64M --retries 5 --low-level-retries 20 --exclude '*.agora-secret'";
+  /**
+   * A key of the run's own on its machine (this bucket, below the results' path, no deleting, a
+   * week at most), in a file only the run's user reads; taken back when the run is over. On Colab
+   * it travels in the script, as everything does there: it opens nothing but that one folder.
+   */
+  async function b2Kit(box, entry) {
+    const lent = noteLent(await b2.lend({ purpose: entry.run_id, by: entry.owner?.window ?? entry.owner?.label ?? entry.run_id, hours: 168, prefix: entry.results, name: 'AGORAB2', owner: 'exec' }));
+    try {
+      const done = await box.sh(`set -e\numask 077\nA=${q(`${entry.run_dir}/.agora`)}; mkdir -p "$A"\n${b2Tool(box)}\nprintf '%s' "$RC" > "$A/rclone-path"\nprintf '%s' ${q(b64(lent.lines.join('\n')))} | base64 -d > "$A/b2.conf"\necho B2_KIT=OK\n`, { timeoutMs: 10 * 60_000, retry: true });
+      if (!/B2_KIT=OK/.test(done.out)) throw new ExecRefusal('B2_UNAVAILABLE', /B2_TOOL=NONE/.test(done.out) ? 'the program that reaches the bucket could not be put on that machine' : 'the key for the bucket could not be put on that machine', {}, 502);
+      return lent.id;
+    } catch (error) {
+      await b2.giveBack(lent.id).catch(() => undefined);
+      throw error;
+    }
+  }
+  /**
+   * Folders of the bucket a job reads (b2_in): up to four, each named, never the bucket itself.
+   * Compute nodes of the supercomputer do not reach B2: there the data is brought first.
+   */
+  function b2Inputs(args, box) {
+    if (args.b2_in === undefined) return [];
+    const list = (Array.isArray(args.b2_in) ? args.b2_in : [args.b2_in]).map((one) => (typeof one === 'string' && Buffer.byteLength(one) <= 300 ? storePath(one) : ''));
+    if (list.length === 0 || list.length > 4 || list.some((one) => one === '')) throw new ExecRefusal('INVALID_ARGUMENT', 'b2_in is a folder of the bucket (a path as below MyDrive), or up to 4 of them; never all of it');
+    if (box.kind === 'hpc') throw new ExecRefusal('INVALID_ARGUMENT', 'compute nodes of the supercomputer do not reach B2: bring the data first with hpc_call drive {action: "copy", direction: "from_b2", b2, path}, then read it there');
+    if (b2 === undefined || !b2.set()) throw new ExecRefusal('B2_NOT_SET_UP', 'Backblaze B2 is not set up: the operator enters its key at the console (Settings, Cloud storage)', {}, 409);
+    return list;
+  }
+  const b2InVar = (index) => (index === 0 ? 'B2_IN' : `B2_IN_${index + 1}`);
+  const b2InNames = (inputs) => Object.fromEntries(inputs.map((path, index) => [b2InVar(index), `${b2.bucket()}/${path}`]));
+  const b2InNote = (box) => (box.kind === 'colab'
+    ? 'read only, with a key of the run\'s own: b2_in copy "$B2_IN/sub" data/, b2_in lsf "$B2_IN" (-R for all below), b2_in cat "$B2_IN/file" (in python: subprocess with $B2_RCLONE --config $B2_CONF ...). No mount on Colab, which takes back a runtime that runs rclone: copy what the job reads, and do not start rclone there yourself. The key ends with the run.'
+    : 'read only, by rclone with a key of the run\'s own: b2_in copy "$B2_IN/sub" data/, b2_in lsf "$B2_IN", b2_in mount "$B2_IN" /mnt/in --daemon --read-only (in python: $B2_RCLONE --config $B2_CONF ...). The key ends with the run.');
+  /**
+   * Keys that may only read, one for each folder, on the machine in a file only the run's user
+   * reads, with rclone. They are taken back when the run is over (`returnKeys`).
+   */
+  async function b2InKit(box, entry, inputs) {
+    const by = entry.owner?.window ?? entry.owner?.label ?? entry.run_id;
+    const lent = [];
+    try {
+      for (const [index, path] of inputs.entries()) {
+        lent.push(noteLent(await b2.lend({ purpose: `${entry.run_id}-in${index + 1}`, by, hours: 168, prefix: path, name: index === 0 ? 'B2IN' : `B2IN${index + 1}`, readOnly: true, owner: 'exec' })));
+        entry.b2_in_keys = lent.map((one) => one.id);
+        save();
+      }
+      const done = await box.sh(`set -e\numask 077\nA=${q(`${entry.run_dir}/.agora`)}; mkdir -p "$A"\n${b2Tool(box)}\nprintf '%s' "$RC" > "$A/rclone-path"\nprintf '%s' ${q(b64(lent.flatMap((one) => one.lines).join('\n')))} | base64 -d > "$A/b2in.conf"\necho B2_KIT=OK\n`, { timeoutMs: 10 * 60_000, retry: true });
+      if (!/B2_KIT=OK/.test(done.out)) throw new ExecRefusal('B2_UNAVAILABLE', /B2_TOOL=NONE/.test(done.out) ? 'the program that reaches the bucket could not be put on that machine' : 'the key for the bucket could not be put on that machine', {}, 502);
+    } catch (error) {
+      // Nothing of the keys stays on the machine, and each goes back; one that could not be taken back now stays on the record and is tried again (`returnKeys`).
+      await box.sh(`rm -f ${q(`${entry.run_dir}/.agora/b2in.conf`)}`, { timeoutMs: 60_000 }).catch(() => undefined);
+      const still = [];
+      for (const one of lent) await b2.giveBack(one.id).catch(() => { still.push(one.id); });
+      if (still.length > 0) entry.b2_in_keys = still;
+      else delete entry.b2_in_keys;
+      save();
+      throw error;
+    }
+  }
+  /** In the job: where rclone is, its settings, and each folder by its name there. */
+  const b2InBefore = (inputs) => `export B2_RCLONE="$(cat "$R/.agora/rclone-path" 2>/dev/null)" B2_CONF="$R/.agora/b2in.conf"
+${inputs.map((path, index) => `export ${b2InVar(index)}=${q(`${index === 0 ? 'B2IN' : `B2IN${index + 1}`}:${b2.bucket()}/${path}`)}`).join('\n')}
+b2_in() { "$B2_RCLONE" --config "$B2_CONF" "$@"; }; export -f b2_in`;
+  /** In the job: what is written goes to the bucket every ten minutes, and once more when it ends. */
+  const b2Before = (to) => `b2_sync() { local RC; RC=$(cat "$R/.agora/rclone-path" 2>/dev/null); [ -x "$RC" ] && [ -s "$R/.agora/b2.conf" ] && [ -d "$RES" ] && "$RC" copy "$RES" ${q(`AGORAB2:${to}`)} --config "$R/.agora/b2.conf" ${B2_COPY} >>"$R/.agora/b2.log" 2>&1; return 0; }
+( while sleep ${Math.max(1, Number(env.ACM_B2_SYNC_SEC ?? 600))}; do b2_sync; done ) & B2LOOP=$!`;
+  const B2_AFTER = 'kill "$B2LOOP" 2>/dev/null; push_log; b2_sync';
+  /**
+   * The results of a run, from its machine to the bucket, and checked: the copy runs there by
+   * itself (it may take hours), then the machine lists the size and SHA-1 of every file, puts
+   * that list beside the results, and AGORA compares it with what the bucket itself holds.
+   * Resolves with { code, detail, check }.
+   */
+  async function pushFromMachine(box, entry) {
+    const at = storePath(entry.results);
+    const by = entry.owner?.window ?? entry.owner?.label ?? entry.run_id;
+    const folder = `${entry.run_dir}/.agora`;
+    const list = `.agora-manifest-${entry.run_id}.sha1`;
+    const to = `AGORAB2:${b2.bucket()}/${at}`;
+    const started = Date.now();
+    let lent;
+    try {
+      lent = noteLent(await b2.lend({ purpose: `${entry.run_id}-end`, by, hours: 48, prefix: at, name: 'AGORAB2', owner: 'exec' }));
+      // A copy an earlier service began is ended first (its key is taken back below): two at once
+      // would take each other's key file away.
+      const earlier = entry.b2_end_key;
+      entry.b2_end_key = lent.id;
+      save();
+      const script = `A=${q(folder)}; RC=$(cat "$A/rclone-path"); echo $$ > "$A/b2-end.pid"
+"$RC" copy ${q(entry.results_dir)} ${q(to)} --config "$A/b2-end.conf" ${B2_COPY} > "$A/b2-end.log" 2>&1; E=$?
+if [ "$E" = 0 ]; then
+  ( ${sumsScript(entry.results_dir)} ) > "$A/b2-end.sums" 2>>"$A/b2-end.log" && "$RC" copyto "$A/b2-end.sums" ${q(`${to}/${list}`)} --config "$A/b2-end.conf" --retries 5 >>"$A/b2-end.log" 2>&1 || E=9
+fi
+rm -f "$A/b2-end.conf" "$A/b2.conf"
+echo "$E" > "$A/b2-end.exit"
+`;
+      const begun = await box.sh(`set -e\numask 077\nA=${q(folder)}; mkdir -p "$A"\nP=$(cat "$A/b2-end.pid" 2>/dev/null || true)\nif [ -n "$P" ] && grep -q b2-end.sh "/proc/$P/cmdline" 2>/dev/null; then kill -- -"$P" 2>/dev/null || kill "$P" 2>/dev/null || true; sleep 1; fi\n[ -d ${q(entry.results_dir)} ] || { echo B2_PUSH=NO_RESULTS; exit 0; }\n${b2Tool(box)}\nprintf '%s' "$RC" > "$A/rclone-path"\nprintf '%s' ${q(b64(lent.lines.join('\n')))} | base64 -d > "$A/b2-end.conf"\nprintf '%s' ${q(b64(script))} | base64 -d > "$A/b2-end.sh"\nrm -f "$A/b2-end.exit" "$A/b2-end.sums" "$A/b2-end.pid"\nsetsid nohup bash "$A/b2-end.sh" </dev/null >/dev/null 2>&1 &\nfor _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -f "$A/b2-end.pid" ] && break; sleep 0.5; done\n[ -f "$A/b2-end.pid" ] && echo B2_PUSH=STARTED\n`, { timeoutMs: 10 * 60_000, retry: true });
+      if (earlier && earlier !== lent.id) await b2.giveBack(earlier).catch(() => undefined);
+      if (/B2_PUSH=NO_RESULTS/.test(begun.out)) return { code: 1, detail: `the job wrote nothing to ${entry.results_dir}` };
+      if (!/B2_PUSH=STARTED/.test(begun.out)) return { code: 1, detail: /B2_TOOL=NONE/.test(begun.out) ? 'the program that reaches the bucket could not be put on that machine' : `the copy to B2 did not start there: ${short(clean(begun.out), 160)}` };
+      let exit;
+      let silent = 0;
+      let last = '';
+      for (const until = Date.now() + 47 * 3600_000; Date.now() < until;) {
+        const seen = await box.sh(`A=${q(folder)}; if [ -f "$A/b2-end.exit" ]; then echo "B2_EXIT=$(cat "$A/b2-end.exit")"; else echo B2_EXIT=RUNNING; fi; echo ---LOG---; tail -c ${600 + LEAD} "$A/b2-end.log" 2>/dev/null`, { timeoutMs: 120_000, retry: true }).catch(() => undefined);
+        const said = /B2_EXIT=(\S+)/.exec(seen?.out ?? '')?.[1];
+        // The machine does not answer: an hour of that, and the copy is given up as unknown.
+        silent = said === undefined ? silent + 1 : 0;
+        if (said !== undefined) last = ending(seen.out.split('---LOG---\n')[1] ?? '', 600);
+        if (said !== undefined && said !== 'RUNNING') {
+          exit = Number(said);
+          break;
+        }
+        if (stopped || silent * retryMs > 3600_000) break;
+        await new Promise((done) => setTimeout(done, retryMs));
+      }
+      // The copy goes on there with its key; the service after this one looks at it again.
+      if (stopped) {
+        lent = undefined;
+        return { code: 1, detail: 'this service stopped; the copy to B2 goes on there' };
+      }
+      if (exit !== 0) {
+        const why = exit === undefined ? 'the machine no longer answers, or the copy did not end in two days' : exit === 9 ? 'the files were copied, but their list of SHA-1 could not be made or sent' : short(last.split('\n').filter((line) => /ERROR|Failed|CRITICAL/i.test(line)).at(-1) ?? last.split('\n').filter(Boolean).at(-1) ?? `rclone ended with ${exit}`, 200);
+        b2.noteUpload({ source: `${entry.target}:${entry.results_dir}`, path: at, by, run: entry.run_id, state: 'failed', error: why });
+        return { code: exit || 1, detail: why };
+      }
+      const check = await b2.verify(at, parseSums(await b2.read(`${at}/${list}`).catch(() => '')));
+      b2.noteUpload({ source: `${entry.target}:${entry.results_dir}`, path: at, by, run: entry.run_id, files: check.files, bytes: check.bytes, seconds: Math.round((Date.now() - started) / 1000), state: check.verified ? 'verified' : 'not verified' });
+      return { code: 0, detail: '', check };
+    } catch (error) {
+      return { code: 1, detail: error.message };
+    } finally {
+      for (const id of stopped ? [] : [lent?.id, entry.b2_key]) if (id) await b2.giveBack(id).catch((error) => say(`[WARN] B2: a key lent for ${entry.run_id} could not be taken back: ${short(error.message, 120)}`));
+      if (!stopped) {
+        delete entry.b2_key;
+        delete entry.b2_end_key;
+      }
+    }
+  }
+  /**
+   * A run's results judged from the bucket alone, by the list of SHA-1 the run left beside its files: for a run
+   * whose machine is gone, or whose check did not hold for another reason than a missing file (a receipt that was
+   * read wrongly). Verified: written onto the run; an important one still needs its copy on Drive.
+   */
+  async function judgeFromBucket(entry, why) {
+    if (b2?.set() !== true || !entry.results || entry.check?.verified === true) return false;
+    const made = parseSums(await b2.read(`${storePath(entry.results)}/.agora-manifest-${entry.run_id}.sha1`).catch(() => ''));
+    const now = made === undefined ? undefined : await b2.verify(entry.results, made).catch(() => undefined);
+    if (now?.verified !== true) return false;
+    entry.b2 = now;
+    const onDrive = entry.important !== true || entry.drive_copy?.state === 'checked';
+    entry.check = { ...now, where: 'b2', judged: why, ...(onDrive ? {} : { verified: false, why: 'important: on B2 (checked), not yet on Drive (b2_call to_drive sends it)' }) };
+    if (entry.state !== 'running') entry.phase = entry.check.verified ? 'verified' : entry.state;
+    await tell(entry, `${entry.name} (${entry.run_id}): its results are on B2 at ${now.on_b2} (${now.files} files, checked by SHA-1; ${why})${onDrive ? '' : '. Important: send them to Drive as well (b2_call to_drive)'}.`, 'on-b2').catch(() => undefined);
+    return true;
+  }
+  /** A check that failed on the receipt alone, with every file in the bucket: judged once more (receipts that name no files were read as lists of files). */
+  const receiptOnly = (job) => job.state !== 'running' && job.check?.where === 'b2' && job.check.verified === false && job.rejudged_at === undefined
+    && /^the receipt of the run does not hold/.test(job.check.why ?? '') && (job.check.by_sha1 ?? 0) + (job.check.by_size_only ?? 0) === job.check.files;
+  /** Whether the bucket still holds at the results' path the files this run made (its own list of SHA-1 lies beside them): another run may have written there since. */
+  async function ownInBucket(entry) {
+    const made = parseSums(await b2.read(`${storePath(entry.results)}/.agora-manifest-${entry.run_id}.sha1`).catch(() => ''));
+    if (made === undefined) return { ok: false, why: 'the list of files this run made is no longer in the bucket' };
+    const now = await b2.verify(entry.results, made);
+    return now.verified ? { ok: true } : { ok: false, why: `the bucket no longer holds this run's files (${now.why})` };
+  }
+  /** Whether Drive holds at the results' path every file the bucket holds there: size, and SHA-1 where both keep one. */
+  async function driveMatchesB2(entry) {
+    const on = await b2.list(entry.results, { recursive: true, max: 2_000_000 }).catch(() => undefined);
+    if (on === undefined) return { ok: false, why: 'B2 could not be read now' };
+    const drive = await listOnDrive(entry.results, 'sha1').catch(() => undefined);
+    if (drive === undefined) return { ok: false, why: 'Drive could not be read from its side' };
+    const seen = new Map(drive.entries.map((file) => [file.Path, file]));
+    const files = on.items.filter((one) => !one.dir);
+    const wrong = files.filter((one) => {
+      const there = seen.get(one.path);
+      if (there === undefined || Number(there.Size) !== Number(one.size)) return true;
+      if (one.sha1 && there.Hashes?.sha1) return there.Hashes.sha1 !== one.sha1;
+      const [a, b] = [Date.parse(one.at ?? ''), Date.parse(there.ModTime ?? '')];
+      return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) > 2000;
+    });
+    if (files.length === 0) return { ok: false, why: 'B2 holds no files there' };
+    return wrong.length === 0 ? { ok: true, files: files.length } : { ok: false, why: `${wrong.length} of ${files.length} files are not on Drive as on B2 (${wrong.slice(0, 3).map((one) => one.path).join(', ')})` };
+  }
+  /**
+   * Important results that are on B2, to Drive as well: from the bucket through the operator's
+   * server (the machine is not needed for it, and while Drive refuses uploads the copy waits and
+   * is made later), or, without that server, by the machine into its mounted Drive.
+   * Gives { state: 'checked' | 'waiting' | 'unchecked' | 'failed', text }.
+   */
+  async function alsoOnDrive(box, entry) {
+    const checked = async (tries) => {
+      let seen;
+      for (let attempt = 0; attempt < tries; attempt += 1) {
+        seen = await driveMatchesB2(entry);
+        if (seen.ok) break;
+        if (attempt + 1 < tries) await new Promise((done) => setTimeout(done, retryMs));
+      }
+      return seen.ok ? { state: 'checked', text: `also on Drive: MyDrive/${entry.results} (${seen.files} files, as on B2)` } : { state: 'unchecked', text: `copied to Drive, not confirmed there: ${seen.why}` };
+    };
+    const sent = await hpc?.fromB2?.(entry.results, entry.run_id, entry.owner);
+    if (sent !== undefined) {
+      if (sent.code === 0) return checked(2);
+      if (sent.resend) return { state: 'waiting', resend: sent.resend, text: `not on Drive yet: Drive takes no more uploads for now (750 GB a day); AGORA sends it from B2 once it does (copy ${sent.resend}, hpc_call drive status), the machine is not needed for it` };
+      return { state: 'failed', text: `not on Drive: ${short(clean(sent.detail), 200)}; b2_call to_drive {path: "${entry.results}"} sends it from B2` };
+    }
+    if (box?.sh === undefined) return { state: 'failed', text: 'not on Drive: there is no way from B2 to Drive (the upload server of Settings, SJTU is off)' };
+    const drive = await box.ensureDrive().catch(() => ({ state: 'none' }));
+    if (drive.state === 'none') return { state: 'failed', text: 'not on Drive: Drive is not mounted on that machine, and the upload server (Settings, SJTU) is off' };
+    const copied = await box.sh(`set -e\nmkdir -p ${q(`${drive.path ?? DRIVE}/${entry.results}`)}\nset -o pipefail\ntar -C ${q(entry.results_dir)} --exclude='*.agora-secret' -cf - . | tar -C ${q(`${drive.path ?? DRIVE}/${entry.results}`)} -xf -\n# The list of SHA-1 that went to the bucket goes with them.\ncp -f ${q(`${entry.run_dir}/.agora/b2-end.sums`)} ${q(`${drive.path ?? DRIVE}/${entry.results}/.agora-manifest-${entry.run_id}.sha1`)}\necho DRIVE_COPY=OK\n`, { timeoutMs: 6 * 3600_000 }).catch((error) => ({ out: error.message }));
+    if (!/DRIVE_COPY=OK/.test(copied.out)) return { state: 'failed', text: `not on Drive: ${short(clean(copied.out), 200)}` };
+    return checked(6);
+  }
+
   async function finish(box, entry) {
     let verified = false;
-    if (entry.results && box.toDrive) {
-      const copied = await box.toDrive(entry.results_dir, entry.results, entry.run_id);
+    // Backblaze B2 first: no daily limit. Core results, papers' results and final data (important)
+    // go to Drive as well, always; the rest stays on B2 alone.
+    // What the supercomputer computed stays on the supercomputer, written down; only the important
+    // leaves it, for B2 and for Drive.
+    if (entry.results && box.keep && entry.important !== true) {
+      const kept = await box.keep(entry.results_dir, entry.results, entry.run_id, entry.owner).catch((error) => ({ unrecorded: short(clean(error.message), 160) }));
+      entry.check = { where: 'hpc', kept: true, kept_at: kept.at ?? entry.results_dir, ...(kept.files !== undefined ? { files: kept.files, bytes: kept.bytes } : {}), ...(kept.why ? { why: kept.why } : {}), ...(kept.unrecorded ? { unrecorded: kept.unrecorded } : {}), verified: false };
+      entry.cleanup = { removed: false, why: 'the results are kept here on the supercomputer and nowhere else: nothing is removed' };
+      return;
+    }
+    const viaB2 = entry.via_b2 === true && b2?.set() === true;
+    if (entry.results && (box.toB2 || viaB2) && entry.b2?.verified !== true) {
+      const stored = box.toB2 ? await box.toB2(entry.results_dir, entry.results, entry.run_id) : await pushFromMachine(box, entry);
+      entry.b2 = stored.code === 0 && stored.check ? stored.check : { on_b2: entry.results, verified: false, why: short(clean(stored.detail), 200) };
+    }
+    if (entry.b2?.verified === true && entry.important !== true) {
+      entry.check = { ...entry.b2, where: 'b2' };
+      verified = true;
+    }
+    // Written beside the job on a machine with a shell: the bucket is where they are checked, and
+    // Drive gets the important ones from the bucket.
+    if (entry.via_b2 === true && !verified) {
+      if (entry.b2?.verified !== true) {
+        entry.check = { ...(entry.b2 ?? { on_b2: entry.results, why: 'B2 is not set up any more' }), verified: false, where: 'b2' };
+        entry.cleanup = { removed: false, why: 'results not confirmed on B2: everything is kept' };
+        return;
+      }
+      if (entry.drive_copy?.state !== 'checked') {
+        const { text, ...copy } = await alsoOnDrive(box, entry);
+        entry.drive_copy = { ...copy, text };
+      }
+      const both = entry.drive_copy.state === 'checked';
+      entry.check = { ...entry.b2, where: 'b2', drive: entry.drive_copy.text, ...(both ? {} : { verified: false, why: `important: on B2 (checked), ${entry.drive_copy.text}` }) };
+      if (!both) {
+        entry.cleanup = { removed: false, why: 'important results are not yet confirmed in both, B2 and Drive: everything is kept' };
+        return;
+      }
+      verified = true;
+    }
+    if (!verified && entry.results && box.toDrive) {
+      const copied = await box.toDrive(entry.results_dir, entry.results, entry.run_id, entry.owner);
       if (copied.code !== 0) {
-        entry.check = { on_drive: entry.results, verified: false, why: `the results could not be copied to Drive (${short(clean(copied.detail), 200)}); they are still at ${entry.results_dir}: hpc_call drive copy` };
+        entry.check = { on_drive: entry.results, verified: false, why: copied.resend
+          ? `Drive takes no more uploads for now (750 GB a day): the results stay at ${entry.results_dir}, and AGORA copies them to Drive by itself once it takes them again (copy ${copied.resend})`
+          : `the results could not be copied to Drive (${short(clean(copied.detail), 200)}); they are still at ${entry.results_dir}: hpc_call drive copy`, ...(entry.b2?.verified ? { b2: `on B2: ${entry.b2.on_b2}, checked` } : {}) };
         entry.cleanup = { removed: false, why: 'results not confirmed on Drive: everything is kept' };
         return;
       }
     }
-    if (entry.results) {
+    if (!verified && entry.results) {
       let view;
       for (let attempt = 0; attempt < 6; attempt += 1) {
         view = await driveView(box, entry).catch(() => undefined);
@@ -1047,34 +1466,103 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
         ? { on_drive: entry.results, verified: false, why: 'Drive could not be read from its side' }
         : judge(entry, view);
       verified = entry.check.verified;
+      if (entry.b2) entry.check.b2 = entry.b2.verified ? `also on B2: ${entry.b2.on_b2}, checked` : `not on B2: ${entry.b2.why ?? 'not verified'}`;
+      // Important results: Drive alone is one place, not two.
+      if (verified && entry.important === true && entry.b2 && entry.b2.verified !== true) {
+        verified = false;
+        Object.assign(entry.check, { verified: false, one_place: true, why: `important: on Drive (checked), ${entry.check.b2}` });
+        entry.cleanup = { removed: false, why: 'important results are confirmed on Drive only, not on B2: everything is kept' };
+        return;
+      }
     }
     if (!verified) {
       entry.cleanup = { removed: false, why: entry.results ? 'results not confirmed on Drive: everything is kept' : 'no results were named: the work folder is kept' };
       return;
     }
     const { large, small } = await leftOf(box, entry);
-    const list = (items) => items.map((one) => `${one.path} (${one.size_gb} GB)`).join(', ');
+    const list = (items) => items.map(sizeText).join(', ');
     entry.cleanup = {
       removed: false,
       ...(large.length ? { folders: large } : {}),
-      why: large.length ? `still there: ${list(large)}; when it is certain that nobody needs it, compute_exec clean {run_id} shows what would go` : `kept below ${entry.clean_over_gb ?? 1} GB: ${list(small)}`,
+      why: large.length ? `still there: ${list(large)}; when it is certain that nobody needs it, compute_exec clean {run_id} shows what would go` : `kept below ${entry.clean_over_gb ?? 1} GB and ${MANY_FILES} files: ${list(small)}`,
     };
   }
 
-  /** The folders of a run on its machine, by the size rule. */
+  /**
+   * A run's own copy of the code (made because the shared checkout was modified) at the run's end:
+   * removed when it is still the commit and nothing else, since it is then a copy of what git holds
+   * and of no further use: left, each run would keep some ten thousand files, and it is the number
+   * of files that runs out on a cluster. A copy the run wrote into stays, and is said.
+   */
+  /**
+   * After a run that used a shared checkout: whether files that are not the commit's are in it now. It was as
+   * committed when the run began, so this run wrote them, or one that ran beside it. Nothing is removed: the owner
+   * is told which, to move what matters to the results. Gives the sentence, or undefined.
+   */
+  async function sharedWrote(box, dir) {
+    const told = await (box.mover ?? box.heavy ?? box.sh)(`D=${q(dir)}
+[ -d "$D/.git" ] || exit 0
+git -C "$D" status --porcelain --untracked-files=all 2>/dev/null | head -500 | awk '{ n += 1; if (n <= 5) print "WROTE " substr($0, 4) } END { print "WROTE_N " n + 0 }'`, { timeoutMs: 3 * 60_000, retry: true }).then((result) => result.out, () => '');
+    const count = Number(/WROTE_N (\d+)/.exec(told)?.[1] ?? 0);
+    if (count === 0) return undefined;
+    const first = [...told.matchAll(/^WROTE (.+)$/gm)].map((found) => short(clean(found[1]), 80));
+    return `${count >= 500 ? '500 or more' : count} file(s) that are not the commit's are in the shared checkout ${dir} now (${first.join(', ')}${count > first.length ? ', ...' : ''}): this run wrote them, or one that ran beside it. Move what matters to the results and remove the rest there; write to $RUN_DIR, never to $CODE_DIR. Until then the next runs use another checkout`;
+  }
+  async function tidyCode(box, entry) {
+    if (!entry.code_dir) return;
+    const dir = entry.code_dir;
+    const told = await (box.mover ?? box.heavy ?? box.sh)(`D=${q(dir)}
+[ -e "$D" ] || { echo CODE_COPY=GONE; exit 0; }
+[ -d "$D/.git" ] || { echo CODE_COPY=UNKNOWN; exit 0; }
+# What the repository ignores counts too (a results folder may be ignored), but for the caches of the tools that ran.
+ALL=$(git -C "$D" status --porcelain --untracked-files=all --ignored 2>/dev/null) || { echo CODE_COPY=UNKNOWN; exit 0; }
+ST=$(printf '%s\\n' "$ALL" | grep -vE '(^|[ /])(__pycache__|\\.pytest_cache|\\.mypy_cache|\\.ruff_cache|\\.ipynb_checkpoints)/|\\.py[co]$' | grep -v '^$' || true)
+if [ -z "$ST" ]; then rm -rf "$D" && echo CODE_COPY=REMOVED || echo CODE_COPY=UNKNOWN
+else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10 * 60_000, retry: true }).then((result) => result.out, () => '');
+    const kept = /CODE_COPY=KEPT (\d+)/.exec(told);
+    if (/CODE_COPY=(?:REMOVED|GONE)/.test(told)) {
+      delete entry.code_dir;
+      entry.code_copy = 'removed (it was the commit, unchanged)';
+    } else if (kept) {
+      entry.code_copy = `kept at ${dir}: the run wrote or changed ${kept[1]} file(s) in it. Whoever owns the run decides: move what matters to the results, then compute_exec clean {run_id}`;
+    }
+  }
+
+  // A folder of this many files counts as large whatever its size: on a cluster it is the number of files that runs out first.
+  const MANY_FILES = 5000;
+  const sizeText = (one) => `${one.path} (${one.size_gb} GB${one.files >= MANY_FILES ? `, ${one.files} files` : ''})`;
+  /** The folders of a run on its machine, by the size rule: large from clean_over_gb, or from 5,000 files. */
   async function leftOf(box, entry) {
     const large = [];
     const small = [];
     for (const path of [entry.run_dir, entry.code_dir].filter(Boolean)) {
-      const sized = await (box.mover ?? box.heavy ?? box.sh)(`[ -d ${q(path)} ] && du -sk ${q(path)} 2>/dev/null | cut -f1`, { timeoutMs: 10 * 60_000, retry: true });
-      const size_gb = Math.round((Number(sized.out.trim().split('\n').pop()) / 1048576) * 100) / 100;
-      if (sized.out.trim() !== '') (size_gb >= (entry.clean_over_gb ?? 1) ? large : small).push({ path, size_gb });
+      const sized = await (box.mover ?? box.heavy ?? box.sh)(`[ -d ${q(path)} ] && echo "SIZE=$(du -sk ${q(path)} 2>/dev/null | cut -f1) FILES=$(du --inodes -s ${q(path)} 2>/dev/null | cut -f1)"`, { timeoutMs: 10 * 60_000, retry: true });
+      const seen = /SIZE=(\d*) FILES=(\d*)/.exec(sized.out);
+      if (seen === null) continue;
+      const size_gb = Math.round((Number(seen[1]) / 1048576) * 100) / 100;
+      const files = Number(seen[2]) || 0;
+      (size_gb >= (entry.clean_over_gb ?? 1) || files >= MANY_FILES ? large : small).push({ path, size_gb, ...(files > 0 ? { files } : {}) });
     }
     return { large, small };
   }
 
   /** Whether Drive holds the results at this moment, as it did when the run was checked. */
   async function stillOnDrive(box, entry) {
+    // Results in the bucket: it must hold, file by file, what is here and about to go (size and
+    // SHA-1), not just as many files; important ones must be on Drive as on B2 as well.
+    if (entry.check?.where === 'b2') {
+      if (b2 === undefined || !b2.set()) return 'B2 is not served by this service';
+      const here = await (box.mover ?? box.heavy ?? box.sh)(sumsScript(entry.results_dir, { gentle: box.kind === 'hpc' }), { timeoutMs: 6 * 3600_000, retry: true }).catch(() => undefined);
+      const made = parseSums(here?.out ?? '') ?? parseSums(await b2.read(`${storePath(entry.results)}/.agora-manifest-${entry.run_id}.sha1`).catch(() => ''));
+      if (made === undefined) return 'neither the results here nor their list in the bucket could be read';
+      const now = await b2.verify(entry.results, made);
+      if (!now.verified) return `B2 does not hold at ${entry.check.on_b2} what is here (${now.why})`;
+      if (entry.important === true) {
+        const drive = await driveMatchesB2(entry);
+        if (!drive.ok) return `Drive does not hold what B2 holds (${drive.why})`;
+      }
+      return undefined;
+    }
     const seen = await driveView(box, entry).catch(() => undefined);
     if (seen === undefined) return 'Drive could not be read now';
     const now = judge(entry, seen);
@@ -1087,9 +1575,9 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     if (!entry) throw new ExecRefusal('UNKNOWN_RUN', `no job ${short(args.run_id, 100)}`, {}, 404);
     if (entry.target !== name) throw new ExecRefusal('INVALID_ARGUMENT', `${entry.run_id} ran on ${entry.target}`);
     if (entry.state === 'running' || entry.cleaning) throw new ExecRefusal('JOB_RUNNING', `${entry.run_id} is not over`, {}, 409);
-    if (!entry.check?.verified) throw new ExecRefusal('NOT_VERIFIED', 'its results were not confirmed on Drive, so nothing of it is removed', { run_dir: entry.run_dir }, 409);
+    if (!entry.check?.verified) throw new ExecRefusal('NOT_VERIFIED', 'its results were not confirmed on B2 or Drive, so nothing of it is removed', { run_dir: entry.run_dir }, 409);
     const { large, small } = await leftOf(box, entry);
-    if (large.length === 0) return { run_id: entry.run_id, removed: false, why: small.length ? `below ${entry.clean_over_gb ?? 1} GB: ${small.map((one) => `${one.path} (${one.size_gb} GB)`).join(', ')}` : 'nothing of it is there any more' };
+    if (large.length === 0) return { run_id: entry.run_id, removed: false, why: small.length ? `below ${entry.clean_over_gb ?? 1} GB and ${MANY_FILES} files: ${small.map(sizeText).join(', ')}` : 'nothing of it is there any more' };
     const missing = await stillOnDrive(box, entry);
     if (missing !== undefined) throw new ExecRefusal('NOT_VERIFIED', `${missing}: nothing is removed`, {}, 409);
     if (args.yes !== true) {
@@ -1223,6 +1711,17 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     let box;
     try {
       box = await machine(target, 'operator');
+      // Withdrawn while it was being prepared, and yet there (stopped in the last moment of its start, or the service
+      // restarted meanwhile): stopped now, before anything else is done for it, and never handed in again.
+      if (entry.withdrawn && entry.unsure === undefined && !entry.withdrawn_stop) {
+        entry.withdrawn_stop = new Date().toISOString();
+        save();
+        await stopJob(box, { run_id: entry.run_id, yes: true }, entry.owner ?? {}).catch(async (error) => {
+          say(`[WARN] exec ${entry.run_id}: withdrawn, and the stop failed: ${short(clean(error.message), 160)}`);
+          await tell(entry, `${entry.name} (${entry.run_id}) on ${entry.target} was withdrawn but had already started, and stopping it failed (${short(clean(error.message), 120)}): stop it with compute_exec stop.`).catch(() => undefined);
+        });
+        return;
+      }
     } catch (error) {
       // A login that does not work just now says nothing about the job.
       if (target.kind === 'hpc') throw error;
@@ -1254,7 +1753,25 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
         return;
       }
     }
+    // The machine itself is no more (a Colab runtime neither Playground nor the command line knows): seen three
+    // times in a row, the job is over, and what was lent to it goes back (`returnKeys`, at the next round).
+    if (seen.gone) {
+      entry.gone_seen = (entry.gone_seen ?? 0) + 1;
+      if (entry.gone_seen >= 3) {
+        Object.assign(entry, { state: 'lost', phase: 'machine gone', ended_at: new Date().toISOString() });
+        delete entry.gone_seen;
+        save();
+        await tell(entry, `${entry.name} (${entry.run_id}): ${target.name} is gone (Colab has no such runtime any more). What it had not yet copied to ${entry.via_b2 ? 'B2' : 'Drive'} is lost with it${entry.via_b2 && entry.results ? `; what it had synced is in the bucket at ${entry.results} (b2_call list)` : ''}.`);
+        return;
+      }
+    } else delete entry.gone_seen;
     entry.phase = seen.cap ? 'push blocked: daily upload cap' : seen.phase;
+    if (seen.cap && !entry.cap_told) {
+      // Drive first; while it takes nothing, what the job writes waits on the instance, which costs.
+      entry.cap_told = true;
+      capSeen?.(`Thunder ${entry.target}: its mount was refused`);
+      await tell(entry, `${entry.name} (${entry.run_id}) on ${entry.target}: Drive takes no more uploads for now (750 GB a day), so what the job writes to Drive waits on the instance. ${capSeen ? `Once it has ended, thunder_call park {instance: "${entry.target.split(':')[1]}"} puts those files on the supercomputer (recorded, sent on to Drive later); the instance can then be stopped without losing them.` : 'Keep the instance until Drive takes them.'}`);
+    }
     entry.log_tail = seen.log;
     if (target.kind === 'hpc') entry.next_at = Date.now() + Math.max(pollMs, HPC_POLL_MS * (pollMs < 1000 ? 0 : 1));
     if (seen.phase === 'pending' && box.waiting) await waited(box, entry);
@@ -1265,6 +1782,13 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     entry.ended_at = new Date().toISOString();
     entry.phase = 'checking results';
     save();
+    // It reads no more: the keys it read the bucket with go now, not at the next round, and their file with them
+    // (the job removes it itself when it ends in order; one that was killed does not).
+    if (entry.b2_in_keys) {
+      await box.sh(`rm -f ${q(`${entry.run_dir}/.agora/b2in.conf`)}`, { timeoutMs: 60_000 }).catch(() => undefined);
+      await returnKeys({ b2_in_keys: entry.b2_in_keys }).catch(() => undefined);
+      if (entry.b2_in_keys.length === 0) delete entry.b2_in_keys;
+    }
     try {
       await finish(box, entry);
     } catch (error) {
@@ -1272,26 +1796,92 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
     } finally {
       finishing.delete(entry.run_id);
     }
+    if (seen.phase !== 'lost') await tidyCode(box, entry).catch(() => undefined);
+    if (seen.phase !== 'lost' && entry.code?.dir && !entry.code_dir && entry.code_copy === undefined && entry.code_wrote === undefined) {
+      const wrote = await sharedWrote(box, entry.code.dir).catch(() => undefined);
+      if (wrote) entry.code_wrote = wrote;
+    }
     // Cut short by the service stopping: gone over again after the restart.
-    if (stopped && target.kind === 'hpc') return;
+    if (stopped && (target.kind === 'hpc' || entry.via_b2 === true)) return;
     entry.state = seen.phase === 'ended' ? 'done' : seen.phase;
     entry.phase = entry.check?.verified ? 'verified' : entry.state;
     const outcome = `${entry.name} (${entry.run_id}) on ${entry.target} ${seen.phase === 'ended' ? `ended with exit ${entry.exit}${entry.how && !['COMPLETED', 'FAILED'].includes(entry.how) ? ` (${entry.how})` : ''}` : seen.phase}.${entry.advice ? ` ${entry.advice}.` : ''}`;
     const checked = entry.check
-      ? entry.check.verified
-        ? ` Results on Drive: ${entry.check.on_drive} (${entry.check.files} files, ${Math.round(entry.check.bytes / 1048576)} MB).`
+      ? entry.check.kept
+        ? ` Results kept on the supercomputer at ${entry.check.kept_at}${entry.check.files !== undefined ? ` (${entry.check.files} files, ${Math.round(entry.check.bytes / 1048576)} MB)` : ''}, ${entry.check.unrecorded ? `which could NOT be written down under held (${entry.check.unrecorded}): note the path yourself` : 'listed under held (hpc_call drive status)'}; not on B2 or Drive. If they are core results or final data: hpc_call drive copy sends them to Drive, and the next such job takes important: true.`
+        : entry.check.verified && entry.check.where === 'b2'
+        ? ` Results on B2: ${entry.check.on_b2} (${entry.check.files} files, ${Math.round(entry.check.bytes / 1048576)} MB, ${entry.check.by_sha1} checked by SHA-1${entry.check.by_size_only ? `, ${entry.check.by_size_only} large ones by size` : ''}).${entry.check.drive ? ` Important, so ${entry.check.drive}.` : ' Not on Drive (not marked important).'}`
+        : entry.check.where === 'b2' && entry.b2?.verified === true && !entry.check.verified
+        ? ` Results on B2: ${entry.check.on_b2} (${entry.check.files} files, checked). Important, and ${entry.check.drive}. They count as kept when both hold them.`
+        : entry.check.one_place
+        ? ` Results on Drive: ${entry.check.on_drive} (checked), but ${entry.check.b2}. Important results are kept in both.`
+        : entry.check.verified
+        ? ` Results on Drive: ${entry.check.on_drive} (${entry.check.files} files, ${Math.round(entry.check.bytes / 1048576)} MB).${entry.check.b2 ? ` ${entry.check.b2}.` : ''}`
         : entry.check.files > 0 && entry.check.new_files === 0
           ? ` The job wrote no results of its own to ${entry.results} (run.log only), so nothing is confirmed.`
-          : ` ${entry.check.why && target.kind === 'hpc' ? entry.check.why : `Results not found on Drive at ${entry.results}`}.`
+          : entry.check.where === 'b2'
+            ? ` Results not confirmed on B2 at ${entry.check.on_b2}: ${entry.check.why ?? 'not verified'}. They are still at ${entry.results_dir}, their only place: AGORA tries the copy again by itself${target.kind === 'thunder' ? ' and keeps the instance from idle deletion for 24 h' : ''}.`
+            : ` ${entry.check.why && target.kind === 'hpc' ? entry.check.why : `Results not found on Drive at ${entry.results}`}.${entry.check.b2 ? ` ${entry.check.b2}.` : ''}`
       : '';
-    const cleaned = entry.cleanup ? ` ${entry.cleanup.why}.` : '';
-    await tell(entry, `${outcome}${checked}${cleaned}${target.kind === 'thunder' ? ' The instance still bills until it is deleted: delete it now (thunder_call delete) unless more work is waiting; AGORA deletes it after 30 idle minutes.' : ''}`);
+    const cleaned = `${entry.cleanup ? ` ${entry.cleanup.why}.` : ''}${entry.code_copy?.startsWith('kept') ? ` Its own copy of the code is ${entry.code_copy}.` : ''}${entry.code_wrote ? ` ${entry.code_wrote[0].toUpperCase()}${entry.code_wrote.slice(1)}.` : ''}`;
+    await tell(entry, `${outcome}${checked}${cleaned}${target.kind !== 'thunder' ? '' : onlyThere(entry) ? ' Do not delete the instance yet: the results are on it alone.' : ' The instance still bills until it is deleted: delete it now (thunder_call delete) unless more work is waiting; AGORA deletes it after 30 idle minutes.'}`);
+  }
+
+  /** The keys a run was lent, back: it is over, however it ended. */
+  async function returnKeys(entry) {
+    for (const key of ['b2_key', 'b2_end_key']) {
+      if (!entry[key] || b2 === undefined) continue;
+      await b2.giveBack(entry[key]).then(() => { delete entry[key]; }, () => undefined);
+    }
+    // The keys it read with: each one that is back leaves the list.
+    for (const id of b2 === undefined ? [] : [...(entry.b2_in_keys ?? [])]) {
+      await b2.giveBack(id).then(() => { entry.b2_in_keys.splice(entry.b2_in_keys.indexOf(id), 1); }, () => undefined);
+    }
+    if (entry.b2_in_keys?.length === 0) delete entry.b2_in_keys;
+  }
+  // Minutes after the last try at which a copy to the bucket that failed is tried again.
+  const b2Again = () => String(env.ACM_B2_RETRY_MIN ?? '10,30,60,120,240').split(',').map(Number).filter((value) => value >= 0);
+  async function again(entry) {
+    finishing.add(entry.run_id);
+    try {
+      entry.b2_tries = (entry.b2_tries ?? 0) + 1;
+      entry.b2_tried_at = new Date().toISOString();
+      const box = await machine(parseTarget(entry.target), 'operator');
+      await finish(box, entry);
+      if (entry.b2?.verified === true) {
+        entry.phase = entry.check?.verified ? 'verified' : entry.state;
+        await tell(entry, `${entry.name} (${entry.run_id}): its results are now on B2 at ${entry.b2.on_b2} (${entry.b2.files} files, checked)${entry.check?.drive ? `; ${entry.check.drive}` : ''}.`, 'on-b2');
+      }
+    } catch (error) {
+      if (error.code === 'UNKNOWN_INSTANCE' || /unknown Thunder instance/.test(error.message ?? '')) {
+        // Its machine was deleted: nothing can be copied from it any more, so no further try is made.
+        entry.b2_tries = b2Again().length;
+        // What it had synced may be all of it: judged from the bucket alone.
+        if (await judgeFromBucket(entry, 'judged from the bucket alone, its machine is gone').catch(() => false)) return;
+        await tell(entry, `${entry.name} (${entry.run_id}): ${entry.target} is gone, so what it had not yet copied to B2 cannot be sent any more${entry.results ? `; what it had synced is in the bucket at ${entry.results} (b2_call list)` : ''}.`, 'b2-gone').catch(() => undefined);
+      } else say(`[WARN] compute job ${entry.run_id}: the copy to B2 could not be tried again (${short(clean(error.message), 160)})`);
+    } finally {
+      finishing.delete(entry.run_id);
+      save();
+    }
   }
 
   async function tick() {
     if (ticking || stopped) return;
     ticking = true;
     try {
+      for (const entry of jobs) {
+        if (entry.state === 'running' || entry.preparing || finishing.has(entry.run_id)) continue;
+        if (entry.b2_key || entry.b2_end_key || entry.b2_in_keys) await returnKeys(entry);
+        // Once: a check that failed on its receipt alone is made again from the bucket.
+        if (b2?.set() === true && receiptOnly(entry)) {
+          entry.rejudged_at = new Date().toISOString();
+          await judgeFromBucket(entry, 'judged again from the bucket: its receipt names no files that could be missing').catch((error) => say(`[WARN] compute job ${entry.run_id}: its results could not be judged again (${short(clean(error.message), 160)})`));
+          if (entry.check?.verified === true || entry.b2?.verified === true) continue;
+        }
+        const tries = entry.b2_tries ?? 0;
+        if (b2?.set() === true && onlyThere(entry) && tries < b2Again().length && Date.now() >= Date.parse(entry.b2_tried_at ?? entry.ended_at ?? entry.started_at) + b2Again()[tries] * 60_000) void again(entry);
+      }
       for (const entry of jobs.filter((one) => one.state === 'running' && !one.preparing && one.next_at <= Date.now())) {
         entry.next_at = Date.now() + pollMs;
         const followed = follow(entry).catch((error) => say(`[WARN] compute job ${entry.run_id}: ${short(clean(error.message), 200)}`));
@@ -1325,7 +1915,13 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
   async function stopJob(box, args, who) {
     const entry = ownRun(args, who);
     if (entry.state !== 'running') return view(entry);
-    if (entry.preparing) throw new ExecRefusal('PREPARING', `${entry.run_id} is still ${entry.phase}; stop it once poll shows it running`, {}, 409);
+    // Still being prepared: withdrawn. The step under way (a checkout may take minutes) ends first, and nothing starts after it.
+    if (entry.preparing) {
+      if (args.yes !== true) return { preview: { run_id: entry.run_id, target: entry.target, note: `withdraws the job: it is still ${entry.phase} and will not start` } };
+      entry.withdrawn = new Date().toISOString();
+      save();
+      return { ...view(entry), note: `withdrawn: the step under way (${entry.phase}) ends first and nothing starts after it; had its start begun already, it is stopped as soon as it is there (poll shows which)` };
+    }
     if (args.yes !== true) return { preview: { run_id: entry.run_id, target: entry.target, note: 'stops the job; its log is still copied to Drive and its results checked' } };
     // Not handed in yet: withdrawn here, nothing runs.
     if (entry.hand_in !== undefined) {
@@ -1456,6 +2052,17 @@ echo ---RECEIPT---; rclone cat ${q(`${remote}/RECEIPT.json`)} 2>/dev/null | head
   return {
     handle,
     jobs: () => jobs.map(view),
+    /** For the bucket's panel: the jobs that write to it now, and results that are in one place only. */
+    storage: () => {
+      const row = (job) => ({ run_id: job.run_id, name: job.name, target: job.target, path: job.results, by: job.owner?.window ?? job.owner?.label, since: job.started_at, ...(job.important ? { important: true } : {}) });
+      const tries = b2Again();
+      return {
+        syncing: jobs.filter((job) => job.state === 'running' && job.via_b2 === true && job.b2_key && !finishing.has(job.run_id)).slice(-20).map(row),
+        ending: jobs.filter((job) => job.via_b2 === true && finishing.has(job.run_id)).slice(-20).map(row),
+        retrying: jobs.filter((job) => onlyThere(job)).slice(-20).map((job) => ({ ...row(job), why: job.check?.why, tries: job.b2_tries ?? 0, ...((job.b2_tries ?? 0) < tries.length ? { next_try_at: new Date(Date.parse(job.b2_tried_at ?? job.ended_at ?? job.started_at) + tries[job.b2_tries ?? 0] * 60_000).toISOString() } : {}) })),
+        both_pending: jobs.filter((job) => job.important === true && job.state !== 'running' && job.check !== undefined && job.check.verified !== true && (job.b2?.verified === true || job.check.one_place === true)).slice(-20).map((job) => ({ ...row(job), has: job.b2?.verified === true ? 'b2' : 'drive', waits: job.check.drive ?? job.check.b2 })),
+      };
+    },
     async stop() {
       stopped = true;
       clearInterval(timer);

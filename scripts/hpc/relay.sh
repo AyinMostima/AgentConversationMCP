@@ -5,7 +5,12 @@
 #   relay.sh check  [PING_URL]                         memory disk, rclone, the way to Google, the tunnel
 #   relay.sh probe  SAMPLE                             reads one file of the supercomputer, says how fast
 #   relay.sh upload FROM TO TRANSFERS CHUNK_MB COPY    FROM on the supercomputer, TO in Drive
+#   relay.sh store  FROM TO TRANSFERS COPY CHUNK_MB    FROM on the supercomputer, TO "bucket/path" in Backblaze B2 (remote B2STORE)
+#   relay.sh promote FROM TO TRANSFERS CHUNK_MB COPY   FROM "bucket/path" in Backblaze B2, TO in Drive
+#   relay.sh bring  FROM TO TRANSFERS COPY             FROM "bucket/path" in Backblaze B2 (a key that may only read), TO on the supercomputer
 #   relay.sh code   URL COMMIT TO                      the commit's files as an archive, to TO on the supercomputer
+#   relay.sh park   FROM TO                            the files listed (files_list) under FROM on another machine
+#                                                      (a Thunder instance, THUNDER in rclone.conf), to TO on the supercomputer
 #
 # SAMPLE, FROM, TO and COPY (which copy it is: it runs once at a time) are in base64, so that no shell on the way has to understand them. Keys,
 # passwords and access come on standard input after this script, as lines "FILE <name> <base64>"
@@ -44,7 +49,7 @@ alone() {
   for OLD in /dev/shm/agora-relay.*; do
     [ "$OLD" != "$D" ] && [ -O "$OLD" ] && [ "$(cat "$OLD/copy" 2>/dev/null)" = "$1" ] || continue
     OTHER=$(cat "$OLD/pid" 2>/dev/null)
-    [ -z "$OTHER" ] || ! grep -qz '^upload$' "/proc/$OTHER/cmdline" 2>/dev/null || kill "$OTHER" 2>/dev/null
+    [ -z "$OTHER" ] || ! grep -qzE '^(upload|store|promote|bring)$' "/proc/$OTHER/cmdline" 2>/dev/null || kill "$OTHER" 2>/dev/null
     for _ in $(seq 200); do [ -d "$OLD" ] || break; kill -0 "$OTHER" 2>/dev/null || sweep "$OLD"; sleep 0.2; done
     [ ! -d "$OLD" ] || { echo "COPY=BUSY"; echo "ERROR : the same copy still runs on the upload server" >&2; exit 48; }
   done
@@ -66,7 +71,7 @@ begin() {
       '') ;;
       FILE)
         case "$NAME" in
-          hpc_key|hpc_cert.pub|hpc_pass|known_hosts|ssh.conf|rclone.conf|gh_token) plain "$VALUE" > "$D/$NAME" || exit 47 ;;
+          hpc_key|hpc_cert.pub|hpc_pass|known_hosts|ssh.conf|rclone.conf|gh_token|thunder_key|thunder_hosts|files_list) plain "$VALUE" > "$D/$NAME" || exit 47 ;;
           *) echo RELAY=BAD_NAME; exit 47 ;;
         esac ;;
       *) echo RELAY=BAD_LINE; exit 47 ;;
@@ -217,6 +222,57 @@ upload)
   [ "$E" = 0 ] || [ ! -e "$D/ssh.conf" ] || ssh -F "$D/ssh.conf" -O check hpc >/dev/null 2>&1 </dev/null || echo HPC_LOGIN=LOST
   exit $E
   ;;
+promote)
+  # What is on Backblaze B2 and important, to Drive as well: both ends are far from here, and
+  # the bytes pass in memory. Checked by rclone with the SHA-1 both keep.
+  begin
+  [ -z "${5:-}" ] || alone "$5"
+  tunnel
+  watch
+  rclone copy "B2STORE:$(plain "$1")" "gdrive:$(plain "$2")" --config "$D/rclone.conf" \
+    --transfers "$3" --checkers "$3" --retries 5 --low-level-retries 20 --drive-chunk-size "${4}M" --drive-stop-on-upload-limit --fast-list \
+    --stats 15s --stats-one-line --stats-log-level NOTICE </dev/null 3<&- &
+  P=$!
+  wait "$P"; E=$?
+  P=""
+  exit $E
+  ;;
+store)
+  # To Backblaze B2 (remote B2STORE in rclone.conf, a key lent for this copy): no daily limit.
+  begin
+  [ -z "${4:-}" ] || alone "$4"
+  watch
+  login
+  # One part of a large file in memory for each transfer, as for Drive; up to 1 GB a file goes
+  # in one piece, and B2 then keeps its SHA-1.
+  rclone copy "HPCSFTP:$(plain "$1")" "B2STORE:$(plain "$2")" --config "$D/rclone.conf" --exclude '*.agora-secret' \
+    --transfers "$3" --checkers "$3" --retries 5 --low-level-retries 20 --fast-list \
+    --b2-chunk-size "${5:-64}M" --b2-upload-concurrency 1 --b2-upload-cutoff 1G \
+    --stats 15s --stats-one-line --stats-log-level NOTICE </dev/null 3<&- &
+  P=$!
+  wait "$P"; E=$?
+  P=""
+  [ "$E" = 0 ] || [ ! -e "$D/ssh.conf" ] || ssh -F "$D/ssh.conf" -O check hpc >/dev/null 2>&1 </dev/null || echo HPC_LOGIN=LOST
+  exit $E
+  ;;
+bring)
+  # From Backblaze B2 to the supercomputer: data a job there works on. The key lent for it may
+  # only read that folder. Checked by rclone: the size, and the hash where both ends give one.
+  # --immutable: a file that is there already with other content is never changed (rclone says
+  # so and ends with an error); the same file is skipped, so a copy that broke is made again.
+  begin
+  [ -z "${4:-}" ] || alone "$4"
+  watch
+  login
+  rclone copy "B2STORE:$(plain "$1")" "HPCSFTP:$(plain "$2")" --config "$D/rclone.conf" --immutable \
+    --transfers "$3" --checkers "$3" --retries 5 --low-level-retries 20 --fast-list \
+    --stats 15s --stats-one-line --stats-log-level NOTICE </dev/null 3<&- &
+  P=$!
+  wait "$P"; E=$?
+  P=""
+  [ "$E" = 0 ] || [ ! -e "$D/ssh.conf" ] || ssh -F "$D/ssh.conf" -O check hpc >/dev/null 2>&1 </dev/null || echo HPC_LOGIN=LOST
+  exit $E
+  ;;
 code)
   # The commit is fetched here, in memory, with the access to GitHub for this one call; its files
   # go to the supercomputer as an archive, which is checked there against the hash said here.
@@ -246,6 +302,21 @@ code)
   P=""
   [ "$E" = 0 ] || exit $E
   echo "CODE_SHA=$S"; echo "CODE_OBJ=$O"; echo "CODE_BYTES=$(stat -c %s "$D/code.tgz")"
+  ;;
+park)
+  # Files another machine of the operator could not send to Drive, kept on the supercomputer until
+  # Drive takes them again. A stream from one to the other: nothing is written here.
+  begin
+  [ -s "$D/files_list" ] || { echo RELAY=CUT_OFF; exit 47; }
+  watch
+  login
+  rclone copy "THUNDER:$(plain "$1")" "HPCSFTP:$(plain "$2")" --config "$D/rclone.conf" --files-from "$D/files_list" --no-traverse \
+    --transfers 4 --checkers 4 --retries 5 --low-level-retries 20 --stats 15s --stats-one-line --stats-log-level NOTICE </dev/null 3<&- &
+  P=$!
+  wait "$P"; E=$?
+  P=""
+  [ "$E" = 0 ] || [ ! -e "$D/ssh.conf" ] || ssh -F "$D/ssh.conf" -O check hpc >/dev/null 2>&1 </dev/null || echo HPC_LOGIN=LOST
+  exit $E
   ;;
 *) echo RELAY=BAD_ACTION; exit 2 ;;
 esac

@@ -1,12 +1,13 @@
-// Cloud compute: the two SJTU clusters, Google Colab and Thunder Compute on one page, in one
-// form. Each provider is a card with the same anatomy (see CloudParts). All states are kept across page switches:
+// Cloud compute: the two SJTU clusters, Google Colab and Thunder Compute on one page (where
+// results are kept is the Storage page), in one form. Each provider is a card with the same anatomy (see CloudParts). All states are kept across page switches:
 // the page shows what it read last at once, reads again every minute while it is in view,
 // and when the operator asks.
 import { useState } from 'react';
-import type { ColabAccount, ColabJob, ColabRuntime, ColabState, HpcState, ThunderState } from './api';
+import type { B2State, ColabAccount, ColabJob, ColabRuntime, ColabState, HpcState, ThunderState } from './api';
 import { ConfirmDialog, useConsole } from './App';
+import { b2SizeText } from './B2';
 import { useCached } from './cached';
-import { CloudFolds, CloudMachine, CloudMachineHead, CloudMeter, CloudMix, CloudProvider, CloudSpark, CloudTile, CloudTime, type CloudFold } from './CloudParts';
+import { CloudFolds, CloudMachine, CloudMachineList, CloudMeter, CloudMix, CloudProvider, CloudSpark, CloudTile, CloudTime, type CloudFold } from './CloudParts';
 import { ActionButton, Icon, Pill, formatTime } from './format';
 import { HpcBlock } from './Hpc';
 import { useI18n } from './i18n';
@@ -221,13 +222,10 @@ function ColabBlock({ read, failed, onRefresh }: { read: ColabRead | null; faile
       {runtimes.length === 0 ? (
         <p className="cloud-empty">{total > 0 ? t.running.colabMore(total) : t.running.colabNoRuntimes}</p>
       ) : (
-        <>
-          <CloudMachineHead />
-          <ul className="cloud-machines">
-            {runtimes.map((runtime) => <RuntimeRow key={runtime.endpoint} runtime={runtime} account={accounts.find((account) => account.id === runtime.account)} />)}
-            {total > runtimes.length && <li className="cloud-machines-more">{t.running.colabMore(total - runtimes.length)}</li>}
-          </ul>
-        </>
+        <CloudMachineList>
+          {runtimes.map((runtime) => <RuntimeRow key={runtime.endpoint} runtime={runtime} account={accounts.find((account) => account.id === runtime.account)} />)}
+          {total > runtimes.length && <li className="cloud-machines-more">{t.running.colabMore(total - runtimes.length)}</li>}
+        </CloudMachineList>
       )}
       <CloudFolds folds={folds} initial={activeJobs > 0 ? 'jobs' : null} />
       {stopping !== null && mcpUrl !== undefined && (
@@ -256,20 +254,27 @@ export function CloudView() {
     mcpUrl === undefined ? undefined : `hpc:${mcpUrl}`,
     mcpUrl === undefined ? undefined : () => api.hpcState(mcpUrl),
   );
+  const b2 = useCached<B2State>(
+    mcpUrl === undefined ? undefined : `b2:${mcpUrl}`,
+    mcpUrl === undefined ? undefined : () => api.b2State(mcpUrl),
+  );
+  const b2State = b2.value;
+  const b2Refresh = b2.refresh;
   const hpcState = hpc.value;
   const hpcRefresh = hpc.refresh;
   const colabRefresh = colab.refresh;
   const thunderRefresh = thunder.refresh;
-  const loading = colab.loading || thunder.loading || hpc.loading;
+  const loading = colab.loading || thunder.loading || hpc.loading || b2.loading;
+  const failed = colab.failed || thunder.failed || hpc.failed || b2.failed;
   // The button reads all again, and says so when one of them could not be read.
   const refreshAll = async () => {
-    const results = await Promise.allSettled([colabRefresh(), thunderRefresh(), hpcRefresh()]);
+    const results = await Promise.allSettled([colabRefresh(), thunderRefresh(), hpcRefresh(), b2Refresh()]);
     if (results.some((result) => result.status === 'rejected')) {
       notify('danger', t.cloud.refreshFailed);
     }
   };
   // The oldest of the readings: the page is no newer than that.
-  const ats = [colab.at, thunder.at, hpc.at].filter((at): at is number => at !== null);
+  const ats = [colab.at, thunder.at, hpc.at, b2.at].filter((at): at is number => at !== null);
   const updated = ats.length === 0 ? null : new Date(Math.min(...ats)).toLocaleTimeString(t.dateLocale, { hour: '2-digit', minute: '2-digit', hour12: false });
   const colabState = colab.value?.colab ?? null;
   const thunderState = thunder.value;
@@ -278,6 +283,7 @@ export function CloudView() {
   const hpcRate = platforms.reduce((sum, one) => sum + one.used.yuan_per_hour, 0);
   const hpcJobs = platforms.reduce((sum, one) => sum + one.used.jobs, 0);
   const summary = [
+    b2State?.usage !== undefined && b2State.usage !== null ? t.b2.summary(b2SizeText(b2State.usage.total.bytes)) : null,
     colabState !== null || thunderState !== null ? t.cloud.machinesRunning(machines) : null,
     colabState?.units !== undefined && colabState.units.per_hour !== null ? t.cloud.colabRate(colabState.units.per_hour.toFixed(1)) : null,
     thunderState !== null ? t.cloud.thunderRate(`$${(thunderState.used.per_hour_usd ?? thunderState.used.per_hour ?? 0).toFixed(2)}`) : null,
@@ -292,7 +298,7 @@ export function CloudView() {
             <p>{summary.length > 0 ? summary.join(' \u00b7 ') : t.cloud.subtitle}</p>
           </div>
           <div className="cloud-head-tools">
-            {updated !== null && <span className={colab.failed || thunder.failed || hpc.failed ? 'cloud-stale' : undefined} title={colab.failed || thunder.failed || hpc.failed ? t.cloud.refreshFailed : undefined}>{t.cloud.updated(updated)}</span>}
+            {updated !== null && <span className={failed ? 'cloud-stale' : undefined} title={failed ? t.cloud.refreshFailed : undefined}>{t.cloud.updated(updated)}</span>}
             <button type="button" className="btn btn-sm cloud-refresh" disabled={loading} onClick={() => void refreshAll()}>
               <span className={`cloud-refresh-icon ${loading ? 'is-spinning' : ''}`}><Icon name="restart" size={14} /></span>
               {t.cloud.refresh}

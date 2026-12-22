@@ -170,6 +170,16 @@ export function CloudMachineHead({ first }: { /** What a row is, where it is not
   );
 }
 
+/** The machine or job list of a provider, bounded to scroll inside the card with its column header stuck at the top. */
+export function CloudMachineList({ first, children }: { /** What a row is, where it is not a machine. */ first?: string; children: ReactNode }) {
+  return (
+    <div className="cloud-machines-scroll">
+      <CloudMachineHead first={first} />
+      <ul className="cloud-machines">{children}</ul>
+    </div>
+  );
+}
+
 export interface CloudFold {
   id: string;
   label: string;

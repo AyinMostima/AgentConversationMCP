@@ -20,11 +20,11 @@
 // (hpc-relay), which never falls back on this computer.
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { systemNotification } from './alerts.mjs';
-import { createUploadRelay } from './hpc-relay.mjs';
+import { createUploadRelay, DRIVE_CAP, UPLOAD_CAP } from './hpc-relay.mjs';
 import { keyKeeper } from './hpc-keys.mjs';
 import { passwordDesk, passwordKeeper } from './hpc-secrets.mjs';
 import { portalPrice, portalReader } from './hpc-portal.mjs';
@@ -34,6 +34,7 @@ import { arrayHoursLeft, choicesFor, CLUSTERS, homeOfQueue, PlanError, PRESETS, 
 import { PIPE_CLIENT, tabbyLink } from './hpc-tabby.mjs';
 import { proxyFor } from './wake.mjs';
 import { driveUsable } from './thunder-setup.mjs';
+import { parseSums, storePath, sumsScript } from './b2.mjs';
 
 export const HPC_TOOLS = new Set(['hpc_call']);
 const OPS = ['status', 'usage', 'jobs', 'job', 'set', 'cancel', 'files', 'drive', 'login'];
@@ -140,6 +141,7 @@ const LOGIN_TEXT = {
   key_permissions: 'ssh refuses the key file because other users of this computer may read it',
   key_unreadable: 'the key or certificate file cannot be read',
   unreachable: 'the login node cannot be reached',
+  slow: 'the login went through, and the login node did not start a shell in time (it is busy): nothing to confirm, it is tried again by itself',
   no_net: 'the cluster has no way to Google Drive, directly or through its proxies, and copying through the operator\'s computer is switched off',
   text_only: 'the platform\'s proxy looks into uploads to Google Drive and refuses most files that are not text (its own 403 page, not Google\'s): what was refused stays on the cluster',
   intercepted: 'the only way from the cluster to Google goes through a proxy of the platform that opens the encryption (its own certificate answers, not Google\'s): the Drive token is not sent that way unless the operator switches it on at the console. Results can stay on the cluster; copying through the operator\'s computer is switched off',
@@ -215,10 +217,14 @@ export function startHpc({
   tickMs = 60_000,
   freshMs = 5 * 60_000,
   loginMs = 75_000,
+  slowLoginMs = 4 * 60_000,
+  keyIdleMs = 30 * 60_000,
   // With a password the user may first have to approve the login; said after waitingMs.
   passwordLoginMs = 180_000,
   waitingMs = 8000,
   notifyUser = env.ACM_ALERTS === 'off' ? () => undefined : systemNotification,
+  // Backblaze B2 (b2.mjs), where results go first; undefined where it is not served.
+  b2,
 }) {
   const dir = join(dataDir, 'hpc');
   const files = { config: join(dir, 'config.json'), state: join(dir, 'state.json'), jobs: join(dir, 'jobs.json'), hosts: join(dir, 'known_hosts'), copies: join(dir, 'copies.json') };
@@ -376,6 +382,8 @@ export function startHpc({
         '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey']),
     '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=accept-new', '-o', `UserKnownHostsFile="${files.hosts}"`,
     '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=4',
+    // Says "Authenticated to ..." once the login is through: what takes long after that is the node.
+    '-o', 'LogLevel=VERBOSE',
   ];
   // Passwords are given to the ssh started here, and to Tabby for the same account: not while the
   // platform refuses that password.
@@ -473,7 +481,9 @@ export function startHpc({
   }
   // By "<place>|<host>". Each login with a password sends the user a message, and off campus a
   // question: it is kept for hours.
-  const pool = shellPool({ loginMs, launch: sshCommand, connect: signIn, dear: (line) => accountOf(line.split('|')[0])?.via === 'password' });
+  // A login with a key costs nobody a confirmation, but a login node may take a minute and more over
+  // its profile scripts: once let in it is waited for, and the login is kept half an hour.
+  const pool = shellPool({ loginMs, slowMs: slowLoginMs, launch: sshCommand, connect: signIn, dear: (line) => accountOf(line.split('|')[0])?.via === 'password', keptMs: (line) => (accountOf(line.split('|')[0])?.via === 'tabby' ? undefined : keyIdleMs) });
 
   /** Whether a look would need a new login that the user hears of: not for a mere glance. */
   const costly = (place) => accountOf(place).via === 'password' && pool.open(`${place}|${site(place).login}`) === 0;
@@ -518,11 +528,13 @@ export function startHpc({
     const login = of(place).login;
     const key = loginKey(account);
     // A refused login waits for the operator (a check at the console, or a new certificate).
-    if (!asked && HOLDS.has(login.state) && login.key === key) {
+    // With a key nothing is ever confirmed: such a note is from before that was told apart, and is tried.
+    const stale = login.state === 'confirm' && !['password', 'tabby'].includes(account.via);
+    if (!asked && HOLDS.has(login.state) && login.key === key && !stale) {
       throw new Refusal('LOGIN_HELD', `${nameOf(place)}: ${LOGIN_TEXT[login.state]}`, { state: login.state, since: login.at }, 503);
     }
-    if (!asked && login.state === 'unreachable' && login.key === key && Date.now() - Date.parse(login.at) < 30_000) {
-      throw new Refusal('UNREACHABLE', `${nameOf(place)}: ${LOGIN_TEXT.unreachable}`, {}, 503);
+    if (!asked && ['unreachable', 'slow'].includes(login.state) && login.key === key && Date.now() - Date.parse(login.at) < 30_000) {
+      throw new Refusal('UNREACHABLE', `${nameOf(place)}: ${LOGIN_TEXT[login.state]}`, {}, 503);
     }
     const cert = await readCert(account);
     if (cert.state === 'expired') {
@@ -551,14 +563,18 @@ export function startHpc({
       const result = await pool.run(line, data ? script : `${LOWEST(script)}\n${script}`, { timeoutMs, retry });
       if (!data) spent(place, result.cpu, script);
       // Another connection, opened before a refusal, does not undo it: only a check or a new key does.
+      // A "confirmation needed" noted for a login by key was never one: a login that works ends it.
       const now = of(place).login;
-      if (now.state !== 'ok' && (asked || !HOLDS.has(now.state) || now.key !== key)) {
+      const never = now.state === 'confirm' && !['password', 'tabby'].includes(account.via);
+      if (now.state !== 'ok' && (asked || never || !HOLDS.has(now.state) || now.key !== key)) {
         of(place).login = { state: 'ok', at: iso(), key };
         saveState();
       }
       return result;
     } catch (error) {
       if (!(error instanceof ShellError)) throw error;
+      // The platform asks for a confirmation of a password only: with a key, no answer is no answer.
+      if (error.kind === 'confirm' && !['password', 'tabby'].includes(account.via)) error.kind = 'unreachable';
       if (data && account.via === 'password' && error.kind === 'confirm') {
         dataHeld.set(place, Date.now());
         return sh(place, script, { data, timeoutMs, retry });
@@ -601,7 +617,10 @@ sacctmgr -n -P show assoc where user="$U" account="$A" format=Account,QOS,MaxJob
 echo ---GROUP---
 sacctmgr -n -P show assoc where account="$A" format=User,GrpTRES 2>/dev/null | head -200
 echo ---SHARE---
-sshare -n -P -U -l 2>/dev/null | head -5`;
+sshare -n -P -U -l 2>/dev/null | head -5
+echo ---FILESET---
+M=$(df -P "$HOME" 2>/dev/null | awk 'NR==2{print $6}'); D=$(awk -v m="$M" '$2==m && $3=="gpfs"{print $1}' /proc/mounts 2>/dev/null | head -1); F=$(printf '%s' "$HOME" | grep -o 'acct-[^/]*' | head -1); Q=$(command -v mmlsquota 2>/dev/null || echo /usr/lpp/mmfs/bin/mmlsquota)
+[ -n "$D" ] && [ -n "$F" ] && [ -x "$Q" ] && timeout 20 "$Q" -j "$F" "$D" 2>/dev/null | awk '$2=="FILESET"{print "FILESET " $3, $5, $9, $11}'`;
   /** Queues, this account's jobs and what it used; answered from the last look while that is fresh. */
   function look(cluster, { maxAgeMs = freshMs, asked = false, all = false } = {}) {
     const seen = of(cluster).seen;
@@ -653,7 +672,13 @@ echo
       if (id !== undefined && gb !== null) use[id] = Math.max(use[id] ?? 0, gb);
     }
     const storage = /(\d+)\*?\s+\d+\s+\d+/.exec(section(out, 'STORE'));
-    const quota = slow ? parseQuota({ account: section(out, 'QUOTAGROUP'), user: section(out, 'QUOTAUSER') }, site(cluster).store) : undefined;
+    const said = slow ? parseQuota({ account: section(out, 'QUOTAGROUP'), user: section(out, 'QUOTAUSER') }, site(cluster).store) : undefined;
+    // The account's file set as the file system itself counts it now (GPFS): the quota service is hours
+    // behind, and where files are many and small it is their number that fills first, and stops every job.
+    const fileset = slow ? /FILESET (\d+) (\d+) (\d+) (\d+)/.exec(section(out, 'FILESET')) : null;
+    const quota = fileset
+      ? { ...(said ?? {}), group: { ...(said?.group ?? {}), used_gb: round(Number(fileset[1]) / 1048576, 1), limit_gb: Number(fileset[2]) > 0 ? round(Number(fileset[2]) / 1048576, 1) : null, files: Number(fileset[3]), max_files: Number(fileset[4]) > 0 ? Number(fileset[4]) : null, at: iso(now), live: true } }
+      : said;
     const assoc = slow ? parseAssoc(section(out, 'ASSOC'), section(out, 'GROUP'), section(out, 'SHARE')) : undefined;
     const seen = ownOnly(cluster, {
       at: iso(now),
@@ -1198,6 +1223,25 @@ ${args.hold === undefined ? '' : `scontrol ${args.hold === true ? 'hold' : 'rele
       const inUse = Object.values(ledger).find((job) => !job.ended_at && job.cluster === cluster && (`${job.run_dir}/`.startsWith(`${path.replace(/\/+$/, '')}/`) || `${path}/`.startsWith(`${job.run_dir}/`)));
       if (inUse) throw new Refusal('JOB_RUNNING', `job ${cluster}:${inUse.job_id ?? inUse.run_id} works in there`, {}, 409);
     }
+    // What is held here and nowhere else (results kept on the supercomputer, data waiting for Drive).
+    const within = (inner, outer) => `${inner.replace(/\/+$/, '')}/`.startsWith(`${outer.replace(/\/+$/, '')}/`);
+    const heldThere = action === 'delete' || action === 'move'
+      ? kept.filter((one) => one.state !== 'sent' && one.state !== 'removed' && typeof one.held_at === 'string' && one.held_at.startsWith(`${cluster}:`)).map((one) => ({ one, at: one.held_at.slice(cluster.length + 1) })).filter(({ at }) => within(at, path) || within(path, at))
+      : [];
+    // What was brought here from the bucket is a copy only as long as every file of it is still in the bucket as it is
+    // here: checked by SHA-1 when it is to go. Something added or changed here, or gone from the bucket, is the only copy.
+    const onlyCopies = heldThere.filter(({ one }) => one.kind !== 'from_b2');
+    if (args.yes === true && args.only_copy !== true) {
+      for (const item of heldThere.filter(({ one }) => one.kind === 'from_b2')) {
+        const from = item.one.b2 ?? String(item.one.source ?? '').replace(/^b2:[^/]+\//, '');
+        const sums = b2?.set() === true && from !== '' ? await sh(cluster, sumsScript(item.at, { gentle: true }), { data: true, retry: true, timeoutMs: 3600_000 }).catch(() => ({ stdout: '' })) : { stdout: '' };
+        const seen = b2?.set() === true && from !== '' ? await b2.verify(from, parseSums(sums.stdout)).catch(() => ({ verified: false })) : { verified: false };
+        if (!seen.verified) onlyCopies.push(item);
+      }
+    }
+    if (onlyCopies.length > 0 && args.yes === true && args.only_copy !== true && !(action === 'move' && onlyCopies.every(({ at }) => within(at, path)))) {
+      throw new Refusal('ONLY_COPY', `${onlyCopies.map(({ one, at }) => `${at} (${one.source ?? one.id})`).slice(0, 3).join(', ')} ${onlyCopies.length === 1 ? 'is' : 'are'} held here and nowhere else: send it to Drive first (hpc_call drive copy), or pass only_copy true to remove the only copy`, { held: onlyCopies.map(({ one }) => one.id) }, 409);
+    }
     // Through a mount of Drive a delete would take what is in Drive: inside it, at it and above it.
     // The node asked may not be the one it is mounted on, so what was mounted by AGORA counts too.
     const drives = action === 'delete' || action === 'move' ? Object.keys(of(cluster).node_mounts ?? {}) : [];
@@ -1252,7 +1296,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       return { size_gb: round(Number(/SIZE=(\d+)/.exec(result.stdout)?.[1] ?? 0) / 1048576, 3), files: Number(/FILES=(\d+)/.exec(result.stdout)?.[1] ?? 0) };
     };
     if (action === 'size') return { path, ...(await measure()) };
-    if (args.yes !== true) return { preview: { cluster, action, path, ...(to ? { to } : {}), ...(action === 'delete' ? { ...(await measure()), note: 'cannot be undone' } : {}) } };
+    if (args.yes !== true) return { preview: { cluster, action, path, ...(to ? { to } : {}), ...(action === 'delete' ? { ...(await measure()), note: 'cannot be undone' } : {}), ...(onlyCopies.length > 0 ? { only_copy: onlyCopies.map(({ one, at }) => ({ id: one.id, at, what: one.source ?? one.kind, state: one.state })), only_copy_note: action === 'delete' ? 'held here and nowhere else: send it to Drive first (hpc_call drive copy); with only_copy true the only copy is removed' : 'held here and nowhere else: the record follows the move' } : {}) } };
     const script = {
       mkdir: 'mkdir -p "$P"',
       move: '[ ! -e "$T" ] || { echo "$T exists" >&2; exit 1; }\nmkdir -p "$(dirname "$T")" && mv -n -- "$P" "$T"',
@@ -1264,6 +1308,11 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     const result = await done(script, { data: action === 'copy' ? 'only' : action === 'delete', timeoutMs: 30 * 60_000 });
     if (result.code !== 0) throw failed(result);
     remember(`${action} ${cluster}:${path}`, who === 'operator' ? 'operator' : who.window ?? who.label);
+    // The record of what was held follows: gone with a delete, at its new place after a move.
+    for (const { one, at } of heldThere) {
+      if (action === 'delete') noteHeld(one.id, { state: 'removed', removed_at: iso(), removed_by: who === 'operator' ? 'operator' : who.window ?? who.label });
+      else if (within(at, path)) noteHeld(one.id, { held_at: `${cluster}:${to}${at.slice(path.replace(/\/+$/, '').length)}` });
+    }
     return { done: action, cluster, path, ...(to ? { to } : {}) };
   }
 
@@ -1398,6 +1447,94 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     sftp.end();
     return { code, detail: short(last.trim().split('\n').filter((line) => /ERROR|Failed|limit/i.test(line)).at(-1) ?? last.trim().split('\n').at(-1), 240) };
   }
+  /** Follows a copy that runs on the data node (`work`: its folder there) to its end; `told`: what was last heard of it. */
+  async function followThere(cluster, work, told, { on = () => undefined, wanted = () => true }) {
+    const ask = () => runDrive(cluster, `copying ${q(work)}`, { retry: true });
+    let asked = false;
+    for (let silent = 0; ; ) {
+      const log = (told.split('---LOG---\n')[1] ?? '').trim().split('\n');
+      on(short(log.at(-1), 200));
+      const ended = /COPY=ENDED (\d+)/.exec(told);
+      if (ended || /COPY=LOST/.test(told)) {
+        // What is there of it goes once it is written down here how it ended; a lost one is begun again.
+        const clear = () => sh(cluster, `rm -rf ${q(work)} ${q(`${work}.agora-secret`)}`, { data: true, retry: true }).catch(() => undefined);
+        if (!ended) await clear();
+        return ended ? { code: Number(ended[1]), clear, detail: short(log.filter((line) => /ERROR|Failed|limit/i.test(line)).at(-1) ?? log.at(-1), 240) } : { code: 1, lost: true, detail: 'the platform ended the copy' };
+      }
+      if (!wanted() && !asked) asked = await sh(cluster, `touch ${q(`${work}/stop`)}`, { data: true, retry: true }).then(({ code }) => code === 0, () => false);
+      await new Promise((done) => setTimeout(done, copyPollMs));
+      if (stopped) return { code: 1, goes_on: true, detail: 'this service stopped; the copy goes on there' };
+      try {
+        told = (await ask()).stdout;
+        silent = 0;
+      } catch (error) {
+        // It does not need us: an hour without a look is needed to give up.
+        silent += 1;
+        if (silent * copyPollMs > 3600_000) throw error;
+      }
+    }
+  }
+  /** Whether the cluster's data node gets to Backblaze B2 by itself. Remembered a day, a failure ten minutes. */
+  async function b2Reach(cluster) {
+    if (env.ACM_HPC_B2_DIRECT === 'off') return false;
+    if (env.ACM_HPC_B2_DIRECT === 'on') return true;
+    const known = of(cluster).b2_reach;
+    if (known && Date.now() - Date.parse(known.at) < (known.ok ? 86400_000 : 600_000)) return known.ok;
+    const said = await runDrive(cluster, 'b2reach', { data: 'only', retry: true }).catch(() => undefined);
+    if (said === undefined) return false;
+    const how = /B2_NET=(\w+)/.exec(said.stdout)?.[1] ?? 'NONE';
+    of(cluster).b2_reach = { ok: how !== 'NONE', how: how.toLowerCase(), at: iso() };
+    saveState();
+    return how !== 'NONE';
+  }
+  /**
+   * Between the cluster and the bucket on the cluster's own data node, which reaches B2 by itself:
+   * nothing passes the operator's server, which is for what must get to Google. With a key lent
+   * for this copy (one folder, no delete; to bring data, read only), taken back at its end. The
+   * copy goes on when this service stops, and is followed again afterwards with the key it has.
+   */
+  async function b2There(cluster, direction, there, at, { id, by, on, wanted = () => true }) {
+    const purpose = `hpc-direct-${id}`;
+    const home = driveHome(await homeOf(cluster));
+    const work = `${home.work}/${id}`;
+    let lent;
+    const back = async () => {
+      for (const key of new Set([...(lent ? [lent.id] : []), ...(b2.lentFor?.(purpose) ?? [])])) {
+        await b2.giveBack(key).catch((error) => say(`[WARN] B2: the key lent for ${id} could not be taken back: ${short(error.message, 120)}`));
+      }
+    };
+    let told;
+    try {
+      told = (await runDrive(cluster, `copying ${q(work)}`, { retry: true })).stdout;
+      if (/COPY=UNKNOWN/.test(told)) {
+        if (!wanted()) return { code: 1, detail: 'stopped' };
+        if (!/RCLONE=\//.test((await runDrive(cluster, `install ${q(home.bin)}`, { timeoutMs: 8 * 60_000 })).stdout)) await sendRclone(cluster, home.bin);
+        lent = await b2.lend({ purpose, by, hours: 72, prefix: at, name: 'B2STORE', readOnly: direction === 'from_b2', renew: true, owner: 'hpc' });
+        const remote = `B2STORE:${b2.bucket()}/${at}`;
+        const ends = direction === 'to_b2' ? [there, remote] : [remote, there];
+        const secret = `${work}.agora-secret`;
+        // Brought data never changes a file that is there already with other content: the copy then ends with an error.
+        const started = await runDrive(cluster, `b2copy ${[...ends, secret, work, ...(direction === 'from_b2' ? ['keep'] : [])].map(q).join(' ')}`, { before: placeConf(lent.lines.join('\n'), secret), bin: home.bin, data: 'only' });
+        if (started.code === 46 || started.code === 44) {
+          if (started.code === 46) {
+            of(cluster).b2_reach = { ok: false, how: 'none', at: iso() };
+            saveState();
+          }
+          await back();
+          return { code: 1, unreached: true, detail: started.code === 46 ? 'the data node does not reach B2' : 'no rclone on the data node' };
+        }
+        if (!/COPY=STARTED/.test(started.stdout)) throw new Refusal('B2_FAILED', short(started.stdout || started.stderr, 240), {}, 502);
+        told = '';
+      }
+    } catch (error) {
+      await back();
+      throw error;
+    }
+    const first = await followThere(cluster, work, told, { on, wanted }).catch(async (error) => { await back(); throw error; });
+    // Still running there: the key stays with it, and goes when the copy is followed to its end.
+    if (!first.goes_on) await back();
+    return { ...first, through: direction === 'from_b2' ? 'the data node, straight from B2' : 'the data node, straight to B2' };
+  }
   /** The same copy, made on the cluster's data node: it goes on when this service or computer stops. */
   async function copyThere(cluster, direction, there, drive, { id, on = () => undefined, wanted = () => true }) {
     const work = `${driveHome(await homeOf(cluster)).work}/${id}`;
@@ -1420,29 +1557,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       if (!/COPY=STARTED/.test(started.stdout)) throw new Refusal('DRIVE_FAILED', short(started.stdout || started.stderr, 240), {}, 502);
       told = '';
     }
-    let asked = false;
-    for (let silent = 0; ; ) {
-      const log = (told.split('---LOG---\n')[1] ?? '').trim().split('\n');
-      on(short(log.at(-1), 200));
-      const ended = /COPY=ENDED (\d+)/.exec(told);
-      if (ended || /COPY=LOST/.test(told)) {
-        // What is there of it goes once it is written down here how it ended; a lost one is begun again.
-        const clear = () => sh(cluster, `rm -rf ${q(work)} ${q(`${work}.agora-secret`)}`, { data: true, retry: true }).catch(() => undefined);
-        if (!ended) await clear();
-        return ended ? { code: Number(ended[1]), clear, detail: short(log.filter((line) => /ERROR|Failed|limit/i.test(line)).at(-1) ?? log.at(-1), 240) } : { code: 1, lost: true, detail: 'the platform ended the copy' };
-      }
-      if (!wanted() && !asked) asked = await sh(cluster, `touch ${q(`${work}/stop`)}`, { data: true, retry: true }).then(({ code }) => code === 0, () => false);
-      await new Promise((done) => setTimeout(done, copyPollMs));
-      if (stopped) return { code: 1, detail: 'this service stopped; the copy goes on there' };
-      try {
-        told = (await ask()).stdout;
-        silent = 0;
-      } catch (error) {
-        // It does not need us: an hour without a look is needed to give up.
-        silent += 1;
-        if (silent * copyPollMs > 3600_000) throw error;
-      }
-    }
+    return followThere(cluster, work, told, { on, wanted });
   }
   /**
    * Between the cluster and Drive: on the cluster itself where it can. What it cannot upload goes
@@ -1491,6 +1606,43 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     }
   }
   const hide = (entry, name, value) => Object.defineProperty(entry, name, { value, enumerable: false, configurable: true });
+  /**
+   * What Backblaze B2 holds, to Drive as well (important data is kept in both): through the
+   * operator's server, with a key that may only read, lent for this copy and taken back after it.
+   */
+  async function fromB2(entry, options = {}) {
+    if (b2 === undefined || !b2.set()) throw new Refusal('B2_NOT_SET_UP', 'Backblaze B2 is not set up: the operator enters its key at the console (Settings, Cloud storage)', {}, 409);
+    if (!uploadRelay.on()) throw new Refusal('NOT_SET_UP', 'from B2 to Drive goes through the operator\'s server (Settings, SJTU), which is not set up or is off: nothing goes through this computer', {}, 409);
+    let lent;
+    const adopt = (child) => {
+      relays.add(child);
+      child.on('close', () => relays.delete(child));
+      options.adopt?.(child);
+    };
+    try {
+      return await uploadRelay.promote({ id: entry.id, from: `${b2.bucket()}/${entry.from_b2}`, to: entry.drive, on: options.on, adopt, wanted: options.wanted, lend: async () => {
+        lent = await b2.lend({ purpose: `to-drive-${entry.id}`, by: entry.by, hours: 24, prefix: entry.from_b2, name: 'B2STORE', readOnly: true, owner: 'hpc' });
+        return lent.lines;
+      } });
+    } finally {
+      if (lent) await b2.giveBack(lent.id).catch((error) => say(`[WARN] B2: the key lent for ${entry.id} could not be taken back: ${short(error.message, 120)}`));
+    }
+  }
+  /** A copy from B2 to Drive, begun now and followed; whoever asked is told how it ended. */
+  function startFromB2({ path, owner, by }) {
+    if (b2 === undefined || !b2.set()) throw new Refusal('B2_NOT_SET_UP', 'Backblaze B2 is not set up', {}, 409);
+    if (!uploadRelay.on()) throw new Refusal('NOT_SET_UP', 'from B2 to Drive goes through the operator\'s server (Settings, SJTU), which is not set up or is off', {}, 409);
+    const at = storePath(path);
+    if (at === '') throw new Refusal('INVALID_ARGUMENT', 'a path is needed, as below MyDrive');
+    const running = [...transfers.values()].find((one) => one.from_b2 === at && ['running', 'waiting'].includes(one.state));
+    if (running) return { copy: running.id, state: running.state, note: 'this path is on its way to Drive already' };
+    const id = `cp_${randomBytes(4).toString('hex')}`;
+    const entry = { id, cluster: 'b2', from_b2: at, direction: 'to_drive', there: `${b2.bucket()}/${at}`, drive: at, by, state: 'running', started_at: iso(), progress: '', served: true };
+    hide(entry, 'owner', owner);
+    transfers.set(id, entry);
+    followTransfer(entry);
+    return { copy: id, state: 'running', from: `b2:${entry.there}`, to: `MyDrive/${at}`, note: 'through the operator\'s server; you are told when it ends. While Drive refuses uploads it waits, listed under held (hpc_call drive status), and is sent later.' };
+  }
   const saveTransfers = () => write(files.copies, [...transfers.values()].map((entry) => ({ ...entry, owner: entry.owner })));
   /** Stops a copy. Until it has ended where it runs, that is still to do, also for the service after this one. */
   function haltTransfer(entry) {
@@ -1500,28 +1652,346 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
   }
   function followTransfer(entry) {
     saveTransfers();
-    void moveData(entry.cluster, entry.direction, entry.there, entry.drive, { id: entry.id, served: entry.served, on: (line) => { entry.progress = line; }, wanted: () => entry.state === 'running', adopt: (child) => hide(entry, 'child', child) })
+    const options = { id: entry.id, served: entry.served, on: (line) => { entry.progress = line; }, wanted: () => entry.state === 'running', adopt: (child) => hide(entry, 'child', child) };
+    const made = entry.from_b2 !== undefined ? fromB2(entry, options)
+      : entry.direction === 'to_b2' ? storeTo(entry.cluster, entry.there, entry.b2, { ...options, by: entry.by })
+        : entry.direction === 'from_b2' ? bringFrom(entry.cluster, entry.b2, entry.there, { ...options, by: entry.by })
+          : moveData(entry.cluster, entry.direction, entry.there, entry.drive, options);
+    void made
       .catch((error) => ({ code: 1, detail: short(error.message, 240) }))
-      .then(async ({ code, detail, through, clear }) => {
+      .then(async ({ code, detail, through, clear, capped, check }) => {
         if (stopped) return;
         delete entry.stopping;
+        void clear?.();
+        // To the bucket: it counts only when every file is there with the SHA-1 made here.
+        if (entry.direction === 'to_b2' && code === 0) {
+          entry.check = check?.verified ? `checked on B2: ${check.files} files${check.by_size_only > 0 ? `, ${check.by_size_only} of them by size and time (B2 keeps no SHA-1 of those)` : ''}` : `not verified on B2: ${check?.why ?? 'no list'}`;
+          hide(entry, 'checked_files', check?.verified ? check.files : 0);
+          if (!check?.verified) { code = 1; detail = entry.check; }
+        }
+        // Drive takes no more today: the copy waits here and is made again later (`resend`).
+        if (entry.state === 'running' && code !== 0 && entry.direction === 'to_drive' && (capped || DRIVE_CAP.test(String(detail)))) {
+          await holdTransfer(entry, detail);
+          return;
+        }
         if (entry.state === 'running') entry.state = code === 0 ? 'done' : 'failed';
         entry.ended_at = iso();
         if (through) entry.through = through;
         if (entry.state === 'failed') entry.error = detail;
+        if (entry.state === 'done' && entry.parked) {
+          const verdict = await checkParked(entry);
+          // Not asked of Drive yet: made again later (what is there already is skipped), and checked then.
+          if (verdict === 'unchecked') {
+            Object.assign(entry, { state: 'waiting', retry_at: new Date(Date.now() + resendMs()).toISOString(), error: entry.parked.checked });
+            delete entry.ended_at;
+            saveTransfers();
+            noteHeld(entry.id, { state: 'waiting', checked: entry.parked.checked });
+            return;
+          }
+          if (verdict === 'wrong') Object.assign(entry, { state: 'failed', error: entry.parked.checked });
+        }
+        // A copy that went through while Drive was at its limit: where a copy was refused, that is what says
+        // Drive takes files of size again (a few bytes pass long before), and the others that wait follow now.
+        // Where only a probe was refused, a copy that ended well may have had nothing to upload: the probe says.
+        if (entry.direction === 'to_drive' && entry.state === 'done' && driveCap.state === 'capped') {
+          if (driveCap.refused_at === undefined) await probeCap().catch(() => undefined);
+          else {
+            noteCap(false, `copy ${entry.id} went through`);
+            for (const one of transfers.values()) if (one.state === 'waiting') one.retry_at = iso();
+            setTimeout(() => { void nudge(); }, 0);
+          }
+        }
+        // Results sent later are checked as results of their run are.
+        if (entry.run_id && entry.direction === 'to_drive' && entry.state === 'done' && afterResend) {
+          const seen = await afterResend(entry.run_id).catch((error) => ({ verified: false, why: short(error.message, 160) }));
+          entry.results_check = seen.verified ? 'verified on Drive' : `not verified: ${seen.why ?? 'see compute_exec poll'}`;
+        }
+        if (kept.some((one) => one.id === entry.id)) noteHeld(entry.id, { state: entry.state === 'done' ? (entry.results_check?.startsWith('not') ? 'sent, not verified' : 'sent') : entry.state, ...(entry.state === 'done' ? { sent_at: iso() } : {}), ...(entry.parked?.checked || entry.results_check ? { checked: entry.parked?.checked ?? entry.results_check } : {}) });
+        // What was kept here and has now gone to Drive is said so where it is listed.
+        // Sent are the files that were kept, when the folder still holds those: asked once for all records of it.
+        const mine = ['to_drive', 'to_b2'].includes(entry.direction) && entry.state === 'done' ? kept.filter((item) => item.state === 'kept' && item.held_at === `${entry.cluster}:${entry.there}`) : [];
+        const nowThere = mine.some((one) => one.manifest) ? await manifestOf(entry.cluster, entry.there) : undefined;
+        // The folder gives another digest than when it was kept: its owner added to it, or wrote a file again, before
+        // sending it (a receipt, a note). What was copied is the folder as it is, so the record is settled, and says so.
+        // Only with fewer files than were kept some of those are gone, and the record stays; one that could not be asked too.
+        const countNow = mine.some((one) => one.manifest !== undefined && nowThere !== undefined && nowThere !== one.manifest) ? await countOf(entry.cluster, entry.there) : undefined;
+        const verdict = (one) => {
+          if (one.manifest === undefined) return { sent: true, note: '' };
+          if (nowThere === one.manifest) return { sent: true, note: ', the files that were kept' };
+          if (nowThere === undefined || countNow === undefined) return { sent: false, note: 'whether these are the files that were kept could not be asked (the node did not answer): still listed as kept here alone, send again' };
+          if (typeof one.files === 'number' && countNow < one.files) return { sent: false, note: `${countNow} files are there now, ${one.files} were kept: some of them are gone, so the copy is not of all that was kept; still listed as kept here alone` };
+          return { sent: true, note: ': the folder as it was copied; it changed after it was kept (files added, renamed or written again)' };
+        };
+        if (entry.direction === 'to_drive') for (const one of mine) {
+          const said = verdict(one);
+          noteHeld(one.id, said.sent ? { state: 'sent', sent_at: iso(), checked: `copy ${entry.id} to MyDrive/${entry.drive}${said.note}` } : { checked: `copy ${entry.id} to MyDrive/${entry.drive}: ${said.note}` });
+        }
+        if (entry.direction === 'from_drive' && entry.state === 'done') noteHeld(entry.id, { kind: 'from_drive', state: 'held', source: `MyDrive/${entry.drive}`, held_at: `${entry.cluster}:${entry.there}`, by: entry.by, session_id: entry.owner?.session_id });
+        // What was kept here alone has a second copy now, checked; what came from the bucket is a copy of it.
+        if (entry.direction === 'to_b2' && entry.state === 'done') {
+          for (const one of mine) {
+            // Fewer files than were counted when it was kept: some are gone from there, and what is in the bucket is not all of it.
+            const said = verdict(one);
+            if (!said.sent) noteHeld(one.id, { checked: `copy ${entry.id} to B2 ${b2.bucket()}/${entry.b2}: ${said.note}` });
+            else if (typeof one.files === 'number' && entry.checked_files < one.files) noteHeld(one.id, { checked: `copy ${entry.id} to B2 ${b2.bucket()}/${entry.b2}: ${entry.checked_files} files checked there, ${one.files} were kept; still listed as kept here alone` });
+            else noteHeld(one.id, { state: 'sent', sent_at: iso(), checked: `copy ${entry.id} to B2 ${b2.bucket()}/${entry.b2}, checked${said.note}` });
+          }
+        }
+        if (entry.direction === 'from_b2' && entry.state === 'done') noteHeld(entry.id, { kind: 'from_b2', state: 'held', source: `b2:${b2.bucket()}/${entry.b2}`, b2: entry.b2, held_at: `${entry.cluster}:${entry.there}`, by: entry.by, session_id: entry.owner?.session_id });
         saveTransfers();
-        void clear?.();
-        await tell(entry.owner, `copy ${entry.id} ${entry.state}: ${entry.cluster}:${entry.there} ${entry.direction === 'to_drive' ? 'to' : 'from'} MyDrive/${entry.drive}${entry.error ? ` (${entry.error})` : ''}`, `${entry.id}-${entry.state}`);
+        const far = entry.b2 !== undefined ? `B2 ${b2?.bucket?.() ?? ''}/${entry.b2}` : `MyDrive/${entry.drive}`;
+        await tell(entry.owner, `copy ${entry.id} ${entry.state}: ${entry.cluster}:${entry.there} ${entry.direction.startsWith('to_') ? 'to' : 'from'} ${far}${entry.error ? ` (${entry.error})` : entry.check ? ` (${entry.check})` : ''}`, `${entry.id}-${entry.state}`);
       })
       .catch((error) => say(`[WARN] supercomputer copy: ${short(error.message, 160)}`));
   }
-  function startTransfer({ cluster, direction, there, drive, owner, by }) {
-    if ([...transfers.values()].filter((one) => one.state === 'running').length >= 3) throw new Refusal('BUSY', 'three copies are running already', {}, 409);
+  /**
+   * Whether Drive takes uploads now: Google refuses them past 750 GB a day (a rolling window),
+   * for every file. Seen in copies that it refused, and looked at with a file of a few bytes.
+   * `sure`: Google named its upload limit; a refusal for too many requests says less.
+   */
+  const capFile = join(dir, 'drive-cap.json');
+  let driveCap = read(capFile, { state: 'unknown' });
+  function noteCap(capped, how, sure = false, byCopy = false) {
+    const now = iso();
+    // `refused_at`: when a copy of real files was last refused. From then on a few bytes that pass do not
+    // say Drive is open (it weighs each file against what is left of the day): a copy that goes through does.
+    const refused = byCopy ? now : driveCap.state === 'capped' ? driveCap.refused_at : undefined;
+    driveCap = capped
+      ? { state: 'capped', sure: sure || (driveCap.state === 'capped' && driveCap.sure === true), since: driveCap.state === 'capped' ? driveCap.since : now, checked_at: now, how, ...(refused ? { refused_at: refused } : {}), ...(byCopy && driveCap.small_ok_at ? { small_ok_at: driveCap.small_ok_at } : {}) }
+      : { state: 'ok', checked_at: now, how, ...(driveCap.state === 'capped' ? { was_capped: `${driveCap.since} to ${now}` } : {}) };
+    write(capFile, driveCap);
+  }
+  /**
+   * A file of a few bytes, always the same one, written again: what Drive says of it is the
+   * answer. Nothing is removed. Gives 'ok', 'capped', or 'unknown' when Drive could not be asked.
+   */
+  // One look at a time: those who ask meanwhile get its answer.
+  let probing;
+  const probeCap = () => (probing ??= probeOnce().finally(() => { probing = undefined; }));
+  async function probeOnce() {
+    const { tool, remote } = await driveRemote();
+    const local = join(dir, `cap-probe-${randomBytes(4).toString('hex')}.txt`);
+    writeFileSync(local, 'AGORA writes this file again to see whether Drive takes uploads.\n');
+    try {
+      const sent = await runProgram(tool.exe, ['copyto', local, `${remote}:.agora-probe/cap.txt`, '--config', tool.conf, '--ignore-times', '--retries', '1', '--low-level-retries', '1', '--drive-stop-on-upload-limit'], { env: { ...env, ...proxied() }, timeoutMs: 120_000 });
+      if (sent.code === 0) {
+        // Copies of real files were refused and wait: a few bytes that pass leave it as it is ('small'), and
+        // one of those copies is tried. After a day, or with none waiting, the few bytes are the answer.
+        const waits = [...transfers.values()].some((one) => one.state === 'waiting' || (one.state === 'running' && one.direction === 'to_drive'));
+        if (driveCap.state === 'capped' && driveCap.refused_at !== undefined && waits && Date.now() - Date.parse(driveCap.refused_at) < 24 * 3600_000) {
+          driveCap = { ...driveCap, checked_at: iso(), small_ok_at: iso() };
+          write(capFile, driveCap);
+          return 'small';
+        }
+        noteCap(false, 'a file of a few bytes was taken');
+        return 'ok';
+      }
+      if (DRIVE_CAP.test(sent.stderr)) {
+        noteCap(true, 'a file of a few bytes was refused', UPLOAD_CAP.test(sent.stderr));
+        return 'capped';
+      }
+      driveCap = { ...driveCap, checked_at: iso(), how: `could not be told: ${short(sent.stderr, 160)}` };
+      return 'unknown';
+    } finally {
+      rmSync(local, { force: true });
+    }
+  }
+  const capView = () => ({ ...driveCap, rule: 'Drive first. While it refuses uploads, results and parked files stay on the supercomputer, listed under held with where they came from, and AGORA sends them once it takes uploads again.' });
+  /**
+   * What is kept on the supercomputer for Drive, or taken from it: where it came from, where it
+   * is, where it goes. Kept until somebody decides otherwise; nothing here is removed by itself.
+   */
+  const heldFile = join(dir, 'held.json');
+  const kept = read(heldFile, []);
+  // Parking cut short by a restart: its files may be there in part; said, not resumed.
+  for (const one of kept) if (one.state === 'parking') Object.assign(one, { state: 'interrupted', note: 'the service restarted while the files were put there: what is there is not checked; park again', updated_at: iso() });
+  function noteHeld(id, fields) {
+    const one = kept.find((item) => item.id === id);
+    if (one) Object.assign(one, fields, { updated_at: iso() });
+    else kept.push({ id, ...fields, since: iso() });
+    write(heldFile, kept);
+  }
+  const heldView = (who, operator) => {
+    const mine = kept.filter((one) => operator || one.session_id === who?.session_id);
+    const closed = (one) => one.state === 'sent' || one.state === 'removed';
+    const open = mine.filter((one) => !closed(one));
+    return { waiting_for_drive: open.filter((one) => one.state === 'waiting').length, items: [...open.slice(-20), ...mine.filter(closed).slice(-3)].map(({ session_id, manifest, ...one }) => ({ ...one, ...(manifest ? { manifest: manifest.slice(0, 12) } : {}) })) };
+  };
+  // How long a copy that Drive refused for its daily limit waits before it is tried again;
+  // a refusal that did not name the limit is tried again sooner.
+  const resendMs = () => Math.max(1000, Number(env.ACM_HPC_RESEND_SEC ?? 1800) * 1000);
+  async function holdTransfer(entry, detail) {
+    const capped = DRIVE_CAP.test(String(detail));
+    const sure = UPLOAD_CAP.test(String(detail));
+    // A refusal that did not name the daily limit is tried again sooner, and each time later: 5, 10, 20 minutes, then as the others.
+    Object.assign(entry, { state: 'waiting', retry_at: new Date(Date.now() + (capped && !sure ? Math.min(resendMs(), 5 * 60_000 * 2 ** Math.min(entry.waits ?? 0, 4)) : resendMs())).toISOString(), error: short(String(detail), 240), waits: (entry.waits ?? 0) + 1 });
+    delete entry.child;
+    saveTransfers();
+    if (capped) noteCap(true, `copy ${entry.id} was refused`, sure, true);
+    noteHeld(entry.id, {
+      kind: entry.parked ? 'parked' : entry.run_id ? 'results' : 'copy', state: 'waiting',
+      source: entry.parked ? `files ${entry.parked.from} could not send to Drive (${entry.parked.files} files, ${entry.parked.gb} GB)` : entry.run_id ? `results of run ${entry.run_id}` : `copy asked by ${entry.by}`,
+      held_at: `${entry.cluster}:${entry.parked?.dir ?? entry.there}`, for_drive: entry.drive ? `MyDrive/${entry.drive}` : 'MyDrive, each file at its own path', by: entry.by, session_id: entry.owner?.session_id,
+    });
+    // Said once, when it is Drive's limit that holds it.
+    if (capped && !entry.said_waiting) {
+      entry.said_waiting = true;
+      saveTransfers();
+      await tell(entry.owner, `copy ${entry.id} waits: Drive takes no more uploads for now (${sure ? 'its limit of' : 'most likely its limit of'} 750 GB a day). ${entry.parked ? 'The files stay on' : 'What is to go stays on'} ${entry.cluster} at ${entry.there}, and AGORA tries again every ${Math.round(resendMs() / 60_000)} min until Drive takes it; hpc_call drive {action: "status"} shows it, stop {id} gives it up.`, `${entry.id}-waiting`);
+    }
+  }
+  /** A copy to Drive that is to be made later, when Drive takes uploads again. */
+  function queueResend({ cluster, there, drive, owner, by, detail, parked, run_id, from_b2 }) {
     const id = `cp_${randomBytes(4).toString('hex')}`;
-    const entry = { id, cluster, direction, there, drive, by, state: 'running', started_at: iso(), progress: '', ...(direction === 'to_drive' ? { served: uploadRelay.on() } : {}) };
+    const entry = { id, cluster, direction: 'to_drive', there, drive, by, state: 'running', started_at: iso(), progress: '', ...(run_id ? { run_id } : {}), ...(parked ? { parked } : {}), ...(from_b2 ? { from_b2 } : {}) };
     hide(entry, 'owner', owner);
     transfers.set(id, entry);
-    for (const old of [...transfers.values()].filter((one) => one.state !== 'running' && !one.stopping).slice(0, -10)) transfers.delete(old.id);
+    return { entry, held: holdTransfer(entry, detail) };
+  }
+  /** Copies waiting for Drive, tried again when their time has come, three at most at once. */
+  let resending;
+  /** The copies whose time has come are tried now, beside whatever else runs. */
+  const nudge = () => {
+    resending ??= resend().catch((error) => say(`[WARN] supercomputer, copies waiting for Drive: ${short(error.message, 160)}`)).finally(() => { resending = undefined; });
+    return resending;
+  };
+  const due = () => [...transfers.values()].filter((one) => one.state === 'waiting' && Date.parse(one.retry_at) <= Date.now());
+  async function resend() {
+    if (stopped || due().length === 0) return;
+    // Looked at with a few bytes first: a refusal of many GB tells nothing more. Only a clear yes starts them;
+    // where a copy was refused and the few bytes pass ('small'), one copy goes ahead and the others wait for it.
+    const seen = await probeCap().catch(() => 'unknown');
+    if (seen !== 'ok' && seen !== 'small') {
+      for (const entry of due()) entry.retry_at = new Date(Date.now() + resendMs()).toISOString();
+      saveTransfers();
+      return;
+    }
+    let ahead = seen === 'small' && [...transfers.values()].some((one) => one.state === 'running' && one.direction === 'to_drive') ? 1 : 0;
+    const remote = await driveRemote().then((one) => one.remote, () => undefined);
+    // Asked again after the probe: one may have been given up meanwhile.
+    for (const entry of due()) {
+      if (stopped || [...transfers.values()].filter((one) => one.state === 'running').length >= 3) return;
+      if (entry.from_b2 === undefined && !places().includes(entry.cluster)) continue;
+      // Parked files go to the Drive they were written for, or wait.
+      if (entry.parked?.remote !== undefined && entry.parked.remote !== remote) {
+        Object.assign(entry, { retry_at: new Date(Date.now() + resendMs()).toISOString(), error: `they were written for Drive ${entry.parked.remote}, and Drive in the settings is now ${remote ?? 'not set up'}` });
+        saveTransfers();
+        continue;
+      }
+      if (seen === 'small' && ahead >= 1) {
+        entry.retry_at = new Date(Date.now() + resendMs()).toISOString();
+        saveTransfers();
+        continue;
+      }
+      ahead += 1;
+      Object.assign(entry, { state: 'running', progress: '', served: uploadRelay.on() });
+      followTransfer(entry);
+    }
+  }
+  /**
+   * Parked files once on Drive: Drive's sha256 of each, against the one taken where they were
+   * made. 'ok', 'wrong' (some are not as made), or 'unchecked' when Drive could not be asked.
+   */
+  async function checkParked(entry) {
+    const list = join(dir, 'parked', `${entry.parked.id}.sha256`);
+    if (!existsSync(list)) {
+      entry.parked.checked = 'not checked: the list of their sha256 is missing here';
+      return 'wrong';
+    }
+    const wanted = readFileSync(list, 'utf8').split('\n').filter(Boolean).map((line) => [line.slice(66), line.slice(0, 64)]);
+    try {
+      const { tool, remote } = await driveRemote();
+      const files = join(dir, 'parked', `${entry.parked.id}.files`);
+      writeFileSync(files, `${wanted.map(([path]) => path).join('\n')}\n`);
+      const done = await runProgram(tool.exe, ['hashsum', 'sha256', `${remote}:${entry.drive}`, '--config', tool.conf, '--files-from', files, '--no-traverse'], { env: { ...env, ...proxied() }, timeoutMs: 20 * 60_000 });
+      const seen = new Map(done.stdout.split('\n').flatMap((line) => { const one = /^([0-9a-f]{64}) {2}(.+)$/.exec(line.trim()); return one ? [[one[2], one[1]]] : []; }));
+      const wrong = wanted.filter(([path, sha]) => seen.get(path) !== sha).map(([path]) => path);
+      if (wrong.length === 0) {
+        entry.parked.checked = `all ${wanted.length} files on Drive, sha256 as made`;
+        return 'ok';
+      }
+      // Drive did not answer for all of them: asked again later, the copy with it.
+      if (done.code !== 0 && wrong.every((path) => !seen.has(path))) {
+        entry.parked.checked = `not checked yet: Drive did not answer (${short(done.stderr, 160)})`;
+        return 'unchecked';
+      }
+      entry.parked.checked = `${wrong.length} of ${wanted.length} not on Drive as made: ${wrong.slice(0, 3).join(', ')}`;
+      return 'wrong';
+    } catch (error) {
+      entry.parked.checked = `not checked yet: ${short(error.message, 160)}`;
+      return 'unchecked';
+    }
+  }
+  /** Results sent later: checked as results of a run are (compute_exec gives this). */
+  let afterResend;
+  /**
+   * Files that another machine (a Thunder instance) could not send to Drive, put on the
+   * supercomputer by the operator's server and sent on to Drive from there, now or once Drive takes
+   * them again. `list` gives them, with their sha256, under `root` there. Runs on after it returns;
+   * `settled` hears how it ended: 'checked' (on the supercomputer, as made) or 'failed'.
+   */
+  async function parkFrom({ place: given = 'pi', name, machine, root, list, owner, by, settled = () => {} }) {
+    const asked = String(given).replace(/^hpc:/, '');
+    const place = asked.includes('@') ? asked : places(asked)[0] ?? asked;
+    if (!places().includes(place)) throw new Refusal('UNKNOWN_CLUSTER', `no account ${place}`, { places: places() }, 404);
+    if (!uploadRelay.on()) throw new Refusal('NOT_SET_UP', 'files are put on the supercomputer through the operator\'s server (Settings, SJTU), which is not set up or is off: nothing goes through this computer', {}, 409);
+    if (!relayFits(place)) throw relayUnfit();
+    const { remote } = await driveRemote();
+    const id = `pk_${randomBytes(4).toString('hex')}`;
+    const at = `${await homeOf(place)}/${FOLDER}/parked/${String(name).replace(/[^\w.-]+/g, '-').slice(0, 40)}-${iso().replace(/[-:]/g, '').slice(0, 15)}`;
+    // Written down before anything moves: where from, where to.
+    noteHeld(id, { kind: 'parked', state: 'parking', source: `files ${name} could not send to Drive`, held_at: `${place}:${at}`, for_drive: 'MyDrive, each file at its own path', by, session_id: owner?.session_id });
+    void (async () => {
+      const files = await list();
+      const mounts = new Set(files.map((one) => one.path.split('/')[0]));
+      if (mounts.size > 1) throw new Error('the files come from more than one mount of Drive');
+      if (files.length > 0 && !mounts.has(remote)) throw new Error(`the files were written for Drive ${[...mounts][0]}, and Drive in the settings is ${remote}`);
+      if (files.length === 0) {
+        noteHeld(id, { state: 'sent', note: 'nothing to park: every file there reached Drive' });
+        settled('checked');
+        return tell(owner, `${name}: nothing to park, every file there reached Drive`, `${id}-none`);
+      }
+      // Its folders made first, on the data node: the copy then only writes files.
+      const folders = [...new Set(files.map((one) => one.path.split('/').slice(0, -1).join('/')))].map((one) => q(`${at}/files/${one}`));
+      const made = await sh(place, `mkdir -p ${folders.join(' ')} && echo MADE`, { data: 'only', timeoutMs: 10 * 60_000, retry: true });
+      if (!/MADE/.test(made.stdout)) throw new Error(`its folders could not be made on ${place}: ${short(made.stderr, 200)}`);
+      const moved = await uploadRelay.park({ place, machine, root, list: files.map((one) => one.path), to: `${at}/files` });
+      if (moved.code !== 0) throw new Error(moved.detail || 'the copy failed');
+      // Checked where they now are, on the data node: the login node is for light work only.
+      const sums = files.map((one) => `${one.sha256}  ${one.path}`).join('\n');
+      const checked = await sh(place, `cd ${q(`${at}/files`)} && cat > ../MANIFEST.sha256 <<'AGORA_SUMS'\n${sums}\nAGORA_SUMS\nnice -n 19 ionice -c3 sha256sum -c --quiet ../MANIFEST.sha256 && echo PARK_OK`, { data: 'only', timeoutMs: 4 * 3600_000 });
+      if (!/PARK_OK/.test(checked.stdout)) throw new Error(`on ${place} the files are not as they were made: ${short(`${checked.stdout} ${checked.stderr}`, 200)}`);
+      mkdirSync(join(dir, 'parked'), { recursive: true });
+      // Kept here as Drive will have them: below the folder of the mount.
+      writeFileSync(join(dir, 'parked', `${id}.sha256`), `${files.map((one) => `${one.sha256}  ${one.path.split('/').slice(1).join('/')}`).join('\n')}\n`);
+      const bytes = files.reduce((sum, one) => sum + one.size, 0);
+      const gb = Math.round(bytes / 1e7) / 100;
+      const size = bytes >= 1e9 ? `${gb} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
+      // Each in its place on Drive, under the folder named first in its path (the mount it was written to).
+      const { entry } = queueResend({ cluster: place, there: `${at}/files/${remote}`, drive: '', owner, by, detail: 'waiting for its first try', parked: { id, from: name, files: files.length, gb, dir: at, remote } });
+      entry.retry_at = iso();
+      saveTransfers();
+      // The record of the parking goes on as the copy's.
+      const record = kept.findIndex((one) => one.id === id);
+      if (record >= 0) kept.splice(record, 1);
+      noteHeld(entry.id, { parked_as: id, source: `files ${name} could not send to Drive (${files.length} files, ${size})` });
+      settled('checked');
+      void nudge();
+      await tell(owner, `${name}: ${files.length} files (${size}) that Drive did not take are now on ${place} at ${at}, sha256 checked there. AGORA sends them to Drive (copy ${entry.id}) as soon as Drive takes uploads again. Nothing of them is lost if ${name} is stopped now.`, `${id}-parked`);
+    })().catch((error) => {
+      noteHeld(id, { state: 'failed', error: short(error.message, 240) });
+      settled('failed');
+      return tell(owner, `${name}: parking on ${place} failed; the files are still only on ${name}, keep it running: ${short(error.message, 300)}`, `${id}-failed`);
+    });
+    return { parking: id, to: `${place}:${at}` };
+  }
+  function startTransfer({ cluster, direction, there, drive, owner, by, bucketPath }) {
+    if ([...transfers.values()].filter((one) => one.state === 'running').length >= 3) throw new Refusal('BUSY', 'three copies are running already', {}, 409);
+    const id = `cp_${randomBytes(4).toString('hex')}`;
+    const entry = { id, cluster, direction, there, ...(bucketPath !== undefined ? { b2: bucketPath, served: true } : { drive }), by, state: 'running', started_at: iso(), progress: '', ...(direction === 'to_drive' ? { served: uploadRelay.on() } : {}) };
+    hide(entry, 'owner', owner);
+    transfers.set(id, entry);
+    for (const old of [...transfers.values()].filter((one) => !['running', 'waiting'].includes(one.state) && !one.stopping).slice(0, -10)) transfers.delete(old.id);
     followTransfer(entry);
     return entry;
   }
@@ -1530,7 +2000,8 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
   const driveScript = () => readFileSync(DRIVE_SCRIPT, 'utf8').replaceAll('\r', '');
   // The platform's own proxies, its documented one first.
   const proxiesOf = (cluster) => [...new Set([site(cluster).proxy, ...Object.values(CLUSTERS).map((one) => one.proxy)])].join(' ');
-  const netEnv = (cluster) => `AGORA_PROXY=${q(proxiesOf(cluster))}${config.drive_opened ? ' AGORA_OPENED=1' : ''}`;
+  // ACM_HPC_B2_URL is for tests: what stands for B2's address there.
+  const netEnv = (cluster) => `AGORA_PROXY=${q(proxiesOf(cluster))}${config.drive_opened ? ' AGORA_OPENED=1' : ''}${env.ACM_HPC_B2_URL ? ` AGORA_B2_URL=${q(env.ACM_HPC_B2_URL)} AGORA_B2_ANY_ISSUER=1` : ''}`;
   const runDrive = (cluster, args, { before = ':', timeoutMs = 120_000, retry = false, bin = '', data = true } = {}) => sh(cluster, `${before}\n${netEnv(cluster)} PATH=${q(bin)}:$PATH bash -s ${args} <<'AGORA_DRIVE'\n${driveScript()}\nAGORA_DRIVE\n`, { data, timeoutMs, retry });
   const unreached = (how) => how === 'none' || how === 'intercepted';
   const noWay = (how) => (how === 'intercepted' ? LOGIN_TEXT.intercepted : LOGIN_TEXT.no_net);
@@ -1621,8 +2092,103 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
   };
   const placeRemote = ({ conf, live }, path) => (live === undefined ? placeConf(conf, path)
     : `${placeLive(conf, live)} && mkdir -p ${q(dirname(path).replaceAll('\\', '/'))} && rm -f ${q(path)} && ln -s ${q(live)} ${q(path)}`);
+  /**
+   * The key lent for a copy goes back when the copy ends: the one this run lent, and any that a service
+   * since restarted had lent for the same copy (found by what it was lent for).
+   */
+  async function backAll(lent, purpose, id) {
+    for (const key of new Set([...(lent ? [lent.id] : []), ...(b2.lentFor?.(purpose) ?? [])])) {
+      await b2.giveBack(key).catch((error) => say(`[WARN] B2: the key lent for ${id} could not be taken back: ${short(error.message, 120)}`));
+    }
+  }
+  /**
+   * What a folder holds, as one figure: the SHA-256 of the sorted list of its files with their sizes and times of change
+   * (a file written again has a new time, though its size be the same; contents are not read: that would cost hours).
+   * Written down when results are kept, and asked again when they are sent: the copy is then known
+   * to be of the files that were kept, not only of as many.
+   */
+  const MANIFEST = `M=$(set -o pipefail; find . -type f ! -name '*.agora-secret' -printf '%s %T@ %P\\n' | LC_ALL=C sort | sha256sum | cut -c1-64) && echo "MANIFEST $M"`;
+  async function manifestOf(cluster, dir) {
+    const said = await sh(cluster, `cd ${q(dir)} 2>/dev/null && ${MANIFEST}`, { data: true, retry: true, timeoutMs: 10 * 60_000 }).catch(() => ({ stdout: '' }));
+    return /MANIFEST ([0-9a-f]{64})/.exec(said.stdout)?.[1];
+  }
+  /** How many files a folder holds now (as they were counted when it was kept). */
+  async function countOf(cluster, dir) {
+    const said = await sh(cluster, `cd ${q(dir)} 2>/dev/null && echo "FILES $(find . -type f | wc -l)"`, { data: true, retry: true, timeoutMs: 10 * 60_000 }).catch(() => ({ stdout: '' }));
+    const count = /FILES (\d+)/.exec(said.stdout)?.[1];
+    return count === undefined ? undefined : Number(count);
+  }
   /** What still needs the access lent to a place. */
   const resultCopies = new Set();
+  /**
+   * A folder of the supercomputer to Backblaze B2 at `path` (as below MyDrive): straight from the
+   * data node where that reaches B2, else through the operator's server; either way with a key
+   * lent for this copy and taken back after it. Each file is then
+   * checked: its SHA-1 made on the data node against the one B2 keeps (large files, which B2 keeps
+   * without one when they come as a stream, by size). Resolves with { code, detail, through, check }.
+   */
+  async function storeTo(cluster, there, path, { id, by, on, adopt, wanted }) {
+    if (b2 === undefined || !b2.set()) throw new Refusal('B2_NOT_SET_UP', 'Backblaze B2 is not set up: the operator enters its key at the console (Settings, Cloud storage)', {}, 409);
+    const at = storePath(path);
+    let lent;
+    const started = Date.now();
+    try {
+      // The server is for what must get to Google: the bucket is reached from the data node itself.
+      const own = (await b2Reach(cluster)) ? await b2There(cluster, 'to_b2', there, at, { id, by, on, wanted }) : { unreached: true };
+      if (own.unreached) b2Served(cluster);
+      const done = own.unreached ? await uploadRelay.store({ id, place: cluster, there, to: `${b2.bucket()}/${at}`, on, adopt, wanted, lend: async () => {
+        lent = await b2.lend({ purpose: `hpc-${id}`, by, hours: 24, prefix: at, name: 'B2STORE', renew: true, owner: 'hpc' });
+        return lent.lines;
+      } }) : own;
+      if (done.goes_on) return done;
+      if (done.code !== 0) {
+        b2.noteUpload({ source: `${cluster}:${there}`, path: at, by, run: id, state: 'failed', error: short(done.detail, 200) });
+        return done;
+      }
+      const sums = await sh(cluster, sumsScript(there, { gentle: true }), { data: 'only', timeoutMs: 4 * 3600_000 });
+      const check = await b2.verify(at, parseSums(sums.stdout));
+      b2.noteUpload({ source: `${cluster}:${there}`, path: at, by, run: id, files: check.files, bytes: check.bytes, through: done.through, seconds: Math.round((Date.now() - started) / 1000), state: check.verified ? 'verified' : 'not verified' });
+      return { ...done, check };
+    } finally {
+      await backAll(lent, `hpc-${id}`, id);
+    }
+  }
+  /** The other way to the bucket, for a data node that does not reach it: the operator's server. Throws what is missing. */
+  function b2Served(cluster) {
+    if (!uploadRelay.on()) throw new Refusal('NOT_SET_UP', 'the data node does not reach B2, and the other way, the operator\'s server (Settings, SJTU), is not set up or is off: nothing goes through this computer', {}, 409);
+    if (!relayFits(cluster)) throw relayUnfit();
+  }
+  /** How a copy between the supercomputer and the bucket would go now: 'direct' or 'server'; throws what is missing. */
+  async function b2Way(cluster) {
+    if (b2 === undefined || !b2.set()) throw new Refusal('B2_NOT_SET_UP', 'Backblaze B2 is not set up: the operator enters its key at the console (Settings, Cloud storage)', {}, 409);
+    if (await b2Reach(cluster)) return 'direct';
+    b2Served(cluster);
+    return 'server';
+  }
+  /**
+   * What the bucket holds at `path`, to the folder `there` of the supercomputer: data a job
+   * there works on. Straight to the data node where that reaches B2, else through the operator's
+   * server as a stream; with a key lent for this copy that may only read that folder, taken back
+   * after it. Resolves with { code, detail, through }.
+   */
+  async function bringFrom(cluster, path, there, { id, by, on, adopt, wanted }) {
+    const way = await b2Way(cluster);
+    const at = storePath(path);
+    let lent;
+    try {
+      if (way === 'direct') {
+        const own = await b2There(cluster, 'from_b2', there, at, { id, by, on, wanted });
+        if (!own.unreached) return own;
+        b2Served(cluster);
+      }
+      return await uploadRelay.bring({ id, place: cluster, there, to: `${b2.bucket()}/${at}`, on, adopt, wanted, lend: async () => {
+        lent = await b2.lend({ purpose: `hpc-in-${id}`, by, hours: 24, prefix: at, name: 'B2STORE', readOnly: true, renew: true, owner: 'hpc' });
+        return lent.lines;
+      } });
+    } finally {
+      await backAll(lent, `hpc-in-${id}`, id);
+    }
+  }
   const lentUsers = (place) => [...transfers.values(), ...resultCopies].some((one) => one.cluster === place && one.state === 'running') || Object.keys(of(place).node_mounts ?? {}).length > 0
     || Object.values(ledger).some((job) => job.cluster === place && job.drive_lent && !job.ended_at);
   /** Mounts of a place are changed one after the other: each writes down what it did. */
@@ -1853,11 +2419,33 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     const action = String(args.action ?? 'status');
     const operator = who === 'operator';
     if (action === 'copy') {
-      if (!['to_drive', 'from_drive'].includes(args.direction)) throw new Refusal('INVALID_ARGUMENT', 'direction is to_drive or from_drive');
+      if (!['to_drive', 'from_drive', 'to_b2', 'from_b2'].includes(args.direction)) throw new Refusal('INVALID_ARGUMENT', 'direction is to_drive, from_drive, to_b2 or from_b2');
+      const down = args.direction.startsWith('from_');
       const home = await homeOf(cluster);
       const asked = String(args.path ?? '');
-      const there = asked.startsWith('/') ? asked : asked.startsWith('~/') ? `${home}/${asked.slice(2)}` : `${home}/${FOLDER}/${asked}`;
-      if (asked === '' || there.split('/').includes('..') || (args.direction === 'from_drive' && !`${there}/`.startsWith(`${home}/${operator ? '' : `${FOLDER}/`}`))) throw new Refusal('INVALID_ARGUMENT', `path is a folder there${args.direction === 'from_drive' ? ` under ${home}/${FOLDER}` : ''}`);
+      // No line breaks or control characters (a shell would read another path), and no "." steps.
+      if (/[\u0000-\u001f\u007f]/.test(asked) || Buffer.byteLength(asked) > 600) throw new Refusal('INVALID_ARGUMENT', 'path is at most 600 bytes, without line breaks or control characters');
+      const there = (asked.startsWith('/') ? asked : asked.startsWith('~/') ? `${home}/${asked.slice(2)}` : `${home}/${FOLDER}/${asked}`).replace(/\/+/g, '/').replace(/(.)\/$/, '$1');
+      if (asked === '' || there.split('/').some((part) => part === '..' || part === '.') || (down && !`${there}/`.startsWith(`${home}/${operator ? '' : `${FOLDER}/`}`))) throw new Refusal('INVALID_ARGUMENT', `path is a folder there${down ? ` under ${home}/${FOLDER}` : ''}`);
+      // A session sends no hidden folder away (.ssh, .config, what AGORA keeps for itself): the operator may.
+      if (!down && !operator && (`${there}/`.startsWith(`${home}/`) ? there.slice(home.length) : there).split('/').some((part) => part.startsWith('.'))) throw new Refusal('INVALID_ARGUMENT', 'a hidden folder (a name that begins with a dot) is not sent away by a session: the operator does that at the console');
+      if (down) {
+        // Never onto the whole of the user's folder, and never onto results that are kept here alone.
+        if (there === `${home}/${FOLDER}` || there === home) throw new Refusal('INVALID_ARGUMENT', `path is a folder of its own under ${home}/${FOLDER}, not all of it`);
+        const within = (a, b) => `${a}/`.startsWith(`${b}/`);
+        const alone = kept.find((item) => (item.state === 'kept' || String(item.state).startsWith('given up')) && typeof item.held_at === 'string' && item.held_at.startsWith(`${cluster}:`) && (within(item.held_at.slice(cluster.length + 1), there) || within(there, item.held_at.slice(cluster.length + 1))));
+        if (alone !== undefined) throw new Refusal('ONLY_COPY', `${alone.held_at} holds results that are kept there alone (${alone.id}): bring the data to another folder`, { held: alone.id }, 409);
+      }
+      if (args.direction.endsWith('_b2')) {
+        // Between the supercomputer and the bucket: from the data node itself where it reaches B2, with a key for this copy alone.
+        const way = await b2Way(cluster);
+        const bucketPath = storePath(args.b2 ?? args.drive);
+        if (bucketPath === '') throw new Refusal('INVALID_ARGUMENT', 'b2 is a folder in the bucket (as below MyDrive), never all of it');
+        if (args.yes !== true) return { preview: { cluster, action, direction: args.direction, path: there, b2: `${b2.bucket()}/${bucketPath}`, note: `${way === 'direct' ? 'goes straight between the data node and B2 (the operator\'s server is not used)' : `passes the operator's server ${uploadRelay.host()} as a stream (the data node does not reach B2)`}, with a key lent for this copy alone${down ? ' that may only read; a file that is there already with other content is not changed (the copy then ends with an error)' : '; every file is then checked by SHA-1 (by size and time where B2 keeps none), and what was kept here alone is recorded as sent'}; nothing passes the operator's computer` } };
+        const entry = startTransfer({ cluster, direction: args.direction, there, bucketPath, owner: operator ? undefined : who, by: operator ? 'operator' : who.window ?? who.label });
+        remember(`drive copy ${cluster} ${args.direction}`, entry.by);
+        return { ...entry, note: 'AGORA writes to you when it ends' };
+      }
       const drive = drivePath(args.drive);
       const relayed = args.direction === 'to_drive' && goesByRelay(cluster);
       if (relayed && !relayFits(cluster)) throw relayUnfit();
@@ -1870,11 +2458,20 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       const entry = transfers.get(String(args.id));
       if (entry === undefined || (!operator && entry.owner?.session_id !== who.session_id)) throw new Refusal('UNKNOWN_COPY', 'no such copy of yours', {}, 404);
       if (entry.state === 'running') haltTransfer(entry);
+      // Given up while it waited for Drive: what was to go stays where it is.
+      if (entry.state === 'waiting') {
+        Object.assign(entry, { state: 'stopped', ended_at: iso() });
+        saveTransfers();
+        noteHeld(entry.id, { state: 'given up: stays where it is' });
+      }
       return entry;
     }
     if (action === 'status') {
-      const copies = [...transfers.values()].filter((one) => operator || one.owner?.session_id === who.session_id).slice(-5);
-      return { ...(await driveOnNode(cluster, 'status', args, operator)), copies };
+      // Looking is a moment to try again what waits for Drive.
+      void nudge();
+      const mine = [...transfers.values()].filter((one) => operator || one.owner?.session_id === who.session_id);
+      const copies = [...mine.filter((one) => one.state === 'waiting'), ...mine.filter((one) => one.state !== 'waiting').slice(-5)];
+      return { ...(await driveOnNode(cluster, 'status', args, operator)), copies, drive_cap: capView(), held: heldView(who, operator) };
     }
     // Whether a file that is not text gets through to Drive from there, tried now.
     if (action === 'uploads') {
@@ -1984,7 +2581,13 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     const looks = await Promise.allSettled(where.map((place) => look(place, args.fresh === true ? { maxAgeMs: 0, all: true } : { maxAgeMs: 2 * 60_000 })));
     const clusters = [...new Set(where.map(clusterOf))];
     const list = jobsNow(where);
+    // Whether Drive takes uploads: looked at again when asked fresh, or when last seen long ago.
+    // Looked at beside it: the status says what was last seen, and the next one what this look saw.
+    if (args.fresh === true || !(Date.now() - Date.parse(driveCap.checked_at ?? 0) < 3600_000)) void probeCap().catch(() => undefined);
+    const keptHere = heldView(who, who.operator === true);
     return {
+      drive_cap: capView(),
+      ...(keptHere.items.length > 0 ? { held: keptHere } : {}),
       platforms: Object.fromEntries(clusters.map((cluster) => {
         const { month } = usageView(places(cluster));
         return [cluster, {
@@ -2465,8 +3068,26 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
   // ---- the round ------------------------------------------------------------------------------
 
   const warnedFor = new Set();
+  /**
+   * A key lent for a copy that is no longer under way goes back: a service stopped in the middle of a
+   * copy forgets which key it lent, and the copy is finished by the next one with a key of its own.
+   */
+  async function keysBack() {
+    if (b2 === undefined || !b2.set() || b2.lentNow === undefined) return;
+    for (const one of b2.lentNow()) {
+      const id = /^(?:hpc-direct|hpc-in|to-drive|hpc)-(.+)$/.exec(one.purpose)?.[1];
+      // Only keys lent here: a job's own key may carry a name that begins the same way (a scope named hpc-...), and is its job's to give back.
+      // One lent before keys said who lent them is known by its copy's id.
+      if (one.owner !== 'hpc' && !(one.owner === undefined && /^cp_[0-9a-f]{8}$/.test(id ?? ''))) continue;
+      if (id === undefined || Date.now() - Date.parse(one.made_at) < 3 * 60_000) continue;
+      const entry = transfers.get(id);
+      if ((entry !== undefined && (entry.state === 'running' || entry.state === 'waiting' || entry.stopping)) || [...resultCopies].some((copy) => copy.id === id)) continue;
+      await b2.giveBack(one.id).then(() => say(`[INFO] B2: the key lent for ${one.purpose} was taken back: its copy is no longer under way`), (error) => say(`[WARN] B2: the key lent for ${one.purpose} could not be taken back: ${short(error.message, 120)}`));
+    }
+  }
   async function tick() {
     if (stopped) return;
+    await keysBack().catch(() => undefined);
     for (const account of config.accounts) {
       const cert = await readCert(account);
       // The certificate runs out: said three days and one day before, and when it has.
@@ -2487,6 +3108,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       const timed = config.refresh_minutes > 0 && !costly(place);
       if ((busy || (watched && !costly(place)) || timed) && usable) await look(place, busy || watched ? {} : { maxAgeMs: config.refresh_minutes * 60_000 }).catch((error) => { if (of(place).login.state === 'ok') say(`[WARN] supercomputer ${place}: ${short(error.message, 160)}`); });
     }
+    nudge();
     // Beside the rest: an unmount waits for uploads, for minutes.
     renewing ??= renewLent().catch((error) => say(`[WARN] supercomputer, access to Drive: ${short(error.message, 160)}`)).finally(() => { renewing = undefined; });
     keeping ??= keepMounts().catch((error) => say(`[WARN] supercomputer, mounts: ${short(error.message, 160)}`)).finally(() => { keeping = undefined; });
@@ -2513,12 +3135,148 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     if (entry.state === 'running' || entry.stopping) followTransfer(entry);
   }
 
+  /**
+   * How full Google Drive is: asked from this computer (an answer of a few bytes, no file), kept
+   * for half an hour. A copy of the remote is used, so what rclone writes back stays out of the settings.
+   */
+  let driveAbout;
+  let aboutAsking;
+  function aboutDrive(fresh = false) {
+    if (!fresh && driveAbout !== undefined && Date.now() - Date.parse(driveAbout.tried_at) < 30 * 60_000) return Promise.resolve(driveAbout);
+    aboutAsking ??= (async () => {
+      const part = join(dir, `about-${randomBytes(6).toString('hex')}.conf`);
+      const tried_at = iso();
+      try {
+        // One asks at a time: a copy that an earlier service left when it was ended goes first.
+        try { for (const name of readdirSync(dir)) if (/^about-[0-9a-f]{12}\.conf$/.test(name)) rmSync(join(dir, name), { force: true }); } catch { /* next time */ }
+        const { tool, remote, found } = await driveRemote();
+        writeFileSync(part, `[${remote}]\n${found.join('\n')}\n`, { mode: 0o600 });
+        const done = await runProgram(tool.exe, ['about', `${remote}:`, '--config', part, '--json', '--retries', '1'], { env: { ...env, ...proxied() }, timeoutMs: 60_000 });
+        if (done.code !== 0) throw new Error(short(done.stderr, 200) || 'rclone could not ask Drive');
+        const said = JSON.parse(done.stdout);
+        const bytes = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
+        driveAbout = { at: tried_at, tried_at, total_bytes: bytes(said.total), used_bytes: bytes(said.used), free_bytes: bytes(said.free), trashed_bytes: bytes(said.trashed), other_bytes: bytes(said.other) };
+      } catch (error) {
+        // What was read before stays, with when; the failure is said beside it.
+        driveAbout = { ...(driveAbout?.at ? driveAbout : {}), tried_at, error: short(String(error.message), 200) };
+      } finally {
+        // A file another program holds for a moment (the netdisk) is removed by the next asking.
+        try { rmSync(part, { force: true }); } catch { /* next time */ }
+        aboutAsking = undefined;
+      }
+      return driveAbout;
+    })();
+    return aboutAsking;
+  }
+  /** For the Storage page: Drive, each account's disk here, the upload server, what is held and what is on its way. */
+  async function stores({ fresh = false } = {}) {
+    const tool = await rclone().catch(() => undefined);
+    const set_up = tool !== undefined && driveSet(tool.drive);
+    const open = kept.filter((one) => one.state !== 'sent' && one.state !== 'removed');
+    // Here alone: kept, or a sending that was given up, stopped or failed (what lies in the bucket is not here
+    // alone). On its way to Drive: waiting or being sent. The rest is a copy of what is elsewhere (held).
+    const only = (one) => !String(one.held_at ?? '').startsWith('b2:') && (one.state === 'kept' || one.state === 'failed' || one.state === 'stopped' || String(one.state).startsWith('given up'));
+    const waits = (one) => one.state === 'waiting' || one.state === 'running';
+    const total = (items) => ({ count: items.length, bytes: items.reduce((n, one) => n + Number(one.bytes ?? 0), 0), ...(items.some((one) => one.bytes === undefined) ? { size_unknown: items.filter((one) => one.bytes === undefined).length } : {}) });
+    // Asked for anew: also whether each data node reaches the bucket by itself (remembered a day).
+    if (fresh && b2?.set()) await Promise.allSettled(places().filter((place) => of(place).login.state === 'ok').map((place) => b2Reach(place)));
+    const relay = uploadRelay.view();
+    const all = [...transfers.values()];
+    const moving = all.filter((one) => ['running', 'waiting'].includes(one.state));
+    return {
+      drive: {
+        set_up,
+        ...(set_up ? { remote: tool.drive.remote ?? 'gdrive' } : {}),
+        // Asked behind the answer unless a fresh one is wanted: the page does not wait for Google.
+        about: !set_up ? null : fresh ? await aboutDrive(true) : (void aboutDrive(false), driveAbout ?? null),
+        cap: { state: driveCap.state, ...(driveCap.since ? { since: driveCap.since } : {}), ...(driveCap.checked_at ? { checked_at: driveCap.checked_at } : {}), ...(driveCap.how ? { how: short(driveCap.how, 200) } : {}), ...(driveCap.was_capped ? { was_capped: driveCap.was_capped } : {}) },
+      },
+      accounts: places().map((place) => {
+        const seen = of(place).seen;
+        const quota = seen?.quota ?? null;
+        // The account's quota where the platform sets one, else the user's own.
+        const main = quota?.group?.limit_gb ? quota.group : quota?.user ?? quota?.group;
+        const here = open.filter((one) => String(one.held_at ?? '').startsWith(`${place}:`));
+        return {
+          place, cluster: clusterOf(place), title: CLUSTERS[clusterOf(place)].title ?? clusterOf(place), label: accountOf(place)?.label || accountOf(place)?.id, home: seen?.home ?? null,
+          used_gb: main?.used_gb ?? seen?.storage_gb ?? null, limit_gb: main?.limit_gb ?? null, files: main?.files ?? null, max_files: main?.max_files ?? null, scope: main === undefined ? null : main === quota?.group ? 'account' : 'user',
+          quota, read_at: seen?.slow_at ?? seen?.at ?? null, login: loginShown(place).state,
+          kept: total(here.filter(only)), waiting: total(here.filter(waits)),
+          // One data node serves every account of a platform: what one of them found holds for all.
+          b2_way: ((reach) => (reach === undefined ? null : reach.ok ? 'direct' : 'server'))(of(place).b2_reach ?? places().filter((other) => clusterOf(other) === clusterOf(place)).map((other) => of(other).b2_reach).find((one) => one !== undefined)),
+          relay_mb_per_sec: relay?.status.hpc_probes?.[place]?.mb_per_sec ?? relay?.status.hpc_probes?.[clusterOf(place)]?.mb_per_sec ?? null,
+        };
+      }),
+      relay: relay === null ? null : { enabled: relay.enabled, mode: relay.mode, state: relay.status.state, checked_at: relay.status.checked_at, transfers: relay.transfers, chunk_mb: relay.chunk_mb, memory_mb: relay.status.shm_avail_mb, google_ok: relay.status.google_ok },
+      login_cpu: { budget: Number(env.ACM_HPC_LOGIN_CPU ?? config.login_cpu_budget ?? 60), used: Math.max(0, ...places().map((place) => loginSpent(place))) },
+      held: {
+        // What waits for Drive is counted once: a copy that waits is the same thing as its record here.
+        open: open.length, kept: total(open.filter(only)), waiting: total([...open.filter(waits), ...moving.filter((one) => one.state === 'waiting' && !open.some((item) => item.id === one.id))]),
+        items: open.slice(-40).reverse().map(({ session_id, ...one }) => ({ id: one.id, kind: one.kind, state: one.state, at: one.held_at, for_drive: one.for_drive, files: one.files, bytes: one.bytes, since: one.since, source: one.source, note: one.note })),
+      },
+      copies: {
+        running: moving.filter((one) => one.state === 'running').length, waiting: moving.filter((one) => one.state === 'waiting').length, resend_minutes: Math.round(resendMs() / 60_000),
+        items: [...moving, ...all.filter((one) => !['running', 'waiting'].includes(one.state)).slice(-8)].slice(-30).reverse().map((one) => ({
+          id: one.id, from: one.from_b2 ? 'b2' : one.cluster, direction: one.direction, there: one.there, ...(one.b2 !== undefined ? { b2: one.b2 } : { drive: one.drive }), state: one.state, started_at: one.started_at, ended_at: one.ended_at,
+          ...(one.check ? { check: one.check } : {}), ...(one.retry_at && one.state === 'waiting' ? { retry_at: one.retry_at } : {}), ...(one.progress ? { progress: short(one.progress, 120) } : {}), ...(one.error ? { error: short(one.error, 160) } : {}), ...(one.by ? { by: one.by } : {}), ...(one.through ? { through: one.through } : {}),
+        })),
+      },
+    };
+  }
+
   return {
     handle,
     console: consoleCall,
+    stores,
+    keysBack,
+    park: parkFrom,
+    /** Drive refused an upload elsewhere (a Thunder mount): what status says until it takes them again. */
+    capSeen: (how) => noteCap(true, how, true, true),
+    capView: () => capView(),
+    /** For the bucket's panel: Drive's limit, the copies on their way to Drive, and what is kept on the supercomputer. */
+    storage: () => {
+      const open = kept.filter((one) => one.state !== 'sent' && one.state !== 'removed');
+      const sum = (items) => ({ count: items.length, bytes: items.reduce((n, one) => n + Number(one.bytes ?? 0), 0) });
+      const there = open.filter((one) => one.state === 'kept');
+      const waiting = open.filter((one) => one.state === 'waiting');
+      const copies = [...transfers.values()].filter((one) => one.direction === 'to_drive' && ['running', 'waiting'].includes(one.state));
+      return {
+        drive_cap: { state: driveCap.state, ...(driveCap.since ? { since: driveCap.since } : {}), ...(driveCap.checked_at ? { checked_at: driveCap.checked_at } : {}) },
+        to_drive: copies.slice(-20).map((one) => ({ id: one.id, from: one.from_b2 ? 'b2' : one.cluster, path: one.drive, state: one.state, started_at: one.started_at, ...(one.retry_at ? { retry_at: one.retry_at } : {}), ...(one.by ? { by: one.by } : {}) })),
+        kept: { ...sum(there), items: there.slice(-8).reverse().map((one) => ({ id: one.id, at: one.held_at, for_drive: one.for_drive, files: one.files, bytes: one.bytes, since: one.since })) },
+        waiting_for_drive: sum(waiting),
+      };
+    },
+    /** For b2_call: what is on B2 to Drive as well, and what waits for Drive at a path. */
+    promote: startFromB2,
+    whereHeld: (path) => kept.filter((one) => one.state !== 'sent' && String(one.for_drive ?? '').includes(path)).slice(-10).map(({ session_id, ...one }) => one),
     // What compute_exec needs of a cluster.
     exec: {
       clusters: Object.keys(CLUSTERS),
+      capSeen: (how) => noteCap(true, how, true, true),
+      /**
+       * Results that are on B2, to Drive as well, awaited. While Drive refuses uploads the copy
+       * waits (resend names it) and is made later. undefined: there is no way from B2 to Drive here.
+       */
+      fromB2: async (path, runId, copyOwner) => {
+        if (b2 === undefined || !b2.set() || !uploadRelay.on()) return undefined;
+        const at = storePath(path);
+        const entry = { id: runId, from_b2: at, drive: at, by: 'agora' };
+        try {
+          const done = await fromB2(entry);
+          if (done.code !== 0 && (done.capped || DRIVE_CAP.test(String(done.detail)))) {
+            const queued = queueResend({ cluster: 'b2', there: `${b2.bucket()}/${at}`, drive: at, owner: copyOwner, by: 'agora', detail: done.detail, run_id: runId, from_b2: at });
+            return { ...done, resend: queued.entry.id };
+          }
+          return done;
+        } catch (error) {
+          return { code: 1, detail: error.message };
+        }
+      },
+      /** How results sent later are checked: as results of their run are. */
+      resentWith(fn) {
+        afterResend = fn;
+      },
       /** The job of a run that was handed in, for a service that stopped before it could note it. */
       handed: (runId) => Object.values(ledger).find((job) => job.run_id === runId && job.job_id !== undefined)?.job_id,
       /** For target hpc:any: the platform (and account) where the job starts now on the strongest machine. */
@@ -2745,13 +3503,46 @@ fi`,
             return { text: `${entry.name} (${entry.run_id}) has waited ${minutes} min on ${here} ${plan.queue}: no node ${move ? 'of this platform ' : 'of that queue '}has room for it now. It stays queued${move ? ' and AGORA moves it when another queue here gets room' : ' (the queue was named)'}. Do not wait for it: go on with other work${there ? `, or stop it and run it on hpc:${other} (${there.queue} has room now)` : ''}, or on Thunder or Colab if the work cannot wait.` };
           },
           stop: (entry, by) => cancel(ledger[`${cluster}:${entry.slurm_id}`] ?? { cluster, job_id: entry.slurm_id }, by),
-          toDrive: async (from, drive, runId) => {
+          ...(b2?.set() ? {
+            /** Results to Backblaze B2 first, at the path they would have below MyDrive. */
+            toB2: async (from, path, runId) => {
+              const copy = { cluster, state: 'running', id: runId };
+              resultCopies.add(copy);
+              try {
+                return await storeTo(cluster, from, path, { id: runId, by: runId });
+              } catch (error) {
+                return { code: 1, detail: error.message };
+              } finally {
+                resultCopies.delete(copy);
+              }
+            },
+          } : {}),
+          /**
+           * Results that stay on the supercomputer (what is computed here is kept here; only the
+           * important leaves): counted, and written down under held with where they would go.
+           */
+          keep: async (from, drive, runId, copyOwner) => {
+            const seen = await sh(cluster, `cd ${q(from)} 2>/dev/null && find . -type f -printf '%s\\n' | awk '{ n += 1; b += $1 } END { print "KEPT " n + 0 " " b + 0 }' && ${MANIFEST}`, { data: true, retry: true }).catch((error) => ({ stdout: '', why: short(error.message, 120) }));
+            const [, files, bytes] = /KEPT (\d+) (\d+)/.exec(seen.stdout) ?? [];
+            if (files === undefined) {
+              noteHeld(`run_${runId}`, { kind: 'results', state: 'kept', source: `results of run ${runId}`, held_at: `${cluster}:${from}`, for_drive: `MyDrive/${drive}`, by: 'agora', session_id: copyOwner?.session_id, note: 'kept on the supercomputer, not on B2 or Drive (not counted: the node did not answer); when it is important: hpc_call drive copy sends it to Drive' });
+              return { at: `${cluster}:${from}`, why: `not counted: ${seen.why ?? 'the node did not answer'}` };
+            }
+            const manifest = /MANIFEST ([0-9a-f]{64})/.exec(seen.stdout)?.[1];
+            noteHeld(`run_${runId}`, { kind: 'results', state: 'kept', source: `results of run ${runId}`, held_at: `${cluster}:${from}`, for_drive: `MyDrive/${drive}`, files: Number(files), bytes: Number(bytes), ...(manifest ? { manifest } : {}), by: 'agora', session_id: copyOwner?.session_id, note: 'kept on the supercomputer, not on B2 or Drive; when it is important: hpc_call drive copy sends it to Drive' });
+            return { at: `${cluster}:${from}`, files: Number(files), bytes: Number(bytes) };
+          },
+          toDrive: async (from, drive, runId, copyOwner) => {
             // Counted among what needs the access lent there: it may take longer than that lasts.
-            const copy = { cluster, state: 'running' };
+            const copy = { cluster, state: 'running', id: runId };
             resultCopies.add(copy);
             try {
               const done = await moveData(cluster, 'to_drive', from, drive, { id: runId });
               if (!stopped) void done.clear?.();
+              if (done.code !== 0 && (done.capped || DRIVE_CAP.test(String(done.detail)))) {
+                const { entry } = queueResend({ cluster, there: from, drive, owner: copyOwner, by: 'agora', detail: done.detail, run_id: runId });
+                return { ...done, resend: entry.id };
+              }
               return done;
             } catch (error) {
               return { code: 1, detail: error.message };

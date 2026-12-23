@@ -11,13 +11,14 @@
 // Secrets never leave this module: no answer, error or log line carries the token, the client
 // secret or the contents of rclone.conf. The console sees states, names and counts only.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { connect as tlsConnect } from 'node:tls';
 import { proxyFor } from './wake.mjs';
+import { writeSaved } from './durable.mjs';
 
 export const THUNDER_API = 'https://api.thundercompute.com:8443/v1';
 const GOOGLE = 'https://oauth2.googleapis.com/token';
@@ -170,9 +171,7 @@ export function classifyDrive(text) {
 }
 
 function atomicWrite(path, text) {
-  const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, text, { mode: 0o600 });
-  renameSync(temporary, path);
+  writeSaved(path, text, { mode: 0o600 });
 }
 
 function readText(path) {

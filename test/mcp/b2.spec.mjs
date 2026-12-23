@@ -1,6 +1,7 @@
 // Backblaze B2: the key goes in once, is checked, and never comes out; machines get keys of
 // their own that may not delete, and those go again. B2's API is a stand-in here.
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -186,6 +187,13 @@ test('what a machine lists is compared with the bucket: every file, its size, it
   assert.deepEqual(judgeReceipt(JSON.stringify({ files: [{ path: 'a.txt', sha256: 'x' }, { path: './sub/b c.bin' }] }), items), { ok: true, text: 'ok (2 of 2 files it names are in the bucket)' });
   assert.deepEqual(judgeReceipt(JSON.stringify({ outputs: { 'a.txt': 'x', 'gone.nc': 'y' } }), items), { ok: false, text: 'bad (1 of 2 files it names are in the bucket)' });
   assert.deepEqual(judgeReceipt('{', items), { ok: false, text: 'unreadable' });
+  // A file the receipt names that is empty: there when it is empty where it was made, and not when only the bucket's is.
+  const withEmpty = [{ path: 'a.csv', size: 3 }, { path: 'time.txt', size: 0 }];
+  const named = JSON.stringify({ files: { 'a.csv': 'c'.repeat(64), 'time.txt': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' } });
+  assert.deepEqual(judgeReceipt(named, withEmpty, new Map([['a.csv', { size: 3 }], ['time.txt', { size: 0 }]])), { ok: true, text: 'ok (2 of 2 files it names are in the bucket)' });
+  assert.deepEqual(judgeReceipt(named, withEmpty, new Map([['a.csv', { sha1: 'x' }], ['time.txt', { sha1: 'da39a3ee5e6b4b0d3255bfef95601890afd80709' }]])).ok, true);
+  assert.deepEqual(judgeReceipt(named, withEmpty, new Map([['a.csv', { size: 3 }], ['time.txt', { size: 9 }]])), { ok: false, text: 'bad (1 of 2 files it names are in the bucket)' });
+  assert.deepEqual(judgeReceipt(named, withEmpty).ok, false);
   assert.equal(judgeReceipt('{"files": []}', items).ok, false);
   // One that names no files (a status, some figures) has nothing to compare: its keys are no file names.
   const none = { ok: true, text: 'names no files (nothing of it to compare)' };
@@ -359,5 +367,76 @@ test('the figures: how the bucket grew, what went in by day, platform and sessio
   } finally {
     b2.stop();
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('a busy bucket is asked again: for a key, and for a receipt that did not come; one that never comes is said to be unread', async () => {
+  const dataDir = fresh();
+  const bucket = mkdtempSync(join(tmpdir(), 'acm-b2-bucket-'));
+  // A stand-in for rclone that lists a folder with SHA-1 and gives a file, but fails or gives nothing while "drop" says so.
+  const stand = join(dataDir, 'rclone-stand.cjs');
+  writeFileSync(stand, `const fs = require('fs'); const path = require('path'); const crypto = require('crypto');
+const verb = path.basename(process.argv[1]); const at = process.argv[2];
+const dir = path.join(process.env.STAND_BUCKET, at.replace(/^AGORAB2:[^/]*\\/?/, ''));
+const all = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? all(path.join(d, e.name)) : [path.join(d, e.name)]));
+if (verb === 'lsjson') { console.log(JSON.stringify(all(dir).map((one) => ({ Path: path.relative(dir, one).replaceAll(path.sep, '/'), IsDir: false, Size: fs.statSync(one).size, ModTime: fs.statSync(one).mtime.toISOString(), Hashes: { sha1: crypto.createHash('sha1').update(fs.readFileSync(one)).digest('hex') } })))); process.exit(0); }
+if (verb === 'cat') {
+  const drop = path.join(process.env.STAND_BUCKET, '..', 'drop-' + path.basename(process.env.STAND_BUCKET));
+  const [left, how] = fs.existsSync(drop) ? fs.readFileSync(drop, 'utf8').split(' ') : ['0', ''];
+  if (Number(left) > 0) { fs.writeFileSync(drop, (Number(left) - 1) + ' ' + how); if (how === 'fail') { console.error('429 too many requests'); process.exit(5); } if (how === 'part') process.stdout.write('{"files": {"r.t'); process.exit(0); }
+  process.stdout.write(fs.readFileSync(dir)); process.exit(0);
+}
+process.exit(9);
+`);
+  const fake = fakeB2();
+  let refuse = 0;
+  const call = async (url, options) => {
+    if (url.endsWith('/b2_create_key') && refuse > 0) {
+      refuse -= 1;
+      return { status: 429, text: JSON.stringify({ code: 'too_many_requests', message: 'Your account has made too many requests; try again later.' }) };
+    }
+    return fake.call(url, options);
+  };
+  const b2 = startB2({ dataDir, env: { ...env, ACM_B2_BUSY_WAIT_MS: '2', STAND_BUCKET: bucket, NODE_OPTIONS: `--require ${stand.replaceAll('\\', '/')}` }, call, rcloneExe: async () => process.execPath });
+  const drop = (text) => writeFileSync(join(bucket, '..', `drop-${basename(bucket)}`), text);
+  try {
+    await b2.save({ key_id: KEY_ID, key: KEY, bucket: 'labdata' });
+    // Refused three times for being busy, the key is made at the fourth asking; refused every time, it fails with B2's words.
+    refuse = 3;
+    const lent = await b2.lend({ purpose: 'hpc-run busy', by: 'tester', hours: 2, prefix: 'WORK/runs/a', name: 'B2STORE' });
+    assert.match(lent.id, /^lent\d+$/);
+    assert.equal(refuse, 0);
+    refuse = 99;
+    await assert.rejects(b2.lend({ purpose: 'hpc-run busy 2', by: 'tester', hours: 2, prefix: 'WORK/runs/a', name: 'B2STORE' }), /b2_create_key: 429 Your account has made too many requests/);
+    assert.equal(refuse, 94, 'asked five times, then given up');
+    refuse = 0;
+
+    const sha1 = (text) => createHash('sha1').update(text).digest('hex');
+    const receipt = JSON.stringify({ files: { 'r.txt': 'a'.repeat(64) } });
+    mkdirSync(join(bucket, 'WORK', 'runs', 'a'), { recursive: true });
+    writeFileSync(join(bucket, 'WORK', 'runs', 'a', 'r.txt'), 'r\n');
+    writeFileSync(join(bucket, 'WORK', 'runs', 'a', 'RECEIPT.json'), receipt);
+    const made = new Map([['r.txt', { size: 2, sha1: sha1('r\n') }], ['RECEIPT.json', { size: receipt.length, sha1: sha1(receipt) }]]);
+    // The read fails twice, or gives a part and then nothing: read again, and the receipt holds.
+    for (const how of ['2 fail', '2 part', '1 empty']) {
+      drop(how);
+      const seen = await b2.verify('WORK/runs/a', made);
+      assert.deepEqual([seen.verified, seen.receipt], [true, 'ok (1 of 1 files it names are in the bucket)'], `${how}: ${JSON.stringify(seen)}`);
+    }
+    // It never comes: not verified, and said as what it is, a receipt that was not read. Its files are in the bucket as made.
+    for (const [how, said] of [['9 fail', 'is there and could not be read'], ['9 empty', 'is there and came empty when read'], ['9 part', 'is there and is no JSON as it was read (15 bytes)']]) {
+      drop(how);
+      const seen = await b2.verify('WORK/runs/a', made);
+      assert.deepEqual([seen.verified, seen.receipt, seen.why, seen.by_sha1], [false, said, `the receipt of the run does not hold: ${said}`, 2], JSON.stringify(seen));
+    }
+    // A receipt that is read and is no JSON is still told apart from one that names files that are not there.
+    drop('0 x');
+    writeFileSync(join(bucket, 'WORK', 'runs', 'a', 'RECEIPT.json'), '{"files": {"gone.txt": "' + 'b'.repeat(64) + '"}}');
+    const wrong = await b2.verify('WORK/runs/a', new Map([['r.txt', made.get('r.txt')], ['RECEIPT.json', { size: 85, sha1: sha1('{"files": {"gone.txt": "' + 'b'.repeat(64) + '"}}') }]]));
+    assert.deepEqual([wrong.verified, wrong.receipt], [false, 'bad (0 of 1 files it names are in the bucket)']);
+  } finally {
+    b2.stop?.();
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(bucket, { recursive: true, force: true });
   }
 });

@@ -11,12 +11,13 @@
 // B2 tells no totals: what is in the bucket is counted here, by listing it now and then.
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { passwordKeeper } from './hpc-secrets.mjs';
 import { httpCall } from './thunder-setup.mjs';
 import { proxyFor } from './wake.mjs';
+import { readSaved, writeSaved } from './durable.mjs';
 
 const API = 'https://api.backblazeb2.com';
 // What a lent key may do: no deleting, no keys, no bucket settings.
@@ -40,13 +41,7 @@ export class B2Error extends Error {
   }
 }
 
-const read = (file, fallback) => {
-  try {
-    return JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
-    return fallback;
-  }
-};
+const read = readSaved;
 const iso = () => new Date().toISOString();
 const short = (text, n) => {
   const one = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -153,9 +148,11 @@ export const RECEIPT_NAMES_NONE = 'names no files (nothing of it to compare)';
 /**
  * A RECEIPT.json among the results names the files the run says it made: each must be in the
  * bucket. B2 keeps SHA-1, so the sha256 a receipt gives is not what is compared; the files
- * themselves are, by judgeSums. Gives { ok, text }.
+ * themselves are, by judgeSums. An empty file counts when it is empty where it was made (`made`, as
+ * parseSums gives it): a run may well name a log that stayed empty. Gives { ok, text }.
  */
-export function judgeReceipt(text, items) {
+const EMPTY_SHA1 = 'da39a3ee5e6b4b0d3255bfef95601890afd80709';
+export function judgeReceipt(text, items, made = undefined) {
   let pairs;
   try {
     pairs = receiptFiles(JSON.parse(text))?.map(([path]) => path);
@@ -163,8 +160,13 @@ export function judgeReceipt(text, items) {
     return { ok: false, text: 'unreadable' };
   }
   if (pairs === undefined) return { ok: true, text: RECEIPT_NAMES_NONE };
-  const there = new Set(items.filter((one) => !one.dir && Number(one.size) > 0).map((one) => one.path));
-  const good = pairs.filter((rel) => typeof rel === 'string' && there.has(rel.replaceAll('\\', '/').replace(/^\.\//, ''))).length;
+  const sizes = new Map(items.filter((one) => !one.dir).map((one) => [one.path, Number(one.size)]));
+  const madeEmpty = (rel) => made?.get(rel) !== undefined && (made.get(rel).size === 0 || made.get(rel).sha1 === EMPTY_SHA1);
+  const good = pairs.filter((rel) => {
+    if (typeof rel !== 'string') return false;
+    const at = rel.replaceAll('\\', '/').replace(/^\.\//, '');
+    return sizes.get(at) > 0 || (sizes.get(at) === 0 && madeEmpty(at));
+  }).length;
   const ok = pairs.length > 0 && good === pairs.length;
   return { ok, text: `${ok ? 'ok' : 'bad'} (${good} of ${pairs.length} files it names are in the bucket)` };
 }
@@ -245,8 +247,7 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
   const secrets = passwordKeeper({ dir, env, name: 'key.json' });
   const files = { config: join(dir, 'config.json'), keys: join(dir, 'lent-keys.json'), usage: join(dir, 'usage.json'), log: join(dir, 'uploads.json'), history: join(dir, 'history.json'), removed: join(dir, 'removed.json') };
   const write = (file, value) => {
-    writeFileSync(`${file}.part`, JSON.stringify(value, null, 1), { mode: 0o600 });
-    renameSync(`${file}.part`, file);
+    writeSaved(file, JSON.stringify(value, null, 1), { mode: 0o600, earlier: true });
   };
   let config = read(files.config, {});
   const lent = read(files.keys, []);
@@ -290,13 +291,30 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
     session = { at: Date.now(), token: json.authorizationToken, account: json.accountId, api: storage.apiUrl, s3: storage.s3ApiUrl, allowed: storage.allowed ?? {}, expires: json.applicationKeyExpirationTimestamp ?? null };
     return session;
   }
+  // With many copies ending together B2 answers 429 or 503 for a moment ("too many requests; try again later"):
+  // asked again, later each time, before anything is called failed. ACM_B2_BUSY_WAIT_MS shortens the waits in tests.
+  const busyBase = Number(env.ACM_B2_BUSY_WAIT_MS) > 0 ? Number(env.ACM_B2_BUSY_WAIT_MS) : 1500;
+  const BUSY_WAITS = [1, 2.5, 6, 12].map((times) => times * busyBase);
+  const pause = (ms) => new Promise((done) => setTimeout(done, ms * (0.75 + Math.random() / 2)));
   async function b2(name, body) {
-    for (let attempt = 0; ; attempt += 1) {
-      const one = await signIn(attempt > 0);
+    let signedAgain = false;
+    let busy = 0;
+    for (let force = false; ;) {
+      const one = await signIn(force);
+      force = false;
       const { status, json } = await http(`${one.api}/b2api/v4/${name}`, { headers: { authorization: one.token }, body: { accountId: one.account, ...body } });
       if (status === 200) return json;
       // The day's token ran out: signed in again once.
-      if (status === 401 && /expired|bad_auth_token/.test(json.code ?? '') && attempt === 0) continue;
+      if (status === 401 && /expired|bad_auth_token/.test(json.code ?? '') && !signedAgain) {
+        signedAgain = true;
+        force = true;
+        continue;
+      }
+      if ([408, 429, 500, 503].includes(status) && busy < BUSY_WAITS.length && !stopped) {
+        await pause(BUSY_WAITS[busy]);
+        busy += 1;
+        continue;
+      }
       throw new B2Error(status === 401 || status === 403 ? 'B2_REFUSED' : 'B2_FAILED', `B2 ${name}: ${status} ${short(json.message ?? json.code ?? '', 200)}`, status === 401 || status === 403 ? 409 : 502);
     }
   }
@@ -489,7 +507,20 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
     }
     const check = judgeSums(on, made, listed.items);
     if (listed.items.some((one) => one.path === 'RECEIPT.json')) {
-      const receipt = await readText(`${at}/RECEIPT.json`).then((text) => judgeReceipt(text, listed.items), () => ({ ok: false, text: 'is there and could not be read' }));
+      // Read up to three times: a bucket that is busy refuses a read for a moment or gives a part of it, and a receipt
+      // that did not come is not a receipt that does not hold. What never came is said so, with what did come.
+      let receipt;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (attempt > 0) await pause(BUSY_WAITS[attempt]);
+        receipt = await readText(`${at}/RECEIPT.json`).then(
+          (text) => {
+            const said = judgeReceipt(text, listed.items, made);
+            return said.text === 'unreadable' ? { ok: false, unread: true, text: text.trim() === '' ? 'is there and came empty when read' : `is there and is no JSON as it was read (${Buffer.byteLength(text)} bytes)` } : said;
+          },
+          () => ({ ok: false, unread: true, text: 'is there and could not be read' }),
+        );
+        if (!receipt.unread) break;
+      }
       check.receipt = receipt.text;
       if (!receipt.ok && check.verified) Object.assign(check, { verified: false, why: `the receipt of the run does not hold: ${receipt.text}` });
     }

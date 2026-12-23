@@ -6,8 +6,8 @@ import { useState } from 'react';
 import type { B2State, ColabAccount, ColabJob, ColabRuntime, ColabState, HpcState, ThunderState } from './api';
 import { ConfirmDialog, useConsole } from './App';
 import { b2SizeText } from './B2';
-import { useCached } from './cached';
-import { CloudFolds, CloudMachine, CloudMachineList, CloudMeter, CloudMix, CloudProvider, CloudSpark, CloudTile, CloudTime, type CloudFold } from './CloudParts';
+import { isOld, useCached } from './cached';
+import { CloudFolds, CloudMachine, CloudMachineList, CloudMeter, CloudMix, CloudProvider, CloudSpark, CloudTile, CloudTime, ReadAt, type CloudFold } from './CloudParts';
 import { ActionButton, Icon, Pill, formatTime } from './format';
 import { HpcBlock } from './Hpc';
 import { useI18n } from './i18n';
@@ -275,6 +275,7 @@ export function CloudView() {
   };
   // The oldest of the readings: the page is no newer than that.
   const ats = [colab.at, thunder.at, hpc.at, b2.at].filter((at): at is number => at !== null);
+  const old = isOld(ats.length === 0 ? null : Math.min(...ats));
   const updated = ats.length === 0 ? null : new Date(Math.min(...ats)).toLocaleTimeString(t.dateLocale, { hour: '2-digit', minute: '2-digit', hour12: false });
   const colabState = colab.value?.colab ?? null;
   const thunderState = thunder.value;
@@ -298,16 +299,22 @@ export function CloudView() {
             <p>{summary.length > 0 ? summary.join(' \u00b7 ') : t.cloud.subtitle}</p>
           </div>
           <div className="cloud-head-tools">
-            {updated !== null && <span className={failed ? 'cloud-stale' : undefined} title={failed ? t.cloud.refreshFailed : undefined}>{t.cloud.updated(updated)}</span>}
+            {updated !== null && <span className={failed || old ? 'cloud-stale' : undefined} title={failed ? t.cloud.refreshFailed : undefined}>{old ? t.cloud.updatedOld(updated) : t.cloud.updated(updated)}</span>}
             <button type="button" className="btn btn-sm cloud-refresh" disabled={loading} onClick={() => void refreshAll()}>
               <span className={`cloud-refresh-icon ${loading ? 'is-spinning' : ''}`}><Icon name="restart" size={14} /></span>
               {t.cloud.refresh}
             </button>
           </div>
         </header>
-        {(['pi', 'siyuan'] as const).map((name) => <HpcBlock key={name} name={name} state={hpcState} failed={hpc.failed} onState={hpc.put} onRefresh={async () => { await hpcRefresh(); }} />)}
-        <ColabBlock read={colab.value} failed={colab.failed} onRefresh={async () => { await colabRefresh(); }} />
-        <ThunderBlock state={thunderState} failed={thunder.failed} onRefresh={async () => { await thunderRefresh(); }} />
+        <ReadAt.Provider value={hpc.at}>
+          {(['pi', 'siyuan'] as const).map((name) => <HpcBlock key={name} name={name} state={hpcState} failed={hpc.failed} onState={hpc.put} onRefresh={async () => { await hpcRefresh(); }} />)}
+        </ReadAt.Provider>
+        <ReadAt.Provider value={colab.at}>
+          <ColabBlock read={colab.value} failed={colab.failed} onRefresh={async () => { await colabRefresh(); }} />
+        </ReadAt.Provider>
+        <ReadAt.Provider value={thunder.at}>
+          <ThunderBlock state={thunderState} failed={thunder.failed} onRefresh={async () => { await thunderRefresh(); }} />
+        </ReadAt.Provider>
       </div>
     </main>
   );

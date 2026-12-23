@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import type { B2State, StorageAccount, StorageState } from './api';
 import { useConsole } from './App';
 import { B2Block, b2Size, b2SizeText } from './B2';
-import { useCached } from './cached';
+import { isOld, useCached } from './cached';
 import { CloudFolds, CloudMeter, CloudProvider, CloudTile, type CloudFold } from './CloudParts';
 import { Icon, Pill, formatFullTime, formatTime } from './format';
 import { useI18n, type Messages } from './i18n';
@@ -476,6 +476,7 @@ export function StorageView() {
     if (results.some((result) => result.status === 'rejected')) notify('danger', t.cloud.refreshFailed);
   };
   const ats = [b2.at, stores.at].filter((at): at is number => at !== null);
+  const old = isOld(ats.length === 0 ? null : Math.min(...ats));
   const updated = ats.length === 0 ? null : new Date(Math.min(...ats)).toLocaleTimeString(t.dateLocale, { hour: '2-digit', minute: '2-digit', hour12: false });
   const summary = [
     b2.value?.usage ? t.b2.summary(b2SizeText(b2.value.usage.total.bytes)) : null,
@@ -493,7 +494,7 @@ export function StorageView() {
             <p>{summary.length > 0 ? summary.join(' \u00b7 ') : s.subtitle}</p>
           </div>
           <div className="cloud-head-tools">
-            {updated !== null && <span className={failed ? 'cloud-stale' : undefined} title={failed ? t.cloud.refreshFailed : undefined}>{t.cloud.updated(updated)}</span>}
+            {updated !== null && <span className={failed || old ? 'cloud-stale' : undefined} title={failed ? t.cloud.refreshFailed : undefined}>{old ? t.cloud.updatedOld(updated) : t.cloud.updated(updated)}</span>}
             <button type="button" className="btn btn-sm cloud-refresh" disabled={loading} onClick={() => void refreshAll()}>
               <span className={`cloud-refresh-icon ${loading ? 'is-spinning' : ''}`}><Icon name="restart" size={14} /></span>
               {t.cloud.refresh}

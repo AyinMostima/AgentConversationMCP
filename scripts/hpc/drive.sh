@@ -79,12 +79,23 @@ b2answers() {
   SAID=$(curl -sv -o /dev/null --max-time 10 "$B2_URL" 2>&1) || return 1
   [ -n "${AGORA_B2_ANY_ISSUER:-}" ] || grep -qiE "issuer:.*(Let's Encrypt|ISRG|DigiCert|Sectigo|GlobalSign|Amazon|Google Trust|GoDaddy|Entrust)" <<< "$SAID"
 }
+# A proxy may let curl through and leave rclone waiting for ever: the one that copies is asked itself, three
+# times, for such a proxy lets it through now and then.
+rcloneanswers() {
+  local SAID E I
+  case "$B2_URL" in https://*) ;; *) return 0 ;; esac
+  command -v rclone >/dev/null 2>&1 || return 0
+  for I in 1 2 3; do
+    SAID=$(RCLONE_CONFIG=/dev/null timeout 15 rclone lsf :http: --http-url "${B2_URL%/b2api/*}/" --retries 1 --low-level-retries 1 --contimeout 8s --timeout 8s 2>&1); E=$?
+    if [ "$E" -eq 124 ] || grep -qiE "EOF|time-?out|refused|reset|no such host|deadline|unreachable" <<< "$SAID"; then return 1; fi
+  done
+}
 b2net() {
   local P
-  if b2answers; then if [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ]; then echo B2_NET=PROXY; else echo B2_NET=DIRECT; fi; return 0; fi
+  if b2answers && rcloneanswers; then if [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ]; then echo B2_NET=PROXY; else echo B2_NET=DIRECT; fi; return 0; fi
   for P in ${AGORA_PROXY:-}; do
     export http_proxy="$P" https_proxy="$P" HTTP_PROXY="$P" HTTPS_PROXY="$P" no_proxy=localhost,127.0.0.1
-    if b2answers; then echo B2_NET=PROXY; return 0; fi
+    if b2answers && rcloneanswers; then echo B2_NET=PROXY; return 0; fi
   done
   echo B2_NET=NONE; return 1
 }
@@ -93,8 +104,22 @@ goes_on() {
   setsid bash -c '
     rclone copy "$FROM" "$TO" --config "$CONF" --exclude "*.agora-secret" $FLAGS --retries 5 --low-level-retries 20 --stats 15s --stats-one-line \
       --stats-log-level NOTICE </dev/null >"$WORK/copy.log" 2>&1 & P=$!
+    # One that neither read nor wrote 4 MB in 20 minutes is ended, not left waiting (a large file being hashed reads).
+    # Where the system does not count that, what its log says it copied stands for it.
+    N=0; LONG="${AGORA_SILENT:-1200}"; BEFORE=0; SAID=none
     while kill -0 "$P" 2>/dev/null; do
       touch "$WORK/beat"
+      N=$((N + 2))
+      if [ "$N" -ge "$LONG" ]; then
+        N=0; NOW=; while read -r K V; do case "$K" in rchar:|wchar:) NOW=$((${NOW:-0} + V)) ;; esac; done 2>/dev/null < "/proc/$P/io"
+        TOLD=$(grep -ao "NOTICE: *[0-9.]* [A-Za-z]*" "$WORK/copy.log" | tail -n 1); STILL=
+        if [ -n "$NOW" ]; then [ $((NOW - BEFORE)) -ge 4000000 ] || STILL=1; elif [ "$TOLD" = "$SAID" ] || [ -z "${TOLD##*: *0 B}" ]; then STILL=1; fi
+        if [ -n "$STILL" ]; then
+          echo "$(date "+%Y/%m/%d %H:%M:%S") ERROR : no answer from the storage for $((LONG / 60)) minutes: the copy stood still" >> "$WORK/copy.log"
+          kill "$P" 2>/dev/null
+        fi
+        BEFORE="${NOW:-0}"; SAID="$TOLD"
+      fi
       [ -e "$WORK/stop" ] && kill "$P" 2>/dev/null
       sleep 2
     done

@@ -182,6 +182,7 @@ test('what Slurm prints is read, and a job is completed to what its queue gives'
   assert.deepEqual(choices('pi', { gpus: 2 }), [['a800', 2], ['a100', 2]]);
   assert.deepEqual(choices('pi', { gpus: 8 }), [], 'no other node has eight cards');
   assert.deepEqual(choices('pi', { cpus: 40 }), [['192c6t', 192], ['huge', 80], ['64c512g', 64]], 'a whole node is a whole node elsewhere');
+  assert.deepEqual(choicesFor(planJob('siyuan', { gpus: 1 })).map((one) => one.cluster), ['pi', 'siyuan'], 'pi comes first, then the stronger cards of siyuan');
   assert.deepEqual(choices('siyuan', { gpus: 1 }, { siyuan: { a800: { up: false } } }), [['dgx2', 1]]);
   // Every ready-made size is one its queue takes, and gives way to what is asked.
   for (const cluster of Object.keys(CLUSTERS)) for (const preset of Object.keys(PRESETS[cluster])) planJob(cluster, { preset });
@@ -971,13 +972,31 @@ test('several jobs in one call: on other queues and the other platform, previewe
   const odd = ok(await run('job', { command: 'true', hours: 1, jobs: [{ name: 'x' }, { name: 'x' }, { name: 'y', results: 'runs/same' }, { name: 'z', results: 'runs/same/' }, { name: 'w', scope: { id: 'core' } }, 'text', { name: 'fine' }] })).preview;
   assert.deepEqual(odd.jobs.map((one) => [one.name, one.error?.code ?? one.plan?.queue]), [['x', 'INVALID_ARGUMENT'], ['x', 'INVALID_ARGUMENT'], ['y', 'INVALID_ARGUMENT'], ['z', 'INVALID_ARGUMENT'], ['w', 'INVALID_ARGUMENT'], ['#6', 'INVALID_ARGUMENT'], ['fine', 'cpu']], JSON.stringify(odd));
   assert.equal((await run('job', { command: 'true', jobs: { name: 'x' } })).error?.code, 'INVALID_ARGUMENT', 'jobs that is no list is refused, not taken for one job');
-  // hpc:any: the platform too, where the job starts now on the most cores; said in the preview.
+  // hpc:any: the platform too: pi first where it has room now, though a node of siyuan is free; said in the preview.
   const anyWhere = ok(await run('job', { command: 'true', name: 'any-1', hours: 1 }, 'hpc:any')).preview;
-  assert.deepEqual([anyWhere.target.split('@')[0], anyWhere.plan.queue, anyWhere.plan.cpus, anyWhere.starts], ['hpc:siyuan', '64c512g', 64, 'now: room on 1 node'], JSON.stringify(anyWhere));
-  assert.match(anyWhere.chosen, /^hpc:siyuan@tester: .*~\/agora of the other platform/);
+  assert.deepEqual([anyWhere.target.split('@')[0], anyWhere.plan.queue, anyWhere.plan.cpus, anyWhere.starts], ['hpc:pi', 'cpu', 40, 'now: room on 1 node'], JSON.stringify(anyWhere));
+  assert.match(anyWhere.chosen, /^hpc:pi@tester: .*~\/agora of the other platform/);
   assert.equal(ok(await run('job', { command: 'true', name: 'any-2', queue: 'huge', cpus: 8, hours: 1 }, 'hpc:any')).preview.target.split('@')[0], 'hpc:pi', 'a queue named says the platform');
   const anyMany = ok(await run('job', { command: 'true', name: 'any-many', hours: 1, jobs: [{ target: 'hpc:any' }, { target: 'hpc:any', gpus: 1 }] })).preview.jobs;
-  assert.deepEqual(anyMany.map((one) => one.target?.split('@')[0] ?? one.error?.code), ['hpc:siyuan', 'hpc:pi'], JSON.stringify(anyMany));
+  assert.deepEqual(anyMany.map((one) => one.target?.split('@')[0] ?? one.error?.code), ['hpc:pi', 'hpc:pi'], JSON.stringify(anyMany));
+  // Of several, those pi has no room for go to siyuan, and what neither has room for waits on pi.
+  const spread = ok(await run('job', { command: 'true', name: 'any-spread', hours: 1, jobs: [{}, {}, {}] }, 'hpc:any')).preview.jobs;
+  assert.deepEqual(spread.map((one) => one.target?.split('@')[0]).sort(), ['hpc:pi', 'hpc:pi', 'hpc:siyuan'], JSON.stringify(spread));
+  // Neither has room: pi, unless it is hours away there and siyuan starts it sooner.
+  const chinaTime = (hours) => new Date(Date.now() + (hours + 8) * 3600_000).toISOString().slice(0, 19);
+  const startsAt = (pi, siyuan) => wsl(`printf '%s\\n' ${['cpu', 'huge', '192c6t'].map((one) => `'${one} ${chinaTime(pi)}'`).join(' ')} '64c512g ${chinaTime(siyuan)}' > ${root}/starts`);
+  const fourth = async () => ok(await run('job', { command: 'true', name: 'any-full', hours: 1, jobs: [{}, {}, {}, {}] }, 'hpc:any')).preview.jobs.map((one) => one.target?.split('@')[0] ?? one.error?.code).filter((one) => one === 'hpc:siyuan').length;
+  startsAt(72, 5);
+  assert.equal(await fourth(), 3, 'one has room on pi, one on siyuan; the other two: days on pi, hours on siyuan, so siyuan');
+  startsAt(1, 0.1);
+  assert.equal(await fourth(), 1, 'an hour on pi is no reason to leave it');
+  startsAt(5, 72);
+  assert.equal(await fourth(), 1, 'siyuan is later still');
+  wsl(`rm -f ${root}/starts`);
+  // Siyuan by name while pi has room: said.
+  const named = ok(await run('job', { command: 'true', name: 'any-named', hours: 1 }, 'hpc:siyuan')).preview;
+  assert.match(JSON.stringify(named), /pi comes first and has room for this now \(huge\)/);
+  assert.doesNotMatch(JSON.stringify(anyWhere), /has room for this now/);
   assert.equal((await run('exec', { command: 'true' }, 'hpc:any')).error?.code, 'INVALID_ARGUMENT', 'hpc:any is for jobs');
 });
 
@@ -1421,7 +1440,7 @@ test('a script that did not arrive whole does not run, and a password that could
   assert.deepEqual([stuck('"tries":4\n"tries":3\n'), stuck('"tries":4\n"tries":1\n'), stuck('"tries":4\n"uploading":true\n'), stuck('')], ['2', '0', '0', '0']);
 });
 
-test('a refused login is not tried again until the operator checks', { skip }, async () => {
+test('a refused login is not tried again until the operator checks; a key is, after a while, and refused twice the user hears of it', { skip }, async () => {
   await exec.stop();
   await hpc.stop();
   start();
@@ -1431,8 +1450,23 @@ test('a refused login is not tried again until the operator checks', { skip }, a
   for (let n = 0; n < 2; n += 1) assert.equal((await call('files', { action: 'list' })).error.code, 'LOGIN_HELD');
   assert.equal((await run('exec', { command: 'true', yes: true })).error.code, 'LOGIN_HELD');
   assert.equal(logins(), earlier + 1);
-  assert.equal(notices.length, 1);
-  rmSync(join(base, 'refuse'));
+  assert.equal(notices.length, 0);
+  env.ACM_HPC_KEY_WAIT_SEC = '1';
+  try {
+    await new Promise((on) => setTimeout(on, 1100));
+    assert.equal((await call('files', { action: 'list' })).error.code, 'LOGIN_HELD');
+    assert.deepEqual([logins(), notices.length], [earlier + 2, 1]);
+    // The second wait is longer; then it is let in, with no check.
+    await new Promise((on) => setTimeout(on, 1100));
+    assert.equal((await call('files', { action: 'list' })).error.code, 'LOGIN_HELD');
+    assert.equal(logins(), earlier + 2);
+    rmSync(join(base, 'refuse'));
+    await new Promise((on) => setTimeout(on, 1100));
+    ok(await call('files', { action: 'list' }));
+  } finally {
+    delete env.ACM_HPC_KEY_WAIT_SEC;
+    rmSync(join(base, 'refuse'), { force: true });
+  }
   ok(await ui('POST', '/check', { place: 'pi@tester' }));
   ok(await call('files', { action: 'list' }));
   allowed = false;

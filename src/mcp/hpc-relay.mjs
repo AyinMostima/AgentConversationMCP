@@ -38,12 +38,27 @@ const refusedThere = (text) => /unable to authenticate|handshake failed|no suppo
 // owner allows it in the Jiaowoban app or by mail, and lets it run out when nobody does.
 const lateThere = (text) => /handshake failed[^\n]*(i\/o timeout|deadline exceeded|connection timed out|connection reset|EOF)/i.test(text);
 const bare = (text) => String(text ?? '').replace(/^\d{4}\/\d\d\/\d\d \d\d:\d\d:\d\d (ERROR|CRITICAL|NOTICE)\s*:\s*/, '').replace(/^Failed to create file system for "[^"]*": (NewFs: )?/, '');
+/** Said when the platform did not let the upload server in: it lets it in again by itself, mostly within minutes. */
+export const NOT_LET_IN = /ssh: unable to authenticate|refused the login that came from the upload server/i;
 const refusalOf = (text, stamp) => (refusedThere(text) ? { refused: stamp, why: lateThere(text) ? 'late' : 'refused' } : {});
 /** What became of the login with a password; undefined when it did not fail. */
 const loginOf = (stdout, stamp) => {
   const [, secs, said] = /^HPC_LOGIN=FAIL (\d+) (.*)$/m.exec(stdout) ?? [];
   return secs === undefined ? undefined : { ok: false, detail: `${short(said, 400)} (${secs} s)`, refused: stamp, why: Number(secs) >= 60 && /timed out|Connection (closed|reset)/i.test(said) ? 'late' : 'refused' };
 };
+
+/**
+ * The refusal that keeps the server from logging in at `place`, if one stands. A password that was turned down is not
+ * sent again anywhere, for both platforms take the same one and lock who goes on: the last word counts, until the
+ * operator checks. A key locks nobody out and a node may refuse it for a moment only: that holds back this platform
+ * alone, and for a quarter of an hour.
+ */
+export function standingRefusal(probes, place, from, now = Date.now()) {
+  const said = Object.entries(probes ?? {}).filter(([where, one]) => (from.key ? where === place : where.split('@')[1] === from.user) && [one.refused, one.accepted].includes(from.stamp)).map(([, one]) => one);
+  const [last] = said.sort((x, y) => Date.parse(y.at) - Date.parse(x.at));
+  if (last?.refused === undefined || (from.key && now - Date.parse(last.at) >= 900_000)) return undefined;
+  return last;
+}
 
 /** The settings from what was entered. Passwords are not among them: they are kept encrypted. */
 export function validateRelayInput(given, old = null) {
@@ -296,7 +311,13 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
   /** One login with a password at a time for an account, so that a wrong one is sent once. `go` gets what to call when it stands. */
   const entering = new Map();
   async function inTurn(from, go) {
-    if (from.key) return go(() => undefined);
+    if (from.key) {
+      const told = await go(() => undefined);
+      // Refused for a moment, as the data node does now and then: asked once more, and only then written down.
+      if (stopped || !told?.connected || told.code === 0 || !refusedThere(told.stderr) || lateThere(told.stderr)) return told;
+      await new Promise((on) => setTimeout(on, beatMs));
+      return stopped ? told : go(() => undefined);
+    }
     // Both platforms take the same password.
     const key = `${from.user}|${from.stamp}`;
     const before = entering.get(key);
@@ -312,12 +333,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
       pass();
     }
   }
-  /** The refusal that stands for this login, at whichever platform it was: the last word counts. */
-  const refusalFor = (from) => {
-    const said = Object.entries(status().hpc_probes ?? {}).filter(([place, one]) => place.split('@')[1] === from.user && [one.refused, one.accepted].includes(from.stamp)).map(([, one]) => one);
-    const [last] = said.sort((x, y) => Date.parse(y.at) - Date.parse(x.at));
-    return last?.refused === undefined ? undefined : last;
-  };
+  const refusalFor = (place, from) => standingRefusal(status().hpc_probes, place, from);
   async function probe(cfg, place) {
     let from;
     const mine = entered;
@@ -385,7 +401,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
     try {
       from = await source(place);
       const free = () => {
-        const held = refusalFor(from);
+        const held = refusalFor(place, from);
         if (held !== undefined) throw refusal('RELAY_HELD', held.why === 'late' ? 'nobody allowed the login of the upload server at the supercomputer: the operator starts a check at the console (Settings, SJTU) and allows it in the Jiaowoban app or by mail' : 'the supercomputer refused the login that came from the upload server: the operator checks it at the console, for repeated tries get an address banned', 503);
       };
       free();
@@ -444,7 +460,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
     let from;
     try {
       from = await source(place);
-      const held = refusalFor(from);
+      const held = refusalFor(place, from);
       if (held !== undefined) throw refusal('RELAY_HELD', 'the supercomputer does not let the upload server in now: the operator checks it at the console (Settings, SJTU)', 503);
       const told = await inTurn(from, async (heard) => {
         const done = await run(cfg, ['code', b64(url), b64(commit), b64(to)], { payload: { ...papers(from, 1), ...(secret ? { gh_token: secret } : {}) }, hold: true, heard, timeoutMs: 30 * 60_000 });
@@ -452,6 +468,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
         if (failed) probed(place, failed);
         return done;
       });
+      if (from.key && told.code !== 0 && refusedThere(told.stderr)) probed(place, { ok: false, detail: short(bare(told.stderr), 240), ...refusalOf(told.stderr, from.stamp) });
       const has = (name) => new RegExp(`^${name}=(.*?)\\s*$`, 'm').exec(told.stdout)?.[1];
       if (told.code === 0 && /^[0-9a-f]{64}$/.test(has('CODE_SHA') ?? '') && has('CODE_OBJ')) return { sha256: has('CODE_SHA'), commitObject: has('CODE_OBJ'), bytes: Number(has('CODE_BYTES')) || null };
       const said = spoken(told.stderr);
@@ -477,7 +494,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
     let from;
     try {
       from = await source(place);
-      const held = refusalFor(from);
+      const held = refusalFor(place, from);
       if (held !== undefined) throw refusal('RELAY_HELD', 'the supercomputer does not let the upload server in now: the operator checks it at the console (Settings, SJTU)', 503);
       const thunder = ['[THUNDER]', 'type = sftp', `host = ${machine.host}`, `port = ${machine.port}`, `user = ${machine.user}`, 'key_file = @DIR@/thunder_key', 'known_hosts_file = @DIR@/thunder_hosts', 'shell_type = none', 'disable_hashcheck = true', 'connections = 4'];
       if (!wanted() || stopped) return { code: 1, detail: 'stopped' };
@@ -512,7 +529,7 @@ export function createUploadRelay({ dir, env = process.env, getConfig, setConfig
     let from;
     try {
       from = await source(place);
-      const held = refusalFor(from);
+      const held = refusalFor(place, from);
       if (held !== undefined) throw refusal('RELAY_HELD', 'the supercomputer does not let the upload server in now: the operator checks it at the console (Settings, SJTU)', 503);
       if (!wanted() || stopped) return { code: 1, detail: 'stopped', through };
       const lines = await lend();

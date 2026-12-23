@@ -7,7 +7,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { CodeSourceSummary, HpcCopy, HpcFiles, HpcJob, HpcJobDetail, HpcPlace, HpcPlatform, HpcPreset, HpcQuota, HpcState, HpcSubmitted } from './api';
 import { ConfirmDialog, Dialog, useConsole } from './App';
 import { useCached } from './cached';
-import { CloudFolds, CloudMachine, CloudMachineList, CloudMeter, CloudMix, CloudProvider, CloudTile, CloudTime, type CloudFold } from './CloudParts';
+import { CloudFolds, CloudMachine, CloudMachineList, CloudMeter, CloudMix, CloudProvider, CloudTile, CloudTime, useReadNow, type CloudFold } from './CloudParts';
 import { ActionButton, Icon, MoreButton, Pill, SubmitButton, formatBytes, formatTime, useBusy } from './format';
 import { HELD, LOGIN_TONE, UNDER_WAY, useChange, yuan } from './HpcShared';
 import { useI18n } from './i18n';
@@ -146,7 +146,8 @@ function JobRow({ job, label, onChanged }: { job: HpcJob; label: string | null; 
   const pending = job.state === 'PENDING';
   const started = pending ? null : job.starts_at;
   const ends = started !== null && job.hours !== null ? new Date(Date.parse(started) + job.hours * 3600_000).toISOString() : null;
-  const going = started !== null ? Math.max(0, (Date.now() - Date.parse(started)) / 3600_000) : 0;
+  const now = useReadNow();
+  const going = started !== null ? Math.max(0, (now - Date.parse(started)) / 3600_000) : 0;
   return (
     <CloudMachine
       tone={pending ? 'warn' : job.state === 'RUNNING' ? 'ok' : 'muted'}

@@ -61,6 +61,11 @@ export function forgetCached() {
 }
 
 export const REFRESH_MS = 60_000;
+/** After a reading that failed (the service restarting, say), the next one comes this soon. */
+const RETRY_MS = 10_000;
+/** A reading older than this says nothing about now: its clocks stand still at when it was read. */
+export const OLD_MS = 3 * REFRESH_MS;
+export const isOld = (at: number | null) => at !== null && Date.now() - at > OLD_MS;
 
 export function useCached<T>(key: string | undefined, load: (() => Promise<T>) | undefined, everyMs = REFRESH_MS) {
   const kept = key === undefined ? undefined : recall(key);
@@ -70,6 +75,7 @@ export function useCached<T>(key: string | undefined, load: (() => Promise<T>) |
   const [loading, setLoading] = useState(false);
   const loader = useRef(load);
   loader.current = load;
+  const tried = useRef({ at: 0, failed: false });
 
   // Keeps what is shown and what is stored in step: after an action that returns the new state.
   const put = useCallback((next: T) => {
@@ -89,12 +95,14 @@ export function useCached<T>(key: string | undefined, load: (() => Promise<T>) |
       return undefined;
     }
     setLoading(true);
+    tried.current = { at: Date.now(), failed: false };
     try {
       const next = await run();
       put(next);
       return next;
     } catch (error) {
       setFailed(true);
+      tried.current = { at: Date.now(), failed: true };
       throw error;
     } finally {
       setLoading(false);
@@ -111,13 +119,26 @@ export function useCached<T>(key: string | undefined, load: (() => Promise<T>) |
     } else {
       setValue(last.value as T);
       setAt(last.at);
+      tried.current = { at: last.at, failed: false };
     }
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
+    // Read when due, and at once when the page is looked at again: nothing is read while it is hidden,
+    // so what it shows then may be hours old.
+    const read = () => {
+      const wait = tried.current.failed ? Math.min(RETRY_MS, everyMs) : everyMs;
+      if (document.visibilityState === 'visible' && Date.now() - tried.current.at >= wait) {
         void refresh().catch(() => undefined);
       }
-    }, everyMs);
-    return () => window.clearInterval(timer);
+    };
+    const timer = window.setInterval(read, Math.min(RETRY_MS, everyMs));
+    document.addEventListener('visibilitychange', read);
+    window.addEventListener('focus', read);
+    window.addEventListener('online', read);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', read);
+      window.removeEventListener('focus', read);
+      window.removeEventListener('online', read);
+    };
   }, [key, everyMs, refresh]);
 
   return { value, at, failed, loading, refresh, put };

@@ -6,10 +6,11 @@
 // answer), or the Tabby plugin (the token of its bridge.json, the hosts listed there only).
 import { execFile } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeSaved } from './durable.mjs';
 
 export const ASKPASS = join(dirname(fileURLToPath(import.meta.url)), 'hpc-askpass.cjs');
 const WINDOWS = process.platform === 'win32';
@@ -38,10 +39,7 @@ export function passwordKeeper({ dir, env = process.env, name = 'passwords.json'
   const save = (next) => {
     mkdirSync(dir, { recursive: true });
     if (Object.keys(next).length === 0) rmSync(file, { force: true });
-    else {
-      writeFileSync(`${file}.part`, JSON.stringify(next), { mode: 0o600 });
-      renameSync(`${file}.part`, file);
-    }
+    else writeSaved(file, JSON.stringify(next), { mode: 0o600 });
     kept = next;
   };
   return {

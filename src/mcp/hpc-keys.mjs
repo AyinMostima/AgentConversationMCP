@@ -3,10 +3,11 @@
 // account can open, and logins use that copy. Where it came from is remembered: while the
 // original is there, a change to it, such as a renewed certificate, is taken over.
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import { writeSaved } from './durable.mjs';
 
 const refusal = (code, message, status = 400) => Object.assign(new Error(message), { code, status });
 const PRIVATE = /PRIVATE KEY/;
@@ -27,8 +28,7 @@ export function keyKeeper({ dir, env = process.env }) {
   const root = join(dir, 'keys');
   const copies = (id) => ({ folder: join(root, id), key_file: join(root, id, 'id_sjtu'), cert_file: join(root, id, 'id_sjtu-cert.pub') });
   const write = (path, bytes) => {
-    writeFileSync(`${path}.part`, bytes, { mode: 0o600 });
-    renameSync(`${path}.part`, path);
+    writeSaved(path, bytes, { mode: 0o600 });
   };
   /** Nobody but this Windows account: ssh refuses a key that others can read. */
   async function lock(folder) {

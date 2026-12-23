@@ -635,6 +635,55 @@ test('a job that is still being prepared can be stopped: the step under way ends
   }
 });
 
+test('a preparation that never answers is given up: the job fails with what to do, and nothing starts late', { skip }, async () => {
+  const mark = `${root}/content/ran-given-up`;
+  let go;
+  held = new Promise((done) => { go = done; });
+  await exec.stop();
+  exec = startExec({ ...options, tickMs: 300, pollMs: 300, prepareMs: 4000 });
+  try {
+    const asked = call('thunder:box', 'job', { command: `echo ran >> ${mark}`, name: 'given-up', scope: 'paper-x', results: 'WORK_DRIVE/40_RUNS/given-up', yes: true });
+    const file = join(base, 'data', 'exec', 'jobs.json');
+    const entry = () => JSON.parse(readFileSync(file, 'utf8')).find((one) => one.name === 'given-up');
+    for (let n = 0; n < 80 && entry()?.state !== 'failed'; n += 1) await new Promise((done) => setTimeout(done, 250));
+    const seen = entry();
+    assert.deepEqual([seen.state, seen.phase, seen.preparing], ['failed', 'failed', undefined], JSON.stringify(seen));
+    assert.match(seen.error, /PREPARE_TIMED_OUT: its code was not ready after \d+ minutes and the machine no longer answered: nothing was started; hand it in again/);
+    const from = calls.length;
+    // The step answers after all: the job stays as it was told, and is not started.
+    go();
+    await asked;
+    await new Promise((done) => setTimeout(done, 1500));
+    assert.deepEqual([entry().state, entry().error], [seen.state, seen.error]);
+    assert.equal(existsSync(join(machine, 'content', 'ran-given-up')), false, 'it never ran');
+    assert.ok(!calls.slice(from).some((one) => one.script.includes('.agora/command.sh')), 'and was never started');
+  } finally {
+    go();
+    held = undefined;
+    await exec.stop();
+    exec = startExec({ ...options, tickMs: 300, pollMs: 300 });
+  }
+});
+
+test('runs whose record was lost are followed again from what is handed over', { skip }, async () => {
+  const file = join(base, 'data', 'exec', 'jobs.json');
+  const adopt = join(base, 'data', 'exec', 'adopt.json');
+  const read = () => JSON.parse(readFileSync(file, 'utf8'));
+  const job = await call('thunder:box', 'job', { command: 'sleep 3; echo over', name: 'lost-one', yes: true });
+  assert.equal(job.ok, true, JSON.stringify(job));
+  const { run_id } = job.result;
+  await exec.stop();
+  const mine = read().find((one) => one.run_id === run_id);
+  const { target, name, run_dir, owner, started_at } = mine;
+  const others = read().filter((one) => one.run_id !== run_id);
+  writeFileSync(file, JSON.stringify(others));
+  writeFileSync(adopt, JSON.stringify([{ run_id, target, name, state: 'running', phase: 'running', started_at, run_dir, owner, next_at: 0 }, others[0]]));
+  exec = startExec({ ...options, tickMs: 300, pollMs: 300 });
+  const seen = await until('thunder:box', run_id);
+  assert.deepEqual([seen.state, seen.exit], ['done', 0], JSON.stringify(seen));
+  assert.deepEqual([read().filter((one) => one.run_id === others[0].run_id).length, existsSync(adopt)], [1, false], 'one that is known is not taken twice');
+});
+
 test('a job withdrawn just before the service stopped is not started by the next service', { skip }, async () => {
   const mark = `${root}/content/ran-withdrawn-2`;
   let go;

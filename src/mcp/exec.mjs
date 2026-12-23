@@ -22,12 +22,14 @@
 //      records it (kind remove).
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { proxyFor } from './wake.mjs';
 import { driveUsable } from './thunder-setup.mjs';
 import { parseSums, receiptFiles, RECEIPT_NAMES_NONE, storePath, sumsScript } from './b2.mjs';
+import { readSaved, writeSaved } from './durable.mjs';
+import { NOT_LET_IN } from './hpc-relay.mjs';
 
 // AGORA's own client for the bucket, for Colab (see b2Tool): sent with the script that needs it.
 const B2_PY = readFileSync(new URL('../../scripts/exec/agora-b2.py', import.meta.url)).toString('base64');
@@ -261,6 +263,8 @@ export function startExec({
   say = () => undefined,
   tickMs = 30_000,
   pollMs = 60_000,
+  // The code's checkout may take twice twenty minutes; past this nothing answers any more.
+  prepareMs = Number(env.ACM_EXEC_PREPARE_MS) > 0 ? Number(env.ACM_EXEC_PREPARE_MS) : 50 * 60_000,
   root = env.ACM_EXEC_ROOT ?? '',
   putFile,
   listFiles,
@@ -284,12 +288,17 @@ export function startExec({
   let shipped = {};
   let stopped = false;
   let ticking = false;
-  try {
-    jobs = existsSync(jobsFile) ? JSON.parse(readFileSync(jobsFile, 'utf8')) : [];
-    shipped = existsSync(shippedFile) ? JSON.parse(readFileSync(shippedFile, 'utf8')) : {};
-  } catch (error) {
-    say(`[WARN] compute_exec state could not be read: ${short(error.message, 200)}`);
+  jobs = readSaved(jobsFile, [], say);
+  shipped = readSaved(shippedFile, {}, say);
+  // Runs whose record was lost, put together again from what the supercomputer's ledger still knows: followed from here on.
+  const adoptFile = join(dir, 'adopt.json');
+  const adopted = readSaved(adoptFile, [], say).filter((one) => one.run_id && !jobs.some((job) => job.run_id === one.run_id));
+  if (adopted.length > 0) {
+    jobs = [...adopted, ...jobs];
+    writeSaved(jobsFile, JSON.stringify(jobs, null, 1), { earlier: true });
+    say(`[INFO] compute_exec: ${adopted.length} runs without a record are followed again`);
   }
+  rmSync(adoptFile, { force: true });
   // A removal cut short by a stop can be asked for again.
   for (const entry of jobs) delete entry.cleaning;
   // A job this service was still preparing when it stopped never started.
@@ -314,10 +323,8 @@ export function startExec({
     const ended = jobs.filter((job) => job.state !== 'running');
     const drop = new Set(ended.slice(0, Math.max(0, ended.length - MAX_JOBS_KEPT)));
     jobs = jobs.filter((job) => !drop.has(job));
-    writeFileSync(`${jobsFile}.tmp`, JSON.stringify(jobs, null, 1));
-    renameSync(`${jobsFile}.tmp`, jobsFile);
-    writeFileSync(`${shippedFile}.tmp`, JSON.stringify(shipped, null, 1));
-    renameSync(`${shippedFile}.tmp`, shippedFile);
+    writeSaved(jobsFile, JSON.stringify(jobs, null, 1), { earlier: true });
+    writeSaved(shippedFile, JSON.stringify(shipped, null, 1), { earlier: true });
   };
   const token = () => (['ok', 'unreachable'].includes(github?.state?.().state) ? github.value() : undefined);
   const secrets = () => [token(), ...(thunder?.secrets?.() ?? [])].filter((value) => typeof value === 'string' && value.length >= 6);
@@ -357,6 +364,13 @@ export function startExec({
     return job(box, args, { label: 'operator' }, `hpc:${box.name}`);
   });
   hpc?.followed?.(() => jobs.filter((job) => job.state === 'running').map((job) => job.run_id));
+  // Drive began to refuse uploads, or takes them again: each window with a job, running or ended within the hour, is told once.
+  hpc?.capChanged?.((capped, since) => {
+    const owners = new Map(jobs.filter((job) => (job.state === 'running' || Date.now() - Date.parse(job.ended_at) < 3600_000) && job.owner?.conversation_id).map((job) => [job.owner.window ?? job.owner.session_id, job.owner]));
+    for (const [name, owner] of owners) {
+      void tell({ run_id: 'drive-cap', owner }, capped ? hpc.capNote?.() ?? 'Drive refuses uploads now (750 GB a day): send to B2 only.' : 'Drive takes uploads again: what waited for it is being sent. Only what is important goes there; the rest stays on B2.', `${Date.parse(since)}-${capped ? 'on' : 'off'}-${name}`).catch(() => undefined);
+    }
+  });
   // Results that Drive refused for its daily limit, sent later from the supercomputer: checked as
   // results of a run are, and the run's record says so.
   hpc?.resentWith?.(async (runId) => {
@@ -410,8 +424,8 @@ export function startExec({
     },
   } : undefined);
 
-  // hpc:any: the platform where the job starts now on the strongest machine, chosen for each job.
-  const anywhere = async (place, args) => (place.kind === 'hpc' && hpc !== undefined && /^any(@|$)/.test(place.name) ? { ...place, name: await hpc.pick(place.name, args) } : place);
+  // hpc:any: pi, or siyuan where pi has no room now, chosen for each job.
+  const anywhere = async (place, args, taken) => (place.kind === 'hpc' && hpc !== undefined && /^any(@|$)/.test(place.name) ? { ...place, name: await hpc.pick(place.name, args, taken) } : place);
 
   async function machine(target, who) {
     if (target.kind === 'hpc') {
@@ -950,9 +964,28 @@ printf '\\n__EXIT=%s\\n' "$E"
     save();
     // The code, the start and the run record happen here; a long checkout does not hold the call.
     // Stopped while it was being prepared: nothing more is done for it.
+    // A step that never answers (a connection that hangs without closing) would keep the job
+    // "preparing" for ever, and with it every restart that waits for jobs being prepared. Its
+    // preparation ends then: said to its owner, who hands it in again. Should the step answer after
+    // all, nothing is started.
+    let gaveUp = false;
     const wanted = () => {
+      if (gaveUp) throw new ExecRefusal('PREPARE_TIMED_OUT', 'given up before it started', {}, 504);
       if (entry.withdrawn) throw new ExecRefusal('WITHDRAWN', 'stopped before it started', {}, 409);
     };
+    const patience = setTimeout(() => {
+      // Being handed in or started already: those steps have their own limits, and may have taken effect.
+      if (entry.preparing !== true || entry.phase !== 'preparing code') return;
+      gaveUp = true;
+      const withdrawn = entry.withdrawn !== undefined;
+      Object.assign(entry, { state: withdrawn ? 'stopped' : 'failed', phase: withdrawn ? 'withdrawn' : 'failed', ended_at: new Date().toISOString() });
+      if (!withdrawn) entry.error = `PREPARE_TIMED_OUT: its code was not ready after ${Math.round(prepareMs / 60_000)} minutes and the machine no longer answered: nothing was started; hand it in again`;
+      delete entry.preparing;
+      save();
+      say(`[WARN] exec ${runId}: the preparation (${resolved ? 'code' : 'start'}) on ${target} did not end in ${Math.round(prepareMs / 60_000)} minutes: given up`);
+      void tell(entry, withdrawn ? `${entry.name} (${runId}) on ${target} was stopped before it started.` : `${entry.name} (${runId}) on ${target} did not start: ${entry.error}`).catch(() => undefined);
+    }, prepareMs);
+    patience.unref?.();
     const begun = (async () => {
       try {
         // Drive first (Thunder mounts it where Colab has it); a job with results needs it.
@@ -1014,6 +1047,8 @@ echo "JOB_STARTED=$(cat "$R/.agora/pid" 2>/dev/null)"
         }
         entry.phase = 'running';
       } catch (error) {
+        // Given up already, and told: the late answer of that step changes nothing.
+        if (gaveUp) return;
         // Withdrawn: whatever the step under way ended with, the job was stopped, not failed.
         const withdrawn = entry.withdrawn !== undefined;
         entry.state = withdrawn ? 'stopped' : 'failed';
@@ -1026,6 +1061,7 @@ echo "JOB_STARTED=$(cat "$R/.agora/pid" 2>/dev/null)"
         await tidyCode(box, entry).catch(() => undefined);
         await tell(entry, withdrawn ? `${entry.name} (${runId}) on ${target} was stopped before it started.` : `${entry.name} (${runId}) on ${target} did not start: ${entry.error}`);
       } finally {
+        clearTimeout(patience);
         delete entry.preparing;
         save();
         // Stopped in the last moment, when it was already being started: stopped as a job that runs, at the next round (see follow).
@@ -1080,12 +1116,14 @@ echo "JOB_STARTED=$(cat "$R/.agora/pid" 2>/dev/null)"
       else delete entry.waiting_for;
       if (seen.advice) entry.advice = seen.advice;
       if (seen.parts) entry.parts = seen.parts;
+      if (seen.by) entry.stopped_by = seen.by;
       return { phase: seen.phase, exit: seen.exit, cap: false, log: clean(seen.log) };
     }
+    // Whether it is alive comes first: one that ends in between has then written its end, and is not taken for lost.
     const result = await box.sh(`A=${q(`${entry.run_dir}/.agora`)}
+P=$(cat "$A/pid" 2>/dev/null); if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then echo ALIVE=1; else echo ALIVE=0; fi
 echo "PHASE=$(cat "$A/phase" 2>/dev/null || echo unknown)"
 echo "EXIT=$(cat "$A/exit" 2>/dev/null)"
-P=$(cat "$A/pid" 2>/dev/null); if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then echo ALIVE=1; else echo ALIVE=0; fi
 grep -qi "upload limit\\|uploadLimitExceeded" "$HOME/.cache/agora-rclone-mount.log" 2>/dev/null && echo UPLOAD_CAP=1
 echo ---LOG---
 tail -c ${3000 + LEAD} ${q(`${entry.run_dir}/logs/run.log`)} 2>/dev/null
@@ -1419,6 +1457,12 @@ echo "$E" > "$A/b2-end.exit"
       const stored = box.toB2 ? await box.toB2(entry.results_dir, entry.results, entry.run_id) : await pushFromMachine(box, entry);
       entry.b2 = stored.code === 0 && stored.check ? stored.check : { on_b2: entry.results, verified: false, why: short(clean(stored.detail), 200) };
     }
+    // Cancelled while it waited, say, or with nothing but its log: there is nothing to look for on Drive.
+    if (entry.b2?.verified === false && entry.exit !== 0 && /there are no files|wrote nothing of its own/.test(entry.b2.why ?? '')) {
+      entry.check = { verified: false, none: true, why: 'There are no results: it was over before it wrote any' };
+      entry.cleanup = { removed: false, why: 'the work folder is kept' };
+      return;
+    }
     if (entry.b2?.verified === true && entry.important !== true) {
       entry.check = { ...entry.b2, where: 'b2' };
       verified = true;
@@ -1446,7 +1490,9 @@ echo "$E" > "$A/b2-end.exit"
     if (!verified && entry.results && box.toDrive) {
       const copied = await box.toDrive(entry.results_dir, entry.results, entry.run_id, entry.owner);
       if (copied.code !== 0) {
-        entry.check = { on_drive: entry.results, verified: false, why: copied.resend
+        entry.check = { on_drive: entry.results, verified: false, why: copied.resend && NOT_LET_IN.test(String(copied.detail))
+          ? `the supercomputer did not let the upload server in just now: the results stay at ${entry.results_dir}, and AGORA copies them to Drive by itself in a while (copy ${copied.resend})`
+          : copied.resend
           ? `Drive takes no more uploads for now (750 GB a day): the results stay at ${entry.results_dir}, and AGORA copies them to Drive by itself once it takes them again (copy ${copied.resend})`
           : `the results could not be copied to Drive (${short(clean(copied.detail), 200)}); they are still at ${entry.results_dir}: hpc_call drive copy`, ...(entry.b2?.verified ? { b2: `on B2: ${entry.b2.on_b2}, checked` } : {}) };
         entry.cleanup = { removed: false, why: 'results not confirmed on Drive: everything is kept' };
@@ -1805,7 +1851,7 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
     if (stopped && (target.kind === 'hpc' || entry.via_b2 === true)) return;
     entry.state = seen.phase === 'ended' ? 'done' : seen.phase;
     entry.phase = entry.check?.verified ? 'verified' : entry.state;
-    const outcome = `${entry.name} (${entry.run_id}) on ${entry.target} ${seen.phase === 'ended' ? `ended with exit ${entry.exit}${entry.how && !['COMPLETED', 'FAILED'].includes(entry.how) ? ` (${entry.how})` : ''}` : seen.phase}.${entry.advice ? ` ${entry.advice}.` : ''}`;
+    const outcome = `${entry.name} (${entry.run_id}) on ${entry.target} ${seen.phase === 'ended' ? `ended with exit ${entry.exit}${entry.how && !['COMPLETED', 'FAILED'].includes(entry.how) ? ` (${entry.how})` : ''}` : seen.phase === 'stopped' && entry.stopped_by ? `stopped (asked for by ${entry.stopped_by})` : seen.phase}.${entry.advice ? ` ${entry.advice}.` : ''}`;
     const checked = entry.check
       ? entry.check.kept
         ? ` Results kept on the supercomputer at ${entry.check.kept_at}${entry.check.files !== undefined ? ` (${entry.check.files} files, ${Math.round(entry.check.bytes / 1048576)} MB)` : ''}, ${entry.check.unrecorded ? `which could NOT be written down under held (${entry.check.unrecorded}): note the path yourself` : 'listed under held (hpc_call drive status)'}; not on B2 or Drive. If they are core results or final data: hpc_call drive copy sends them to Drive, and the next such job takes important: true.`
@@ -1930,7 +1976,8 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
       save();
       return view(entry);
     }
-    if (box.stop) await box.stop(entry, who.window ?? who.label);
+    entry.stopped_by = who.window ?? who.label;
+    if (box.stop) await box.stop(entry, entry.stopped_by);
     else await box.sh(`P=$(cat ${q(`${entry.run_dir}/.agora/pid`)} 2>/dev/null); [ -n "$P" ] && kill -TERM -- "-$P" 2>/dev/null; kill -TERM "$P" 2>/dev/null; echo SENT`, { timeoutMs: 60_000 });
     entry.next_at = Date.now() + 5000;
     save();
@@ -1972,6 +2019,7 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
     // A few at a time: each is a look at the platform's login.
     const answers = items.map((one) => one.refused);
     let next = 0;
+    const taken = new Map();
     const worker = async () => {
       while (next < items.length) {
         const index = next;
@@ -1984,7 +2032,7 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
           // The account of the job itself, else the shared one, unless its target names one.
           if (place.kind === 'colab' && args.account !== undefined) place.account = String(args.account);
           if (place.kind === 'hpc' && args.account !== undefined && !place.name.includes('@')) place.name += `@${args.account}`;
-          const box = await machine(await anywhere(place, args), who);
+          const box = await machine(await anywhere(place, args, taken), who);
           answers[index] = await job(box, args, who, `${place.kind}:${box.name}`);
         } catch (error) {
           answers[index] = { name: args.name, error: { code: error.code ?? 'EXEC_FAILED', message: short(clean(error.message), 300) } };
@@ -2027,17 +2075,29 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
       // A run is asked about and stopped where it is, whichever account is the default by now.
       const run = target.kind === 'hpc' && ['poll', 'stop', 'clean'].includes(args.op) ? jobs.find((one) => one.run_id === given.run_id && one.target.startsWith('hpc:')) : undefined;
       if (target.kind === 'hpc' && /^any(@|$)/.test(target.name) && !['job', 'poll', 'stop', 'clean'].includes(args.op)) throw new ExecRefusal('INVALID_ARGUMENT', 'hpc:any is for op job: give hpc:pi or hpc:siyuan here');
-      const anyHpc = args.op === 'job' && given.jobs === undefined && target.kind === 'hpc' && /^any(@|$)/.test(target.name);
+      const anyHpc = args.op === 'job' && target.kind === 'hpc' && /^any(@|$)/.test(target.name);
+      // Each job of a list finds its own machine.
+      if (args.op === 'job' && given.jobs !== undefined) {
+        const result = await manyJobs(String(args.target).trim(), given, who.result);
+        const note = hpc?.capNote?.();
+        return { status: 200, ok: true, result: note ? { ...result, drive_uploads: note } : result };
+      }
       const box = await machine(run ? parseTarget(run.target) : anyHpc ? await anywhere(target, given) : target, who.result);
       const name = `${target.kind}:${box.name}`;
+      // Commands and files of a session, small as they are for the machine, say that it is in use.
+      const attended = () => (target.kind === 'thunder' && given.yes === true && ['exec', 'upload', 'download'].includes(args.op) ? thunder.attended?.(box.name) : undefined);
+      attended();
       const result = args.op === 'exec' ? await exec(box, given, who.result, name)
         : args.op === 'upload' ? await upload(box, given, name)
           : args.op === 'download' ? await download(box, given, name)
-            : args.op === 'job' ? (given.jobs !== undefined ? await manyJobs(String(args.target).trim(), given, who.result) : await job(box, given, who.result, name))
+            : args.op === 'job' ? await job(box, given, who.result, name)
               : args.op === 'poll' ? await poll(box, given, who.result)
               : args.op === 'clean' ? await cleanRun(box, given, who.result, name)
                 : await stopJob(box, given, who.result);
-      if (anyHpc && result?.preview) result.preview.chosen = `${name}: where it starts soonest on the strongest machine; files under ~/agora of the other platform are not there (code by scope and Drive are)`;
+      attended();
+      if (anyHpc && result?.preview) result.preview.chosen = `${name}: pi comes first, siyuan when pi has no room now (where neither has, siyuan only when pi is hours away and siyuan sooner); files under ~/agora of the other platform are not there (code by scope and Drive are)`;
+      const capNote = args.op === 'job' ? hpc?.capNote?.() : undefined;
+      if (capNote && result && typeof result === 'object') result.drive_uploads = capNote;
       return { status: 200, ok: true, result };
     } catch (error) {
       if (error instanceof ExecRefusal || (typeof error.code === 'string' && typeof error.status === 'number')) {

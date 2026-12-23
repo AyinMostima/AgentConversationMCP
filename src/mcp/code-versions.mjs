@@ -6,8 +6,9 @@
 // source's repository: a bare, blob-less mirror of it (<dataDir>/code/mirrors/<name>.git) is
 // fetched to check, and gives the commit's facts (parents, tree, date, subject).
 import { execFile } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { writeSaved } from './durable.mjs';
 
 // What sessions record. 'source' entries are written here when a source is connected,
 // configured or removed, so that every change leaves a trace.
@@ -147,8 +148,7 @@ export function codeVersions({ dataDir, git: gitRun = runGit, gitEnv = () => ({}
 
   const saveSources = () => {
     mkdirSync(dir, { recursive: true });
-    writeFileSync(`${sourcesFile}.tmp`, `${JSON.stringify({ sources: sourceList }, null, 2)}\n`, 'utf8');
-    renameSync(`${sourcesFile}.tmp`, sourcesFile);
+    writeSaved(sourcesFile, `${JSON.stringify({ sources: sourceList }, null, 2)}\n`);
   };
 
   const mirrorOf = (source) => join(dir, 'mirrors', `${source.name}.git`);

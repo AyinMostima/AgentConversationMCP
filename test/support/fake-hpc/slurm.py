@@ -62,7 +62,11 @@ if tool == 'sbatch' and '--test-only' in args:
     if flag('full'):
         print('allocation failure: Requested node configuration is not available')
         sys.exit(1)
-    print('sbatch: Job 999 to start at 2026-12-20T18:00:11 using 1 processors on nodes cas001 in partition cpu')
+    # When each queue would start it (file starts: "queue time" lines), else a fixed time.
+    path = os.path.join(ROOT, 'starts')
+    starts = dict(line.split() for line in open(path)) if os.path.exists(path) else {}
+    queue = opt('--partition', '-p') or 'cpu'
+    print(f"sbatch: Job 999 to start at {starts.get(queue, '2026-12-20T18:00:11')} using 1 processors on nodes cas001 in partition cpu")
 elif tool == 'sbatch':
     if flag('full'):
         print('sbatch: error: Batch job submission failed: Requested node configuration is not available')

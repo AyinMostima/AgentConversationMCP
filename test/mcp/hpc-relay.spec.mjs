@@ -12,7 +12,7 @@ import { after, before, beforeEach, test } from 'node:test';
 import { startExec } from '../../src/mcp/exec.mjs';
 import { startHpc } from '../../src/mcp/hpc.mjs';
 import { judgeSums } from '../../src/mcp/b2.mjs';
-import { createUploadRelay, relayDriveLines, startTokenBroker, validateRelayInput } from '../../src/mcp/hpc-relay.mjs';
+import { createUploadRelay, NOT_LET_IN, relayDriveLines, startTokenBroker, validateRelayInput } from '../../src/mcp/hpc-relay.mjs';
 import { miniSshd } from '../support/mini-sshd.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -372,6 +372,14 @@ test('what the supercomputer computed stays there, recorded; only important resu
     assert.equal(wsl(`sha1sum '${root}/b2store/labdata/runs/b2-core/final.csv' | cut -c1-40`).trim(), wsl(`printf '3,4\\n' | sha1sum | cut -c1-40`).trim());
     assert.deepEqual([bucket.uploads.at(-1).state, bucket.uploads.at(-1).path, bucket.lent.length], ['verified', 'runs/b2-core', 0]);
     assert.equal(readFileSync(join(driveDir, 'runs', 'b2-core', 'final.csv'), 'utf8'), '3,4\n');
+    // Stopped before it wrote anything: said so, with who asked for it, and Drive is not blamed.
+    const gone = ok(await run('job', { command: 'sleep 120', name: 'gone', results: 'runs/b2-gone', important: true, yes: true }));
+    ok(await run('stop', { run_id: gone.run_id, yes: true }));
+    const none = await until(async () => { const seen = ok(await run('poll', { run_id: gone.run_id })); return seen.state !== 'running' && seen; }, 'the stopped job', 160);
+    assert.deepEqual([none.state, none.check?.none], ['stopped', true], JSON.stringify(none));
+    const word = told.find((said) => said.body.includes(gone.run_id))?.body ?? '';
+    assert.match(word, /stopped \(asked for by w-a\)\. There are no results: it was over before it wrote any\. the work folder is kept\./i);
+    assert.doesNotMatch(word, /Drive/);
   } finally {
     bucket.on = false;
   }
@@ -397,12 +405,24 @@ test('what is on B2 goes to Drive as well through the server, with a key that ma
     assert.deepEqual([item.held_at, item.for_drive], ['b2:labdata/proj_a/late', 'MyDrive/proj_a/late'], JSON.stringify(item));
     assert.deepEqual(hpc.whereHeld('proj_a/late').map((one) => one.id), [waiting.copy]);
     assert.ok(!existsSync(join(driveDir, 'proj_a', 'late', 'l.csv')));
+    // Drive is known to refuse uploads: one asked for meanwhile is not begun, it waits with the first.
+    wsl(`mkdir -p ${root}/b2store/labdata/proj_a/more && echo more > ${root}/b2store/labdata/proj_a/more/m.csv`);
+    const more = hpc.promote({ path: 'proj_a/more', owner, by: 'w-a' });
+    assert.deepEqual([more.state, /nothing is sent until/.test(more.note)], ['waiting', true], JSON.stringify(more));
+    assert.match(told.find((one) => one.body.includes(`copy ${more.copy} waits`))?.body ?? '', /Drive takes no more uploads for now/);
     wsl(`rm -f ${root}/capped`);
     await until(async () => {
       await drive({ action: 'status' });
       return existsSync(join(driveDir, 'proj_a', 'late', 'l.csv'));
     }, 'sent once Drive takes uploads', 240);
     await until(async () => ok(await drive({ action: 'status' })).held.items.find((one) => one.id === waiting.copy)?.state === 'sent', 'noted as sent', 80);
+    // A small one that passed does not open Drive for all; the next goes after it, and with none left it is open.
+    await until(() => told.find((one) => one.body.includes(`copy ${more.copy} done`)), 'the one that was held', 240);
+    assert.equal(ok(await drive({ action: 'status' })).drive_cap.state, 'ok');
+    for (const id of [waiting.copy, more.copy]) {
+      assert.equal(told.find((one) => one.body.includes(`copy ${id} done`)).body.includes('rate limit'), false, 'the old refusal is not told with its end');
+      assert.equal(ok(await drive({ action: 'status' })).copies.find((one) => one.id === id)?.error, undefined);
+    }
     await until(() => inMemory() === 0, 'nothing left in memory there', 40);
   } finally {
     bucket.on = false;
@@ -566,6 +586,7 @@ test('while Drive refuses uploads, results wait on the supercomputer, recorded, 
   ok(await ui('POST', '/relay', { mode: 'always' }));
   await checked();
   env.ACM_HPC_RESEND_SEC = '1';
+  const before = told.length;
   wsl(`touch ${root}/capped`);
   try {
     const job = ok(await run('job', { command: 'echo 1,2 > "$RESULTS_DIR/t.csv"', name: 'capped', results: 'runs/capped', important: true, yes: true }));
@@ -584,6 +605,20 @@ test('while Drive refuses uploads, results wait on the supercomputer, recorded, 
     assert.match(item.held_at, /^pi@tester:.*\/results$/);
     assert.ok(told.some((one) => one.body.includes(`copy ${resend} waits`)));
     assert.ok(!existsSync(join(driveDir, 'runs', 'capped', 't.csv')));
+    // Who has a job there is told to use B2, once; so is who starts one now.
+    assert.equal(told.slice(before).filter((one) => one.body.includes('Drive refuses uploads now (750 GB a day): send to B2 only')).length, 1);
+    assert.match(ok(await run('job', { command: 'true', name: 'told-too', results: 'runs/told-too' })).drive_uploads, /send to B2 only, nothing to Drive by any way/);
+    // Asked to go to Drive meanwhile: B2 gets it at once, at the same path, and Drive later.
+    bucket.on = true;
+    const dir = item.held_at.replace(/^[^:]+:/, '');
+    assert.match(ok(await drive({ action: 'copy', direction: 'to_drive', path: dir, drive: 'runs/asked' })).preview.drive_uploads, /goes to B2 at the same path now, and to Drive by itself once/);
+    const both = ok(await drive({ action: 'copy', direction: 'to_drive', path: dir, drive: 'runs/asked', yes: true }));
+    assert.equal(both.state, 'waiting', JSON.stringify(both));
+    const inBucket = await copied({ id: both.b2_copy });
+    assert.deepEqual([inBucket.state, inBucket.b2], ['done', 'runs/asked'], JSON.stringify(inBucket));
+    assert.equal(wsl(`cat '${root}/b2store/labdata/runs/asked/t.csv'`).trim(), '1,2');
+    assert.ok(!existsSync(join(driveDir, 'runs', 'asked', 't.csv')));
+    bucket.on = false;
     // A few bytes pass meanwhile (Drive weighs each file against what is left of the day): that does not open it.
     // It stays at its limit, since the same moment, and the copy is tried again by itself, still refused.
     const small = await until(async () => {
@@ -597,15 +632,18 @@ test('while Drive refuses uploads, results wait on the supercomputer, recorded, 
     wsl(`rm -f ${root}/capped`);
     const sent = await until(async () => {
       const one = ok(await drive({ action: 'status' }));
-      return one.held.items.some((x) => x.id === resend && x.state === 'sent') && one;
+      return [resend, both.id].every((id) => one.held.items.some((x) => x.id === id && x.state === 'sent')) && one;
     }, 'the copy sent again', 160);
     assert.equal(sent.drive_cap.state, 'ok');
+    assert.equal(told.slice(before).filter((one) => one.body.includes('Drive takes uploads again')).length, 1);
     assert.equal(readFileSync(join(driveDir, 'runs', 'capped', 't.csv'), 'utf8').trim(), '1,2');
+    assert.equal(readFileSync(join(driveDir, 'runs', 'asked', 't.csv'), 'utf8').trim(), '1,2');
     assert.equal(told.filter((one) => one.body.includes(`copy ${resend} waits`)).length, 1, 'said once');
     // Checked as results of a run are, once there.
     assert.equal(sent.held.items.find((x) => x.id === resend).checked, 'verified on Drive');
     assert.equal(ok(await run('poll', { run_id: job.run_id })).check?.verified, true);
   } finally {
+    bucket.on = false;
     delete env.ACM_HPC_RESEND_SEC;
     wsl(`rm -f ${root}/capped`);
     ok(await ui('POST', '/relay', { mode: 'fallback' }));
@@ -781,6 +819,39 @@ test('after an hour rclone asks this computer for new access, or says that it co
   } finally {
     rmSync(join(base, 'notunnel'), { force: true });
     wsl(`rm -f ${root}/google`);
+    relay.stop();
+  }
+});
+
+test('a key the data node refuses for a moment is tried once more; refused twice it is written down and waits', { skip }, async () => {
+  const hostLine = readFileSync(join(dataDir, 'hpc', 'known_hosts'), 'utf8').split('\n')[0];
+  const [host, port] = env.ACM_HPC_SFTP.split(':');
+  let state;
+  const good = { key: readFileSync(key), cert: readFileSync(`${key}-cert.pub`) };
+  const from = { host, port, user: 'tester', known: `${hostLine}\n`, stamp: 's' };
+  const relay = createUploadRelay({
+    dir: join(base, 'again'), env, beatMs: 1500, getConfig: () => ({ ...validateRelayInput(VPS), enabled: true }), setConfig: () => undefined, getState: () => state, setState: (next) => { state = next; },
+    source: async () => from, drive: async () => ({ lines: ['type = alias', `remote = ${toWsl(driveDir)}`] }),
+  });
+  try {
+    const wrong = { key: readFileSync(vpsKey), cert: undefined };
+    wsl(`mkdir -p ${root}/home/agora/data/again && echo 5,6 > ${root}/home/agora/data/again/t.csv`);
+    const copy = () => relay.upload({ place: 'pi@tester', there: `${root}/home/agora/data/again`, to: 'again' });
+    Object.assign(from, wrong);
+    const before_ = visits();
+    const first = copy();
+    await until(async () => visits() > before_, 'the first try');
+    Object.assign(from, good);
+    const done = await first;
+    assert.deepEqual([done.code, visits() - before_, state?.hpc_probes?.['pi@tester']?.refused], [0, 2, undefined], JSON.stringify([done, state]));
+    Object.assign(from, wrong);
+    const twice = await copy();
+    assert.match(twice.detail, NOT_LET_IN, JSON.stringify(twice));
+    assert.equal(visits() - before_, 4);
+    assert.equal(state.hpc_probes['pi@tester'].why, 'refused');
+    await assert.rejects(copy(), (error) => error.code === 'RELAY_HELD' && NOT_LET_IN.test(error.message));
+    assert.equal(visits() - before_, 4);
+  } finally {
     relay.stop();
   }
 });

@@ -190,10 +190,24 @@ function Thunder() {
   const mcpUrl = data.service.mcp_url;
   const { value: state, refresh } = useCached<ThunderState>(mcpUrl === undefined ? undefined : `thunder:${mcpUrl}`, mcpUrl === undefined ? undefined : () => api.thunderState(mcpUrl));
   const [entering, setEntering] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const again = () => refresh().catch(() => undefined);
   const s = t.settings.cloudSet;
   const balance = state?.balance ?? null;
+  const page = state?.portal;
+  const underWay = page?.state === 'signing_in' || page?.reading === true;
+  useEffect(() => {
+    if (!underWay) return undefined;
+    const timer = window.setInterval(() => void refresh().catch(() => undefined), 3000);
+    return () => window.clearInterval(timer);
+  }, [underWay, refresh]);
+  const portal = (what: 'login' | 'read' | 'forget') => run(() => api.thunderPortal(mcpUrl!, what)).then(async (next) => { if (next !== undefined) await again(); });
+  // What the sign-in has to say comes first; then where the figure is from.
+  const pageSays = page?.state === 'signing_in' ? t.cloud.portalSigningIn
+    : page?.reading ? t.hpc.reading
+      : page?.state === 'signed_out' ? t.cloud.portalSignedOut
+        : page?.problem ? t.cloud.portalProblem(page.problem) : null;
   return (
     <Group id="thunder" title="Thunder Compute" hint={s.thunderHint}>
       <ThunderSetup onChange={() => void again()}>
@@ -207,17 +221,22 @@ function Thunder() {
       </ThunderSetup>
       <SessionsRow on={data.settings.thunder_sessions !== false} title={t.thunder.sessions} note={s.thunderSessionsHint} said={(on) => (on ? t.thunder.sessionsOn : t.thunder.sessionsOff)} set={(on) => api.setThunderSessions(on)} />
       {state !== null && (
-        <Row title={t.cloud.tileBalance} note={entering ? t.cloud.balanceKeys : balance === null ? t.cloud.balanceWhy : t.cloud.balanceEnteredAt(`$${balance.entered_usd.toFixed(2)}`, formatTime(balance.entered_at, t.dateLocale))}>
+        <Row title={t.cloud.tileBalance} note={entering ? t.cloud.balanceKeys : pageSays !== null ? pageSays : balance === null ? t.cloud.balanceWhy : balance.from === 'thunder' ? [t.cloud.balanceReadAt(formatTime(balance.entered_at, t.dateLocale)), page?.state === 'ok' && page.ends_at ? t.cloud.portalUntil(new Date(page.ends_at).toLocaleDateString(t.dateLocale, { month: 'short', day: 'numeric' })) : null].filter((part) => part !== null).join(' · ') : t.cloud.balanceEnteredAt(`$${balance.entered_usd.toFixed(2)}`, formatTime(balance.entered_at, t.dateLocale))}>
           {entering ? (
             <AmountField sign="$" was={balance?.estimate_usd ?? null} label={t.cloud.balanceField} onClose={() => setEntering(false)} save={(usd) => run(() => api.thunderBalance(mcpUrl!, usd), t.cloud.balanceSaved).then(async (next) => { if (next !== undefined) await again(); return next; })} />
           ) : (
             <>
               {balance !== null && <span className="hpc-amount">{`$${Math.max(0, balance.estimate_usd).toFixed(2)}`}</span>}
-              <button type="button" className="btn btn-quiet btn-sm" onClick={() => setEntering(true)}>{balance === null ? t.cloud.balanceEnter : t.hpc.balanceUpdate}</button>
+              {page?.state === 'ok' ? <ActionButton className="btn btn-quiet btn-sm" disabled={underWay} onAction={() => portal('read')}>{t.hpc.readNow}</ActionButton>
+                : page !== undefined && <ActionButton className="btn btn-sm" title={t.cloud.portalHint} disabled={page.reading} onAction={() => portal('login')}>{t.cloud.portalSignIn}</ActionButton>}
+              {/* Read by itself: nothing to enter, unless the readings stopped. */}
+              {!underWay && !(balance?.from === 'thunder' && Date.now() - Date.parse(balance.entered_at) < 2 * 3600_000) && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setEntering(true)}>{balance === null ? t.cloud.balanceEnter : t.hpc.balanceUpdate}</button>}
+              {(page?.state === 'ok' || page?.state === 'signed_out') && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setLeaving(true)}>{t.hpc.portalForget}</button>}
             </>
           )}
         </Row>
       )}
+      {leaving && <ConfirmDialog title={t.cloud.portalForgetTitle} message={t.cloud.portalForgetMessage} confirmLabel={t.hpc.portalForget} onClose={() => setLeaving(false)} onConfirm={() => portal('forget')} />}
       {state !== null && <ThunderLimits state={state} onChanged={refresh} />}
     </Group>
   );

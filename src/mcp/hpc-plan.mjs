@@ -396,6 +396,13 @@ export function planMb(plan) {
  * node has room when its idle cores, free memory and free cards are each enough, and, for a
  * job that takes nodes whole, when nothing runs on it.
  */
+/** How many jobs of this size (one node each) find room now, several to a node where they fit. */
+export function slotsOn(plan, live) {
+  if (roomOn(plan, live) === undefined) return undefined;
+  const mb = planMb(plan);
+  return live.free.filter((node) => roomOn(plan, { ...live, free: [node] }) === 1)
+    .reduce((all, [cores, freeMb, gpus]) => all + (plan.exclusive ? 1 : Math.floor(Math.min(cores / plan.cpus, mb > 0 ? freeMb / mb : Infinity, plan.gpus > 0 ? gpus / plan.gpus : Infinity))), 0);
+}
 export function roomOn(plan, live) {
   if (live?.free === undefined || live.up === false) return undefined;
   const mb = planMb(plan);
@@ -456,7 +463,7 @@ export function roomNow(plan, lives) {
   if (nodes !== undefined) {
     if (nodes >= plan.nodes) return undefined;
     const elsewhere = Object.entries(lives).flatMap(([cluster, live]) => Object.entries(live ?? {}).filter(([name]) => (cluster !== plan.cluster || name !== plan.queue) && CLUSTERS[cluster]?.queues[name] !== undefined && !CLUSTERS[cluster].queues[name].test_only && !CLUSTERS[cluster].queues[name].arm && (CLUSTERS[cluster].queues[name].gpus > 0) === (plan.gpus > 0))
-      .map(([name, one]) => ({ queue: `${cluster}/${name}`, room: roomOn({ ...plan, cluster, queue: name }, one) ?? 0 }))).filter((one) => one.room >= plan.nodes).sort((a, b) => b.room - a.room);
+      .map(([name, one]) => ({ queue: `${cluster}/${name}`, room: roomOn({ ...plan, cluster, queue: name }, one) ?? 0 }))).filter((one) => one.room >= plan.nodes).sort((a, b) => byPlatform(a.queue.split('/')[0], b.queue.split('/')[0]) || b.room - a.room);
     return `no node of ${plan.queue} has room for it now, so it will wait${elsewhere.length > 0 ? `; room now: ${elsewhere.slice(0, 2).map((one) => `${one.queue} (${one.room} nodes)`).join(', ')}` : ''}`;
   }
   const here = free(lives[plan.cluster]?.[plan.queue]);
@@ -465,17 +472,20 @@ export function roomNow(plan, lives) {
   const others = Object.entries(CLUSTERS).flatMap(([cluster, site]) => Object.entries(site.queues)
     .filter(([name, spec]) => !spec.test_only && !spec.arm && (cluster !== plan.cluster || name !== plan.queue) && (spec.gpus > 0) === (plan.gpus > 0) && plan.mem_gb <= spec.mem_gb && plan.cpus <= spec.cores && plan.gpus <= (spec.gpus ?? 0))
     .map(([name]) => ({ queue: `${cluster}/${name}`, idle: free(lives[cluster]?.[name]) ?? 0 })))
-    .filter((one) => one.idle >= need * 2).sort((a, b) => b.idle - a.idle);
+    .filter((one) => one.idle >= need * 2).sort((a, b) => byPlatform(a.queue.split('/')[0], b.queue.split('/')[0]) || b.idle - a.idle);
   return `${plan.queue} has ${here} idle ${unit} now, so this will wait${others.length > 0 ? `; ${others.slice(0, 2).map((one) => `${one.queue} has ${one.idle}`).join(', ')}` : ''}`;
 }
 
-/** The same work on the other queues it could go to, strongest first: a plan for each. */
+/** The platforms in the order they are used: pi first, siyuan when pi has no room. */
+const byPlatform = (a, b) => Object.keys(CLUSTERS).indexOf(a) - Object.keys(CLUSTERS).indexOf(b);
+
+/** The same work on the other queues it could go to, those of pi first, the strongest first of each: a plan for each. */
 export function choicesFor(plan, lives = {}) {
   const own = CLUSTERS[plan.cluster].queues[plan.queue];
   if (own?.grade === undefined || plan.array) return [];
   return Object.entries(CLUSTERS).flatMap(([cluster, site]) => Object.entries(site.queues).map(([queue, spec]) => ({ cluster, queue, spec })))
     .filter(({ cluster, queue, spec }) => spec.grade !== undefined && (spec.gpus > 0) === (plan.gpus > 0) && (cluster !== plan.cluster || queue !== plan.queue) && lives[cluster]?.[queue]?.up !== false)
-    .sort((a, b) => b.spec.grade - a.spec.grade)
+    .sort((a, b) => byPlatform(a.cluster, b.cluster) || b.spec.grade - a.spec.grade)
     .flatMap(({ cluster, queue, spec }) => {
       const size = plan.gpus > 0 ? { gpus: plan.gpus } : { cpus: plan.cpus === own.cores ? spec.cores : plan.cpus };
       try {

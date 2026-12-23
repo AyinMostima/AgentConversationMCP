@@ -638,6 +638,15 @@ async function stop(exitCode) {
   process.exit(exitCode);
 }
 
+// A pipe or connection whose other end went away is no reason to end the service; anything else still is.
+process.on('uncaughtException', (error) => {
+  if (['EOF', 'EPIPE', 'ECONNRESET'].includes(error?.code) && ['write', 'read'].includes(error?.syscall)) {
+    console.error(`[WARN] a ${error.syscall} met a closed end and nothing took the error: ${error.stack}`);
+    return;
+  }
+  console.error(error);
+  process.exit(1);
+});
 process.on('SIGINT', () => void stop(0));
 process.on('SIGTERM', () => void stop(0));
 

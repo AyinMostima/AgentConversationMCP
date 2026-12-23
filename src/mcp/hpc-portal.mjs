@@ -6,9 +6,10 @@
 // the next visit and kept anew whenever the site changed it. A sign-in that ran out is said, or, when
 // the operator left account and password for it, made anew on the site's own form.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { passwordKeeper } from './hpc-secrets.mjs';
+import { writeSaved } from './durable.mjs';
 
 export const PORTAL = 'https://my.hpc.sjtu.edu.cn/dashboard/workplace';
 const iso = () => new Date().toISOString();
@@ -61,18 +62,18 @@ export function portalPrice(prices, cluster, queue, spec) {
 }
 
 /** Chrome, the one that takes its orders over pipes (Edge ends at once when asked to). */
-function browserOf(env) {
+export function browserOf(env) {
   // A copy of the environment is no longer blind to upper and lower case.
   const named = Object.fromEntries(Object.entries(env).map(([key, value]) => [key.toLowerCase(), value]));
   const roots = [named.programfiles, named['programfiles(x86)'], named.localappdata].filter(Boolean);
   return [env.ACM_HPC_BROWSER, ...roots.map((root) => join(root, 'Google', 'Chrome', 'Application', 'chrome.exe')), '/usr/bin/google-chrome', '/usr/bin/chromium'].find((path) => path && existsSync(path));
 }
 
-/** A browser on the profile, spoken to over two pipes that only this process holds: no port is open. */
-function openBrowser({ program, profile, shown, url }) {
+/** A browser on the profile, spoken to over two pipes that only this process holds: no port is open. `event` hears what it tells unasked. */
+export function openBrowser({ program, profile, shown, url, flags = [], event = () => undefined }) {
   const child = spawn(program, [
     `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync', '--disable-background-mode',
-    ...(shown ? ['--new-window', '--window-size=1100,860'] : ['--headless=new', '--mute-audio']), url,
+    ...(shown ? ['--new-window', '--window-size=1100,860'] : ['--headless=new', '--mute-audio']), ...flags, url,
   ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: !shown });
   const waiting = new Map();
   let count = 0;
@@ -94,6 +95,10 @@ function openBrowser({ program, profile, shown, url }) {
     for (let end = rest.indexOf(0); end >= 0; end = rest.indexOf(0)) {
       const message = JSON.parse(rest.subarray(0, end).toString('utf8'));
       rest = rest.subarray(end + 1);
+      if (message.id === undefined) {
+        event(message);
+        continue;
+      }
       const one = waiting.get(message.id);
       waiting.delete(message.id);
       if (message.error) one?.reject(new Error(message.error.message));
@@ -201,8 +206,7 @@ export function portalReader({ dir, env = process.env, say = () => undefined, no
   const saveAuto = (next) => {
     auto = next;
     mkdirSync(home, { recursive: true });
-    writeFileSync(`${autoFile}.part`, JSON.stringify(auto));
-    renameSync(`${autoFile}.part`, autoFile);
+    writeSaved(autoFile, JSON.stringify(auto));
   };
   let open;
   let work;
@@ -215,8 +219,7 @@ export function portalReader({ dir, env = process.env, say = () => undefined, no
   const save = (next) => {
     state = next;
     mkdirSync(home, { recursive: true });
-    writeFileSync(`${file}.part`, JSON.stringify(state));
-    renameSync(`${file}.part`, file);
+    writeSaved(file, JSON.stringify(state));
   };
   const onPortal = (at) => {
     try {

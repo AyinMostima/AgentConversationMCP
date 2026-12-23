@@ -967,7 +967,11 @@ export interface ColabPlaygroundStatus {
   opened?: boolean;
 }
 
+/** The sign-in to Thunder's web console, which alone tells the balance. */
+export interface ThunderPortal { state: 'none' | 'signing_in' | 'ok' | 'signed_out'; reading: boolean; at: string | null; /** When the site ends the sign-in. */ ends_at?: string | null; problem: string | null }
 export interface ThunderBalance {
+  /** Read from Thunder, or entered by the operator; entered_* is then the reading. */
+  from?: 'thunder' | 'entered';
   entered_usd: number;
   entered_at: string;
   estimate_usd: number;
@@ -1047,6 +1051,8 @@ export interface ThunderInstance {
   delete_at: string | null;
   remind_at: string | null;
   idle_since: string | null;
+  /** Not deleted for being idle until then (null: without end). */
+  protected?: { until: string | null; reason: string; by: string };
   drive: ThunderDrive;
   ssh: string | null;
   tnr: string | null;
@@ -1116,6 +1122,7 @@ export interface ThunderState {
   credit_alert: ThunderCreditAlert | null;
   /** Entered at the console (the API tells none), less what AGORA saw spent since. */
   balance?: ThunderBalance | null;
+  portal?: ThunderPortal;
   recent: ThunderRecent[];
   read_at: string;
 }
@@ -1344,12 +1351,14 @@ export interface Api {
   thunderCreate(mcpUrl: string, body: ThunderCreateArgs): Promise<{ instance?: ThunderInstance; preview?: Record<string, unknown> }>;
   thunderDelete(mcpUrl: string, key: string, force?: boolean): Promise<{ deleted: boolean }>;
   thunderKeep(mcpUrl: string, key: string, hours: number | null): Promise<{ instance: ThunderInstance }>;
+  thunderUnprotect(mcpUrl: string, key: string): Promise<{ instance: ThunderInstance }>;
   thunderPorts(mcpUrl: string, key: string, body: { add?: number[]; remove?: number[] }): Promise<{ instance: ThunderInstance }>;
   thunderDrive(mcpUrl: string, key: string, body: { action: 'mount' | 'unmount' | 'status'; remote?: string; path?: string }): Promise<{ drive: ThunderDrive }>;
   thunderSnapshot(mcpUrl: string, instance: string, name: string): Promise<{ snapshot: ThunderSnapshot }>;
   thunderDeleteSnapshot(mcpUrl: string, id: string): Promise<{ deleted: boolean }>;
   thunderStopSandbox(mcpUrl: string, id: string): Promise<{ stopped: boolean }>;
   thunderCreditAlert(mcpUrl: string, amountCents: number | null): Promise<{ alert: ThunderCreditAlert | null }>;
+  thunderPortal(mcpUrl: string, what: 'login' | 'read' | 'forget'): Promise<{ portal: ThunderPortal }>;
   thunderBalance(mcpUrl: string, usd: number | null): Promise<{ balance: ThunderBalance | null }>;
   /** The supercomputer: its state, and a change by its path under /connectors/hpc (most answer with the new state). */
   hpcState(mcpUrl: string): Promise<HpcState>;
@@ -1569,12 +1578,14 @@ export function createApi(token: string): Api {
     thunderCreate: (mcpUrl, body) => thunderRequest<{ instance?: ThunderInstance; preview?: Record<string, unknown> }>(mcpUrl, 'POST', '/connectors/thunder/instances', body),
     thunderDelete: (mcpUrl, key, force = false) => thunderRequest<{ deleted: boolean }>(mcpUrl, 'POST', `/connectors/thunder/instances/${encodeURIComponent(key)}/delete`, force ? { force } : {}),
     thunderKeep: (mcpUrl, key, hours) => thunderRequest<{ instance: ThunderInstance }>(mcpUrl, 'POST', `/connectors/thunder/instances/${encodeURIComponent(key)}/keep`, { hours }),
+    thunderUnprotect: (mcpUrl, key) => thunderRequest<{ instance: ThunderInstance }>(mcpUrl, 'POST', `/connectors/thunder/instances/${encodeURIComponent(key)}/keep`, { protect_hours: 0 }),
     thunderPorts: (mcpUrl, key, body) => thunderRequest<{ instance: ThunderInstance }>(mcpUrl, 'POST', `/connectors/thunder/instances/${encodeURIComponent(key)}/ports`, body),
     thunderDrive: (mcpUrl, key, body) => thunderRequest<{ drive: ThunderDrive }>(mcpUrl, 'POST', `/connectors/thunder/instances/${encodeURIComponent(key)}/drive`, body),
     thunderSnapshot: (mcpUrl, instance, name) => thunderRequest<{ snapshot: ThunderSnapshot }>(mcpUrl, 'POST', '/connectors/thunder/snapshots', { instance, name }),
     thunderDeleteSnapshot: (mcpUrl, id) => thunderRequest<{ deleted: boolean }>(mcpUrl, 'POST', `/connectors/thunder/snapshots/${encodeURIComponent(id)}/delete`),
     thunderStopSandbox: (mcpUrl, id) => thunderRequest<{ stopped: boolean }>(mcpUrl, 'POST', `/connectors/thunder/sandboxes/${encodeURIComponent(id)}/stop`),
     thunderCreditAlert: (mcpUrl, amountCents) => thunderRequest<{ alert: ThunderCreditAlert | null }>(mcpUrl, 'PUT', '/connectors/thunder/credit-alert', { amount_cents: amountCents }),
+    thunderPortal: (mcpUrl, what) => thunderRequest<{ portal: ThunderPortal }>(mcpUrl, 'POST', `/connectors/thunder/portal/${what}`),
     thunderBalance: (mcpUrl, usd) => thunderRequest<{ balance: ThunderBalance | null }>(mcpUrl, 'PUT', '/connectors/thunder/balance', { usd }),
     restartService: async (mcpUrl) => {
       // Opened through the tunnel, the page cannot reach the gateway port of the

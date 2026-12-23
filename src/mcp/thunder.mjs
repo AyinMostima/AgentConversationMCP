@@ -10,15 +10,14 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  writeFileSync,
-  renameSync,
-  chmodSync,
   rmSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { thunderPortal } from './thunder-portal.mjs';
 import { systemNotification } from './alerts.mjs';
 import { confOnly, driveUsable } from './thunder-setup.mjs';
+import { writeSaved } from './durable.mjs';
 
 const SCRIPTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'thunder');
 // Where Colab mounts Drive; Thunder instances mount it there too.
@@ -31,6 +30,8 @@ const DEFAULT_LIMITS = {
   max_gpus: null,
   max_per_hour_usd: 6,
 };
+/** The longest a session may protect a machine from being deleted for being idle, in one go. */
+const PROTECT_HOURS = 12;
 const DEFAULT_IDLE = {
   remind_after_hours: 3,
   auto_delete_after_hours: null,
@@ -167,19 +168,33 @@ export function spent24h(registry, now = Date.now()) {
   return spentBetween(registry, now - 24 * 3600_000, now);
 }
 
-// Thunder's API tells no balance: the operator enters it, and what AGORA saw spent since is
-// taken off. The trend has one point per hour over the last day (from the entry at the
-// earliest), so the console can draw where it is heading.
-export function balanceView(balance, registry, perHour, now = Date.now()) {
-  if (!balance || !Number.isFinite(Number(balance.usd))) return null;
+// The balance as Thunder's own console shows it: credit less what has accrued, in dollars. The answer
+// of /v1/invoices/upcoming is not in Thunder's published API, so anything unexpected is no balance.
+export function readBalance(invoice) {
+  if (Number.isFinite(invoice?.net_account_position_cents)) return round(invoice.net_account_position_cents / 100, 2);
+  if (Number.isFinite(invoice?.current_credit) && Number.isFinite(invoice?.upcoming_invoice?.subtotal))
+    return round(invoice.current_credit - invoice.upcoming_invoice.subtotal / 100, 2);
+  return undefined;
+}
+
+// The newer of what Thunder said and what the operator entered, less what AGORA saw spent since.
+// The trend has a point per hour over the last day: of a read balance the readings themselves (a
+// top-up shows in them), of an entered one what is worked out from the entry on.
+export function balanceView(entered, registry, perHour, now = Date.now(), read = null) {
+  const good = (one) => one && Number.isFinite(Number(one.usd)) && Number.isFinite(Date.parse(one.at));
+  const fromThunder = good(read) && (!good(entered) || Date.parse(read.at) >= Date.parse(entered.at));
+  const balance = fromThunder ? read : entered;
+  if (!good(balance)) return null;
   const setAt = new Date(balance.at).getTime();
   const at = (moment) => round(Number(balance.usd) - spentBetween(registry, setAt, moment), 2);
   const estimate = at(now);
   const from = Math.max(setAt, now - 24 * 3600_000);
   const trend = [];
-  for (let moment = from; moment < now; moment += 3600_000) trend.push(at(moment));
+  if (fromThunder) for (const [moment, usd] of read.trend ?? []) { if (moment >= now - 24 * 3600_000 && moment < setAt) trend.push(usd); }
+  else for (let moment = from; moment < now; moment += 3600_000) trend.push(at(moment));
   trend.push(estimate);
   return {
+    from: fromThunder ? 'thunder' : 'entered',
     entered_usd: Number(balance.usd),
     entered_at: balance.at,
     estimate_usd: estimate,
@@ -190,23 +205,14 @@ export function balanceView(balance, registry, perHour, now = Date.now()) {
 
 function atomic(path, value, mode, raw = false) {
   mkdirSync(join(path, '..'), { recursive: true });
-  const part = `${path}.part`;
-  writeFileSync(
-    part,
-    raw ? String(value) : `${JSON.stringify(value, null, 1)}\n`,
-  );
-  if (mode) chmodSync(part, mode);
-  renameSync(part, path);
+  writeSaved(path, raw ? String(value) : `${JSON.stringify(value, null, 1)}\n`, { mode });
 }
 function atomicText(path, value, mode) {
   mkdirSync(join(path, '..'), { recursive: true });
-  const part = `${path}.part`;
-  writeFileSync(part, `${String(value)}\n`);
-  if (mode) chmodSync(part, mode);
-  renameSync(part, path);
+  writeSaved(path, `${String(value)}\n`, { mode });
 }
 
-function runDefault(command, args, { input, timeoutMs = 120000 } = {}) {
+export function runDefault(command, args, { input, timeoutMs = 120000 } = {}) {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -234,6 +240,8 @@ function runDefault(command, args, { input, timeoutMs = 120000 } = {}) {
         timedOut,
       });
     });
+    // A program that ends before it has read its input is told by its exit code: without this the whole service ended.
+    child.stdin.on('error', () => undefined);
     if (input !== undefined) child.stdin.end(input);
     else child.stdin.end();
   });
@@ -257,6 +265,7 @@ export function startThunder({
   const dir = join(dataDir, 'thunder');
   const configFile = join(dir, 'config.json');
   const instancesFile = join(dir, 'instances.json');
+  const balanceFile = join(dir, 'balance.json');
   let config = {
     limits: { ...DEFAULT_LIMITS },
     idle: { ...DEFAULT_IDLE },
@@ -362,6 +371,50 @@ export function startThunder({
       );
     }
   }
+  // Asked at most every few minutes; a token that may not see it is asked again after an hour.
+  let balanceRead = null;
+  try {
+    if (existsSync(balanceFile)) balanceRead = JSON.parse(readFileSync(balanceFile, 'utf8'));
+  } catch {
+    balanceRead = null;
+  }
+  let balanceNext = 0;
+  let balanceAsking;
+  let balanceSaid;
+  function tookBalance(usd) {
+    const now = Date.now();
+    const trend = (balanceRead?.trend ?? []).filter(([moment]) => moment >= now - 24 * 3600_000);
+    if (trend.length === 0 || now - trend.at(-1)[0] >= 3600_000) trend.push([now, usd]);
+    balanceRead = { usd, at: new Date(now).toISOString(), trend };
+    atomic(balanceFile, balanceRead);
+  }
+  const portal = thunderPortal({ dir, parse: readBalance, onRead: tookBalance, env, say, notifyUser });
+  function refreshBalance() {
+    // The operator signed in to the web console: read there, which nobody waits for.
+    if (portal.on()) {
+      void portal.refresh();
+      return Promise.resolve();
+    }
+    if (balanceAsking !== undefined || Date.now() < balanceNext) return balanceAsking ?? Promise.resolve();
+    balanceAsking = (async () => {
+      try {
+        const usd = readBalance(await api('/v1/invoices/upcoming'));
+        if (usd === undefined) throw new Refusal('BALANCE_UNREADABLE', 'the answer holds no balance');
+        tookBalance(usd);
+        balanceNext = Date.now() + 5 * 60_000;
+        if (balanceSaid !== 'ok') say('[OK] Thunder balance is read from Thunder');
+        balanceSaid = 'ok';
+      } catch (error) {
+        balanceNext = Date.now() + (error.code === 'THUNDER_BUSY' ? 5 : 60) * 60_000;
+        if (balanceSaid !== error.code) say(`[WARN] Thunder balance could not be read (${error.code ?? 'FAILED'}): what the operator entered is used`);
+        balanceSaid = error.code;
+      } finally {
+        balanceAsking = undefined;
+      }
+    })();
+    return balanceAsking;
+  }
+  const balanceNow = (perHour) => balanceView(config.balance, registry, perHour, Date.now(), balanceRead);
   async function loadCatalog(force = false) {
     if (!force && pricing && Date.now() - catalogAt < 600000) return;
     [pricing, specs, status, templates] = await Promise.all([
@@ -637,18 +690,37 @@ export function startThunder({
       const idle = x.idle?.since ? Math.round((now - new Date(x.idle.since).getTime()) / 60_000) : 0;
       return `${x.name} $${x.per_hour}/h ${hours.toFixed(1)} h${idle > 0 ? ` idle ${idle} min` : ''}`;
     });
-    return `${parts.length > 0 ? `Yours: ${parts.join('; ')}. ` : ''}All: $${used.per_hour}/h of $${config.limits.max_per_hour_usd ?? '-'}. Delete once results are on Drive and checked; AGORA deletes after ${config.idle.idle_minutes} idle minutes.`;
+    return `${parts.length > 0 ? `Yours: ${parts.join('; ')}. ` : ''}All: $${used.per_hour}/h of $${config.limits.max_per_hour_usd ?? '-'}. Delete once results are on Drive and checked; AGORA deletes after ${config.idle.idle_minutes} idle minutes${parts.length > 0 ? `; needed through checks or a build: op keep {instance, protect_hours (at most ${PROTECT_HOURS}, again when over; 0 ends it), reason}` : ''}.`;
+  }
+  /** Kept from being deleted for being idle, by its session for a time or by the operator (until null: without end). */
+  function guarded(instance, now = Date.now()) {
+    const guard = instance.protect;
+    return guard !== undefined && guard !== null && (guard.until === null || new Date(guard.until).getTime() > now);
+  }
+  /** Since when it counts as idle: not before its protection was over. */
+  function idleFrom(instance) {
+    return Math.max(new Date(instance.idle.since).getTime(), instance.protect?.until ? new Date(instance.protect.until).getTime() : 0);
+  }
+  /** A session is at work there: the idle clock starts again. */
+  function attended(instance) {
+    if (instance.idle === undefined) return;
+    delete instance.idle.since;
+    instance.idle.warned = false;
   }
   // Whether AGORA's own check found an instance idle for at least idle_minutes.
   function idleLong(instance, now = Date.now()) {
-    return Boolean(instance.idle?.since) &&
-      now - new Date(instance.idle.since).getTime() >= Number(config.idle.idle_minutes) * 60_000;
+    return Boolean(instance.idle?.since) && !guarded(instance, now) &&
+      now - idleFrom(instance) >= Number(config.idle.idle_minutes) * 60_000;
   }
+  // Made outside AGORA (Thunder's console, its CLI, another computer): the operator alone decides when it goes.
+  const foreign = (instance) => !instance.by || instance.by === 'elsewhere';
   // Instances change only by their own session, with two exceptions, since the session that
   // made one (often a worker that has ended) may no longer be there to act: any session may
   // keep one longer, and delete one AGORA has found idle. Its own session is told then.
   function ensureMine(instance, who, op = 'change') {
     if (who === 'operator' || instance.by === 'operator') return false;
+    if (foreign(instance) && op === 'delete')
+      throw new Refusal('NOT_YOURS', 'that Thunder instance was not made by AGORA: only the operator deletes it', {}, 403);
     if (instance.by?.session_id === who.session_id) return false;
     if (op === 'keep' || (op === 'delete' && idleLong(instance))) return true;
     throw new Refusal(
@@ -1110,26 +1182,44 @@ export function startThunder({
     if (op === 'keep') {
       const i = resolveInstance(a.instance);
       const forOther = !operator && ensureMine(i, who, 'keep');
+      if (!operator && foreign(i) && a.hours != null)
+        throw new Refusal('NOT_YOURS', 'that Thunder instance was not made by AGORA: only the operator sets when it is deleted (keep without hours is fine)', {}, 403);
+      const guard = a.protect_hours === undefined ? undefined : Number(a.protect_hours);
+      const reason = short(typeof a.reason === 'string' ? a.reason.trim() : '', 160);
+      if (guard !== undefined && (!Number.isFinite(guard) || guard < 0 || guard > PROTECT_HOURS))
+        throw new Refusal('INVALID_ARGUMENT', `protect_hours is 0 to ${PROTECT_HOURS}; ask again when it is over`);
+      if (guard > 0 && reason === '')
+        throw new Refusal('INVALID_ARGUMENT', 'reason says what the machine is kept for (the operator sees it)');
       // Kept on purpose: the idle clock starts again.
-      if (i.idle) {
-        delete i.idle.since;
-        i.idle.warned = false;
-      }
-      i.delete_at =
-        a.hours == null
-          ? null
-          : new Date(Date.now() + Number(a.hours) * 3600_000).toISOString();
+      attended(i);
+      if (guard === undefined || a.hours !== undefined)
+        i.delete_at =
+          a.hours == null
+            ? null
+            : new Date(Date.now() + Number(a.hours) * 3600_000).toISOString();
+      if (guard === 0) delete i.protect;
+      else if (guard !== undefined) {
+        i.protect = { until: new Date(Date.now() + guard * 3600_000).toISOString(), reason, by: operator ? 'operator' : (who.window ?? who.label), at: new Date().toISOString() };
+        // A time set for its end before that gives way.
+        if (i.delete_at && i.delete_at < i.protect.until) {
+          i.delete_at = i.protect.until;
+          delete i.warned_at;
+        }
+      } else if (operator) i.protect = { until: i.delete_at, reason: '', by: 'operator', at: new Date().toISOString() };
       i.remind_at = new Date(
         Date.now() + config.idle.remind_after_hours * 3600_000,
       ).toISOString();
       saveRegistry();
       await postState();
-      if (forOther) await tellOwner(i, who, a.hours == null ? 'kept without an end' : `kept for ${a.hours} more hours`);
+      if (forOther) await tellOwner(i, who, guard !== undefined ? (guard === 0 ? 'no longer protected from being deleted when idle' : `protected from being deleted when idle for ${guard} h (${reason})`) : a.hours == null ? 'kept without an end' : `kept for ${a.hours} more hours`);
       return { instance: i };
     }
     if (op === 'run') {
       const i = resolveInstance(a.instance);
-      if (!operator) ensureMine(i, who);
+      if (!operator) {
+        ensureMine(i, who);
+        attended(i);
+      }
       const timeoutSec = Math.min(
         900,
         Math.max(1, Number(a.timeout_sec ?? 120)),
@@ -1291,6 +1381,8 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
             );
           }
         }
+        if (setup.ready) await refreshBalance();
+        const left = balanceNow(stateView(true).per_hour);
         return {
           status: 200,
           ok: true,
@@ -1300,6 +1392,7 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
                 limits: config.limits,
                 used: stateView(true),
                 room: stateView(true).room,
+                ...(left === null ? {} : { balance: { usd: left.estimate_usd, hours_left: left.hours_left, from: left.from, at: left.entered_at } }),
                 instances: Object.values(listed).map((x) =>
                   shapeInstance(x, who.result.session_id),
                 ),
@@ -1438,6 +1531,9 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
   async function tick() {
     if (tickBusy || stopped) return;
     tickBusy = true;
+    // Read while nobody looks, too: that is what the trend is drawn from.
+    if (portal.on()) void portal.refresh();
+    else if (liveTokenState === 'ok' && !(Date.now() - Date.parse(balanceRead?.at) < 30 * 60_000)) void refreshBalance();
     const now = Date.now();
     try {
       for (const item of Object.values(registry)) {
@@ -1486,7 +1582,7 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
           }
         }
         const idleCheckMs = Math.min(
-          10 * 60_000,
+          5 * 60_000,
           Math.max(1000, Number(config.idle.idle_minutes) * 60_000),
         );
         if (
@@ -1515,11 +1611,14 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
               item.idle.warned = false;
             }
             // Ten minutes before it is deleted for being idle, its session hears so once.
-            const idleFor = item.idle.since ? (now - new Date(item.idle.since).getTime()) / 60_000 : 0;
+            const idleFor = item.idle.since ? (now - idleFrom(item)) / 60_000 : 0;
             const limitMinutes = Number(config.idle.idle_minutes);
-            if (idle && config.idle.idle_action === 'delete' && !item.idle.warned && idleFor >= Math.max(5, limitMinutes - 10) && idleFor < limitMinutes) {
+            // One made outside AGORA is never deleted for being idle: the operator hears of it once.
+            // One its session (or the operator) protects stays too.
+            const action = guarded(item, now) ? 'off' : config.idle.idle_action === 'delete' && foreign(item) ? 'remind' : config.idle.idle_action;
+            if (idle && action === 'delete' && !item.idle.warned && idleFor >= Math.max(5, limitMinutes - 10) && idleFor < limitMinutes) {
               item.idle.warned = true;
-              await tell(item, `${item.name} has been idle for ${Math.round(idleFor)} minutes and will be deleted in about ${Math.round(limitMinutes - idleFor)} minutes. Delete it now if its results are on Drive; thunder_call keep resets the idle clock if it must stay.`);
+              await tell(item, `${item.name} has been idle for ${Math.round(idleFor)} minutes and will be deleted in about ${Math.round(limitMinutes - idleFor)} minutes. Delete it now if its results are on Drive; if it must stay, for checks or a build say, thunder_call keep {instance, protect_hours (at most ${PROTECT_HOURS}), reason} protects it.`);
             }
             // A GPU machine running CPU work only, for half an hour: said once, with a cheaper choice.
             item.use ??= {};
@@ -1534,17 +1633,17 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
             if (
               idle &&
               item.idle.since &&
-              now - new Date(item.idle.since).getTime() >=
+              now - idleFrom(item) >=
                 Number(config.idle.idle_minutes) * 60_000
             ) {
-              if (config.idle.idle_action === 'delete')
+              if (action === 'delete')
                 await remove(
                   { instance: item.uuid, yes: true },
                   'operator',
                   true,
                 );
               else if (
-                config.idle.idle_action === 'remind' &&
+                action === 'remind' &&
                 !item.idle.reminded
               ) {
                 item.idle.reminded = true;
@@ -1607,6 +1706,7 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
       http_ports: item.httpPorts ?? entry?.httpPorts ?? [],
       spent_usd: round(hours * Number(entry?.per_hour ?? 0), 2),
       idle_since: entry?.idle?.since ?? null,
+      ...(entry && guarded(entry) ? { protected: { until: entry.protect.until, reason: entry.protect.reason, by: entry.protect.by } } : {}),
       tnr: `tnr connect ${item.id}`,
       ssh:
         item.ip && item.port
@@ -1652,6 +1752,7 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
     let sandboxes = null;
     let creditAlert = null;
     if (setup.ready) {
+      await refreshBalance();
       try {
         sandboxes = (await api('/v1/sandboxes?limit=100')).sandboxes ?? [];
       } catch {
@@ -1688,7 +1789,7 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
           : null,
         sandboxes,
         credit_alert: creditAlert,
-        balance: balanceView(config.balance, registry, used.per_hour),
+        balance: balanceNow(used.per_hour),
         read_at: new Date().toISOString(),
     };
   }
@@ -1718,7 +1819,8 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
     if (method !== 'GET') consoleStale = true;
     try {
       if (method === 'GET' && path === '/connectors/thunder') {
-        return { status: 200, body: await consoleViewNow() };
+        // The view is some seconds old; a sign-in under way and the balance it brings are not.
+        return { status: 200, body: { ...await consoleViewNow(), portal: portal.view(), balance: balanceNow(stateView(true).per_hour) } };
       }
       if (path === '/connectors/thunder/settings' && method === 'POST') {
         validateSettings(body ?? {});
@@ -1741,13 +1843,20 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
             true,
           ),
         };
+      if (parts[2] === 'portal' && method === 'POST') {
+        if (parts[3] === 'login') await portal.signIn();
+        else if (parts[3] === 'forget') await portal.forget();
+        else if (parts[3] === 'read') await Promise.race([portal.refresh(0), new Promise((go) => setTimeout(go, 4000))]);
+        else throw new Refusal('NOT_FOUND', 'portal takes login, read and forget', {}, 404);
+        return { status: 200, body: { portal: portal.view() } };
+      }
       if (path === '/connectors/thunder/balance' && method === 'PUT') {
         const usd = body?.usd;
         if (usd !== null && (!Number.isFinite(Number(usd)) || Number(usd) < 0 || Number(usd) > 1_000_000))
           throw new Refusal('INVALID_ARGUMENT', 'usd is the account balance in dollars, or null to clear it');
         config = { ...config, balance: usd === null ? null : { usd: round(Number(usd), 2), at: new Date().toISOString() } };
         saveConfig();
-        return { status: 200, body: { balance: balanceView(config.balance, registry, stateView(true).per_hour) } };
+        return { status: 200, body: { balance: balanceNow(stateView(true).per_hour) } };
       }
       if (path === '/connectors/thunder/credit-alert' && method === 'PUT')
         return {
@@ -1899,6 +2008,10 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
           return { state: 'none', why: error.message };
         }
       },
+      /** A session ran, sent or fetched something there. */
+      attended(name) {
+        attended(resolveInstance(name));
+      },
       secrets: () => secrets(),
       jobsOn(fn) {
         jobsOn = fn;
@@ -1906,6 +2019,7 @@ echo PARK_LISTED\n`, '', (hash ? 4 * 3600 : 300) * 1000);
     },
     async stop() {
       stopped = true;
+      await portal.stop();
       clearTimeout(first);
       clearInterval(timer);
       clearInterval(ticker);

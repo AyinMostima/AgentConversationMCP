@@ -30,6 +30,7 @@ import {
   CloudTime,
   type CloudFold,
   type CloudTone,
+  useReadNow,
 } from './CloudParts';
 import {
   ActionButton,
@@ -37,6 +38,7 @@ import {
   Pill,
   Segmented,
   formatFullTime,
+  formatTime,
 } from './format';
 import { useI18n } from './i18n';
 
@@ -108,8 +110,8 @@ const STATUS_WARN = ['RESTORING', 'CREATING', 'DELETING', 'PENDING', 'STOPPED', 
 // Under a day of balance left at the current rate: the tile says so in amber.
 const LOW_HOURS = 24;
 
-// The balance tile. Thunder's API tells no balance: the operator enters it once, in the
-// settings, and AGORA takes off what it records being spent.
+// The balance tile: as read from Thunder, or, where the token may not see it, as the operator entered
+// it in the settings less what AGORA records being spent.
 function BalanceTile({ state }: { state: ThunderState }) {
   const { t } = useI18n();
   const { openSettings } = useConsole();
@@ -128,13 +130,13 @@ function BalanceTile({ state }: { state: ThunderState }) {
     <CloudTile
       label={t.cloud.tileBalance}
       value={money(Math.max(0, balance.estimate_usd))}
-      sub={gone ? t.cloud.balanceGone : lasts !== null ? <span title={t.cloud.lastsShortTitle(lasts, `${money(perHour)}${t.cloud.perHourUnit}`)}>{t.cloud.lastsShort(lasts)}</span> : t.cloud.notSpending}
+      sub={gone ? (balance.from === 'thunder' ? t.cloud.balanceGoneRead : t.cloud.balanceGone) : lasts !== null ? <span title={t.cloud.lastsShortTitle(lasts, `${money(perHour)}${t.cloud.perHourUnit}`)}>{t.cloud.lastsShort(lasts)}</span> : t.cloud.notSpending}
       alert={gone}
       warn={low}
     >
       <div className="cloud-balance-foot">
         {balance.trend.length >= 3 && <CloudSpark points={balance.trend.map((value, index) => [index * 3600, value] as [number, number])} label={t.cloud.balanceTrend(money(balance.trend[0]), money(balance.estimate_usd))} />}
-        {gone && go(true, t.hpc.balanceUpdate)}
+        {state.portal?.state === 'signed_out' ? go(true, t.hpc.portalAgain) : gone && balance.from !== 'thunder' && go(true, t.hpc.balanceUpdate)}
       </div>
     </CloudTile>
   );
@@ -260,9 +262,11 @@ function InstanceRow({
         ? t.thunder.ownerElsewhere
         : instance.by;
   // Idle and still charged: amber, with how long it has been so.
+  const now = useReadNow();
   const idleAt = instance.idle_since === null ? NaN : Date.parse(instance.idle_since);
   const idle = instance.idle_since !== null;
-  const idleText = Number.isFinite(idleAt) ? t.cloud.idleFor(t.running.duration(Math.max(0, Math.round((Date.now() - idleAt) / 1000)))) : t.cloud.idle;
+  const idleText = Number.isFinite(idleAt) ? t.cloud.idleFor(t.running.duration(Math.max(0, Math.round((now - idleAt) / 1000)))) : t.cloud.idle;
+  const guard = instance.protected;
   const unsent = instance.drive.state === 'unsent';
   const mounted = instance.drive.state !== 'none' && !unsent;
   const tone: CloudTone =
@@ -278,12 +282,14 @@ function InstanceRow({
       name={instance.name}
       hardware={t.thunder.gpuCount(instance.display || instance.spec, instance.gpus)}
       note={
-        mounted || unsent || idle ? (
+        mounted || unsent || idle || guard !== undefined ? (
           <>
             {mounted && t.thunder.driveMounted}
             {unsent && t.thunder.driveUnsent}
             {(mounted || unsent) && idle && ' \u00b7 '}
             {idle && <span className="cloud-left is-warn" title={t.cloud.idleSince(shortTime(instance.idle_since))}>{idleText}</span>}
+            {(mounted || unsent || idle) && guard !== undefined && ' \u00b7 '}
+            {guard !== undefined && <span title={guard.reason === '' ? guard.by : `${guard.by}: ${guard.reason}`}>{guard.until === null ? t.thunder.guarded : t.thunder.guardedUntil(formatTime(guard.until, t.dateLocale))}</span>}
           </>
         ) : undefined
       }
@@ -363,6 +369,7 @@ function InstanceRow({
             api.thunderKeep(data.service.mcp_url!, instance.key, hours),
           )
         }
+        onUnprotect={() => action(() => api.thunderUnprotect(data.service.mcp_url!, instance.key))}
         onSnapshot={() => setSnapshotOpen(true)}
         onDrive={(remote) =>
           action(() =>
@@ -403,6 +410,7 @@ function InstanceDetails({
   copied,
   onCopy,
   onKeep,
+  onUnprotect,
   onSnapshot,
   onDrive,
   onDelete,
@@ -415,6 +423,7 @@ function InstanceDetails({
   copied: string;
   onCopy: (value: string) => void;
   onKeep: (hours: number | null) => Promise<unknown>;
+  onUnprotect: () => Promise<unknown>;
   onSnapshot: () => void;
   onDrive: (remote?: string) => Promise<unknown>;
   onDelete: () => void;
@@ -541,6 +550,16 @@ function InstanceDetails({
         >
           {t.thunder.keepUntilRemoved}
         </ActionButton>
+        {instance.protected !== undefined && (
+          <ActionButton
+            className="btn btn-quiet btn-sm"
+            disabled={disabled}
+            title={instance.protected.reason === '' ? instance.protected.by : `${instance.protected.by}: ${instance.protected.reason}`}
+            onAction={onUnprotect}
+          >
+            {t.thunder.unprotect}
+          </ActionButton>
+        )}
         <button
           type="button"
           className="btn btn-quiet btn-sm"

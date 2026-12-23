@@ -224,6 +224,11 @@ export function createFakeThunderApi({ token = 'test-token', state = {}, port = 
       return;
     }
 
+    if (path === '/v1/invoices/upcoming' && request.method === 'GET') {
+      if (state.balanceCents === undefined) return sendJson(response, 403, { error: 'forbidden' });
+      return sendJson(response, 200, { card_on_file: false, current_credit: 80, net_account_position_cents: state.balanceCents });
+    }
+
     if (path === '/v1/credit-alert') {
       if (request.method === 'GET') {
         sendJson(response, 200, { alert: state.alert ?? null });
@@ -268,6 +273,7 @@ export function createFakeThunderApi({ token = 'test-token', state = {}, port = 
       quotaError = error;
     },
     instances,
+    state,
     loseAnswers(count = 1) { lost = count; },
     setGarbage(value = true) { garbage = value; },
     hide(uuids) { hidden = uuids; },

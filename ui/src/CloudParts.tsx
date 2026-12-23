@@ -1,7 +1,8 @@
 // The parts every provider on the Cloud compute page is built from, so that Colab and
 // Thunder read the same way: a card with a head line, one row of tiles, one list of
 // machines in one row format, and the secondary material behind chips at the foot.
-import { useState, type ReactNode } from 'react';
+import { createContext, useContext, useState, type ReactNode } from 'react';
+import { isOld } from './cached';
 import { MoreButton } from './format';
 import { useI18n } from './i18n';
 
@@ -85,9 +86,18 @@ export function CloudSpark({ points, label, width = 120, height = 26 }: { points
 }
 
 /** A machine's time: how long it has run, and how long until it is removed or stopped by itself, as text over one bar. */
+/** When what a block shows was read. */
+export const ReadAt = createContext<number | null>(null);
+
+/** Now, or when the reading was made where that is long ago: a machine deleted since is not "idle for an hour". */
+export function useReadNow(): number {
+  const at = useContext(ReadAt);
+  return at !== null && isOld(at) ? at : Date.now();
+}
+
 export function CloudTime({ start, end, noEnd, endTitle }: { start: string | null; end: string | null; noEnd: string; endTitle?: string }) {
   const { t } = useI18n();
-  const now = Date.now();
+  const now = useReadNow();
   const began = start === null ? NaN : Date.parse(start);
   const ends = end === null ? NaN : Date.parse(end);
   const up = Number.isFinite(began) ? Math.max(0, Math.round((now - began) / 1000)) : null;

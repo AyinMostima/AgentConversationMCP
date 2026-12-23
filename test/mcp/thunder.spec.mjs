@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it, after, before } from 'node:test';
 import { startFakeThunderApi } from '../support/fake-thunder-api.mjs';
-import { balanceView, cpuOnlyReading, estimatePerHour, idleReading, shapeCatalog, scrub, spentBetween } from '../../src/mcp/thunder.mjs';
+import { balanceView, readBalance, cpuOnlyReading, estimatePerHour, idleReading, shapeCatalog, scrub, spentBetween } from '../../src/mcp/thunder.mjs';
 import { callTool, connectClient, freePort, repoRoot, startService } from '../support/service.mjs';
 
 const runFile = promisify(execFile);
@@ -84,6 +84,21 @@ describe('Thunder test support and pure gateway helpers', () => {
     assert.deepEqual([view.estimate_usd, view.hours_left, view.trend], [96, 48, [100, 98, 96]]);
     assert.equal(balanceView(null, registry, 2, now), null);
     assert.equal(balanceView({ usd: 10, at: '2026-12-20T10:00:00Z' }, {}, 0, now).hours_left, null);
+    assert.equal(view.from, 'entered');
+  });
+
+  it('takes the balance Thunder says, and what was entered only when that is newer', () => {
+    assert.equal(readBalance({ net_account_position_cents: -195, current_credit: 3 }), -1.95);
+    assert.equal(readBalance({ current_credit: 80, upcoming_invoice: { subtotal: 1250 } }), 67.5);
+    for (const other of [undefined, {}, { current_credit: 80 }, { net_account_position_cents: null }]) assert.equal(readBalance(other), undefined);
+    const now = Date.parse('2026-12-20T12:00:00Z');
+    const registry = { a: { per_hour: 2, created_at: '2026-12-20T08:00:00Z' } };
+    const read = { usd: 40, at: '2026-12-20T11:30:00Z', trend: [[Date.parse('2026-12-18T11:00:00Z'), 9], [Date.parse('2026-12-20T09:00:00Z'), 10], [Date.parse('2026-12-20T10:30:00Z'), 42]] };
+    const view = balanceView({ usd: 100, at: '2026-12-20T10:00:00Z' }, registry, 2, now, read);
+    // Half an hour since at $2; the top-up between the readings stays visible, the old one is gone.
+    assert.deepEqual([view.from, view.estimate_usd, view.trend], ['thunder', 39, [10, 42, 39]]);
+    assert.equal(balanceView({ usd: 100, at: '2026-12-20T11:45:00Z' }, registry, 2, now, read).from, 'entered');
+    assert.equal(balanceView(null, registry, 2, now, read).from, 'thunder');
   });
 
   it('keeps the drive scripts valid bash', async (t) => {
@@ -503,19 +518,26 @@ describe('Thunder gateway service contract', { concurrency: false }, () => {
       mcpPort: Number(new URL(service.mcpBase).port),
       corePort: Number(new URL(service.coreUrl).port),
     };
+    // A token that may not see the balance (403): there is none until it is entered.
+    const unread = await fetch(`${service.mcpBase}/connectors/thunder`, { headers: { 'x-acm-admin-token': service.adminToken } }).then((response) => response.json());
+    assert.equal(unread.result.balance, null);
+    api.state.balanceCents = 4200;
     await service.stop();
     service = await startService({ dataDir, ...ports });
     const restarted = await fetch(`${service.mcpBase}/connectors/thunder`, {
       headers: { 'x-acm-admin-token': service.adminToken },
     }).then((response) => response.json());
     assert.equal(restarted.result.setup.ready, true);
+    assert.equal(restarted.result.balance.from, 'thunder');
+    assert.ok(Math.abs(restarted.result.balance.entered_usd - 42) < 0.01, JSON.stringify(restarted.result.balance));
     // The balance is entered at the console; a bad one is refused.
     const entered = await fetch(`${service.mcpBase}/connectors/thunder/balance`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json', 'x-acm-admin-token': service.adminToken },
       body: JSON.stringify({ usd: 50 }),
     }).then((response) => response.json());
-    assert.equal(entered.result.balance.entered_usd, 50);
+    // Entered after the last reading: it counts until the next one.
+    assert.deepEqual([entered.result.balance.entered_usd, entered.result.balance.from], [50, 'entered']);
     const refused = await fetch(`${service.mcpBase}/connectors/thunder/balance`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json', 'x-acm-admin-token': service.adminToken },

@@ -24,6 +24,7 @@ import { join } from 'node:path';
 import { systemNotification } from './alerts.mjs';
 import { AUTH_KINDS, AUTH_MODES, LINK_LOOKBACK_MS, authCommands, driveAdvice, driveResult, filled, pendingDriveLink, runCommand, validRuntime, vmResult } from './colab-auth.mjs';
 import { shortName } from './cockpit.mjs';
+import { writeSaved } from './durable.mjs';
 
 export const COLAB_TOOLS = new Set(['colab_status', 'colab_call', 'colab_grab', 'colab_keep_alive', 'colab_auth']);
 export const HARDWARE = ['CPU', 'T4', 'L4', 'G4', 'A100', 'H100', 'V5E1', 'V6E1'];
@@ -232,7 +233,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       mkdirSync(dataDir, { recursive: true });
       const saved = [...jobs.values()].filter(active);
       if (reauthUntil > Date.now()) saved.push({ kind: 'reauth_pause', until: reauthUntil });
-      writeFileSync(jobsFile, `${JSON.stringify(saved, null, 1)}\n`);
+      writeSaved(jobsFile, `${JSON.stringify(saved, null, 1)}\n`);
     } catch {
       // Kept in memory all the same; only a restart would lose it.
     }

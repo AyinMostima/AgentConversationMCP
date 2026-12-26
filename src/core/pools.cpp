@@ -709,6 +709,10 @@ json AccountPools::link(const json& args) {
         }
         // Said of the folder, not of the account.
         linked.no_tools = entry.contains("no_tools") && entry.at("no_tools").is_boolean() && entry.at("no_tools").get<bool>();
+        linked.signed_out = entry.contains("signed_out") && entry.at("signed_out").is_boolean() && entry.at("signed_out").get<bool>();
+        if (const std::string until = text(entry, "sign_in_until", 30); looks_like_time(until)) {
+            linked.sign_in_until = normal_time(until);
+        }
         spoken.insert(app);
         const std::string key = key_of(app, pool);
         folders[key] = std::move(linked);

@@ -10,14 +10,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { instancesOf, lacksAgora, poolOf, quotaOf, quotaProblem, readAccounts, shortName, wantsRefresh } from '../../src/mcp/cockpit.mjs';
+import { instancesOf, lacksAgora, poolOf, quotaOf, quotaProblem, readAccounts, renewalLog, shortName, signInOf, steadyReset, wantsRefresh } from '../../src/mcp/cockpit.mjs';
+import { findSignInProblems } from '../../src/mcp/alerts.mjs';
 import { accountOf } from '../../src/mcp/hook.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
@@ -379,6 +380,77 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     await waitFor(async () => (await pool('cli-key'))?.no_agora_tools === undefined, 15000, 'the flag to go once the entry is there');
   });
 
+  it('does not put an account last because one newer reading of its quota failed', async () => {
+    writeFileSync(join(state, 'stale'), '');
+    await waitFor(async () => (await pool('cli-bbb'))?.quota_problem?.reason === 'stale', 15000, 'the failed reading to be told');
+    const read = await pool('cli-bbb');
+    assert.deepEqual([read.quota.left_percent, read.last_resort], [95, undefined], 'what was read a minute ago still counts');
+    rmSync(join(state, 'stale'));
+    await waitFor(async () => (await pool('cli-bbb'))?.quota_problem === undefined, 15000, 'the reading to be sound again');
+  });
+
+  it('starts nothing under a folder whose sign-in Cockpit renewed and that has run out since', async () => {
+    const day = 86_400_000;
+    const home = folder('cli-bbb');
+    const written = (ago) => {
+      writeFileSync(join(home, 'auth.json'), '{}');
+      utimesSync(join(home, 'auth.json'), new Date(Date.now() - ago), new Date(Date.now() - ago));
+    };
+    const renewed = (ago) => {
+      const at = new Date(Date.now() - ago).toISOString().replace('Z', '123456+00:00');
+      mkdirSync(join(cockpit, 'logs'), { recursive: true });
+      appendFileSync(join(cockpit, 'logs', 'app.log.2026-12-24'), `${at}  INFO Codex Token Authority 开始刷新: account_id=codex_b, email=x, reason=TokenKeeper 授权保活\n${at}  INFO Codex Token Authority 刷新成功: account_id=codex_b, generation=2\n`);
+    };
+    writeFileSync(join(home, '.cockpit_codex_auth.json'), JSON.stringify({ credential_account_id: 'codex_b' }));
+    written(9 * day);
+    renewed(day);
+    await waitFor(async () => (await pool('cli-bbb'))?.sign_in_until !== undefined, 15000, 'the outdated sign-in to be told');
+    const soonOut = await pool('cli-bbb');
+    assert.ok(soonOut.room > 0);
+    assert.ok(Math.abs(Date.parse(soonOut.sign_in_until) - Date.now() - day) < 60_000, soonOut.sign_in_until);
+    // The same account under a folder with the current sign-in: that one is started under, not the older copy.
+    const { DatabaseSync } = await import('node:sqlite').catch(() => ({}));
+    if (DatabaseSync !== undefined) {
+      const rows = (work) => {
+        const database = new DatabaseSync(join(cockpit, 'instance_registry.sqlite'));
+        work(database);
+        database.close();
+      };
+      mkdirSync(folder('cli-new'), { recursive: true });
+      writeFileSync(join(folder('cli-new'), 'config.toml'), withAgora);
+      rows((database) => database.prepare('INSERT INTO instance_profiles VALUES (?, ?, ?, ?, ?, ?)').run('codex_instances.json', 90, 'cli-new', folder('cli-new'), 'codex_b', '{}'));
+      await waitFor(async () => (await pool('cli-new')) !== undefined, 15000, 'the new folder to be told');
+      await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'cli-bbb', priority: 'first' });
+      const next = (await call(claude, 'running_load')).result.applications.find((application) => application.app === 'codex');
+      assert.ok(next.pools.find((entry) => entry.pool === 'cli-bbb').room > 0);
+      assert.ok(![next.start_under, ...(next.start_order ?? [])].includes('cli-bbb'), JSON.stringify([next.start_under, next.start_order]));
+      await service.admin('PUT', '/api/v1/running/pools', { app: 'codex', pool: 'cli-bbb', priority: null });
+      rows((database) => database.prepare('DELETE FROM instance_profiles WHERE instance_id = ?').run('cli-new'));
+      rmSync(folder('cli-new'), { recursive: true, force: true });
+      await waitFor(async () => (await pool('cli-new')) === undefined, 15000, 'the new folder to be gone');
+    }
+    written(10.5 * day);
+    await waitFor(async () => (await pool('cli-bbb'))?.signed_out === true, 15000, 'the folder to be told as signed out');
+    const load = (await call(claude, 'running_load')).result;
+    const codex = load.applications.find((application) => application.app === 'codex');
+    assert.equal(codex.pools.find((entry) => entry.pool === 'cli-bbb').room, 0);
+    assert.notEqual(codex.start_under, 'cli-bbb');
+    assert.ok(!(codex.start_order ?? []).includes('cli-bbb'));
+    assert.match(load.advice, /signed_out/);
+    // A prepaid key as old as that stays usable.
+    writeFileSync(join(folder('cli-key'), 'auth.json'), '{}');
+    utimesSync(join(folder('cli-key'), 'auth.json'), new Date(Date.now() - 30 * day), new Date(Date.now() - 30 * day));
+    writeFileSync(join(folder('cli-key'), '.cockpit_codex_auth.json'), JSON.stringify({ account_id: 'codex_key' }));
+    writeFileSync(join(cockpit, 'config.json'), JSON.stringify({ token_keeper_enabled: true }));
+    const told = (await readAccounts({ dataDir: cockpit })).accounts;
+    assert.equal(told.find((entry) => entry.pool === 'cli-bbb').signed_out, true);
+    assert.equal(told.find((entry) => entry.pool === 'cli-key').signed_out, undefined);
+    // Started in Cockpit: the current sign-in is in the folder.
+    written(0);
+    await waitFor(async () => (await pool('cli-bbb'))?.signed_out === undefined, 15000, 'the mark to go once the folder is written anew');
+    assert.ok((await pool('cli-bbb')).room > 0);
+  });
+
   it('lets a later reading of quota left outweigh what a client said before it', async () => {
     const application = async () => (await service.admin('GET', '/api/v1/running')).load.applications.find((entry) => entry.app === 'codex');
     const marks = async () => (await service.admin('GET', '/api/v1/bootstrap')).client_limits;
@@ -592,6 +664,49 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     const seen = await readAccounts({ dataDir: dir, env: { ACM_COCKPIT_CLI: join(base, 'missing.exe') } });
     assert.deepEqual(seen.accounts.map((entry) => entry.pool), ['cli-aaa']);
     assert.equal(seen.complete, false);
+  });
+
+  it('tells an outdated sign-in from times alone', async () => {
+    const day = 86_400_000;
+    const now = Date.now();
+    const dir = join(base, 'signin');
+    mkdirSync(join(dir, 'logs'), { recursive: true });
+    const of = (ago, more = {}) => {
+      utimesSync(join(dir, 'auth.json'), new Date(now - ago), new Date(now - ago));
+      return signInOf({ folder: dir, account: 'codex_x', now, ...more });
+    };
+    assert.deepEqual(signInOf({ folder: dir, account: 'codex_x', now }), {}, 'nothing there says nothing');
+    writeFileSync(join(dir, 'auth.json'), 'not read');
+    writeFileSync(join(dir, '.cockpit_codex_auth.json'), JSON.stringify({ credential_account_id: 'codex_x' }));
+    assert.deepEqual(of(12 * day), {}, 'old, but its own to renew');
+    assert.deepEqual(of(12 * day, { keeper: true }), { signed_out: true }, 'Cockpit has renewed it by then');
+    assert.deepEqual(of(9 * day, { keeper: true }), {});
+    assert.deepEqual(of(12 * day, { keeper: true, account: 'codex_y' }), {}, 'the folder has another account');
+    assert.deepEqual(of(day, { renewal: { at: now - 2 * day } }), {}, 'written after the renewal');
+    assert.deepEqual(of(9 * day, { renewal: { at: now - day } }), { sign_in_until: new Date(now + day).toISOString() });
+    assert.deepEqual(of(9 * day, { renewal: { at: now - day, expired: true } }), { signed_out: true });
+
+    const log = renewalLog(dir);
+    assert.equal((await log.read()).size, 0);
+    const file = join(dir, 'logs', 'app.log.2026-12-24');
+    writeFileSync(file, '2026-12-24T00:20:54.332198400-08:00  INFO Codex Token Authority 开始刷新: account_id=codex_x, email=x, reason=额度查询前 access_token 已过期\n2026-12-24T00:20:56.034545900-08:00  INFO Codex Token Authority 刷新成功: account_id=codex_x, gene');
+    assert.equal((await log.read()).size, 0, 'half a line is not a line');
+    appendFileSync(file, 'ration=2\n');
+    assert.deepEqual((await log.read()).get('codex_x'), { at: Date.parse('2026-12-24T08:20:56.034Z'), expired: true });
+  });
+
+  it('keeps to one reset time while the vendor tells it a second off', () => {
+    const at = '2026-12-26T21:58:51.000Z';
+    assert.equal(steadyReset(undefined, at), at);
+    assert.equal(steadyReset(at, '2026-12-26T21:58:52.000Z'), at);
+    assert.equal(steadyReset(at, '2027-01-02T02:47:56.000Z'), '2027-01-02T02:47:56.000Z');
+  });
+
+  it('tells the operator of a sign-in that has run out or does so within a day', () => {
+    const now = Date.now();
+    const at = (hours) => new Date(now + hours * 3600_000).toISOString();
+    const keys = findSignInProblems([{ pool: 'a', signed_out: true }, { pool: 'b', sign_in_until: at(5) }, { pool: 'c', sign_in_until: at(40) }], now).map((entry) => entry.key);
+    assert.deepEqual(keys, ['sign-in:a:out', 'sign-in:b:soon']);
   });
 
   it('recognizes an AGORA table followed by a TOML comment', () => {

@@ -145,6 +145,8 @@ public:
         std::string problem;               // why there is no reading of its quota: "failed", "stale" or "old"
         std::string read_at;               // when the tool last read its quota, where it says so
         bool no_tools = false;             // its folder lacks AGORA's MCP entry: tasks there cannot use AGORA's tools
+        bool signed_out = false;           // the sign-in in its folder has run out: a task started there fails
+        std::string sign_in_until;         // its sign-in is an outdated copy, which serves until then
     };
     // Gateway: {source, accounts: [{app, pool, home?, key?, ...}], known: [{app, key, account?,
     // plan?, left?, resets_at?, balance?, current?}], problem?}. `known` is every account the

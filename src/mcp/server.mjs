@@ -809,6 +809,7 @@ try {
       intervalMs: Number(process.env.ACM_ALERT_INTERVAL_MS ?? 30000),
       say: (line) => console.log(`[WARN] ${line}`),
       codeState: () => ({ token: github.state(), health: code.health() }),
+      signIns: () => stopCockpit.signIns?.() ?? [],
     });
   }
   // Remote access to the console through a tunnel, when the operator has switched it on.

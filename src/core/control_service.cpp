@@ -2193,6 +2193,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
         }
     }
     const std::string now = to_rfc3339(clock_());
+    // The tool marks a reading stale as soon as one attempt at a newer one fails: what it read since then still counts.
+    const std::string recent = to_rfc3339(clock_() - std::chrono::minutes(30));
     const bool total_over = total_limit != 0 && tasks > total_limit;
     bool over = total_over;
     bool full = total_limit != 0 && tasks >= total_limit;
@@ -2204,6 +2206,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     std::set<std::string> over_seen;
     bool some_next = false;
     bool some_order = false;
+    bool some_signed_out = false;
     std::set<std::string> seen_apps;
     std::map<std::string, std::string> any_next;
     std::map<std::string, std::string> usual_next;
@@ -2264,7 +2267,9 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 continue;
             }
             // Little left, or the tool could not read what is left: used only when nothing else has room.
-            if ((line.left && *line.left <= AccountPools::kLowLeft) || (line.link && !line.link->problem.empty())) {
+            const bool unread = line.link && !line.link->problem.empty() &&
+                                !(line.link->problem == "stale" && line.link->left && line.link->read_at >= recent);
+            if ((line.left && *line.left <= AccountPools::kLowLeft) || unread) {
                 line.rank = std::max(line.rank, AccountPools::kLastResort);
                 line.last_resort = true;
             }
@@ -2276,6 +2281,13 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 line.out_until = line.record->quota_resets_at;
             }
             lines.push_back(std::move(line));
+        }
+        // Accounts with a folder whose sign-in is current: an older copy of it elsewhere is not started under.
+        std::set<std::string> current_sign_in;
+        for (const Line& line : lines) {
+            if (line.link && !line.link->key.empty() && !line.off && !line.link->no_tools && !line.link->signed_out && line.link->sign_in_until.empty()) {
+                current_sign_in.insert(line.link->key);
+            }
         }
         // Told in the operator's order: what is used first stands first.
         std::ranges::stable_sort(lines, {}, &Line::rank);
@@ -2380,6 +2392,8 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
             const bool dropped = line.record != nullptr && pools_.dropped(*line.record);
             // Its folder lacks AGORA's MCP entry: a task started there could not use AGORA's tools.
             const bool toolless = line.link && line.link->no_tools;
+            // The sign-in in its folder has run out: a task started there would fail at once.
+            const bool signed_out = line.link && line.link->signed_out;
             if (line.limit != 0 && counted > line.limit) {
                 over = true;
                 const std::string key = app + "/" + (line.link && !line.link->key.empty() ? "key:" + line.link->key : line.pool);
@@ -2387,16 +2401,23 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                     over_accounts.push_back({{"app", app}, {"pool", line.pool}, {"tasks", counted}, {"limit", line.limit}});
                 }
             }
+            const bool superseded = line.link && !line.link->sign_in_until.empty() && current_sign_in.contains(line.link->key);
             json entry = {{"pool", line.pool},
                           {"tasks", line.count},
                           {"limit", line.limit == 0 ? json(nullptr) : json(line.limit)},
                           // An account that rests, is out of quota or is down to what is kept takes no task, whatever its limit.
-                          {"room", resting || is_out || kept || empty || drained || dropped || toolless ? json(0) : room(line.limit, counted)}};
+                          {"room", resting || is_out || kept || empty || drained || dropped || toolless || signed_out ? json(0) : room(line.limit, counted)}};
             if (dropped) {
                 entry["dropped"] = true;
             }
             if (toolless) {
                 entry["no_agora_tools"] = true;
+            }
+            if (signed_out) {
+                entry["signed_out"] = true;
+                some_signed_out = true;
+            } else if (line.link && !line.link->sign_in_until.empty()) {
+                entry["sign_in_until"] = line.link->sign_in_until;
             }
             if (empty) {
                 entry["out_of_balance"] = true;
@@ -2432,7 +2453,7 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                 }
                 entry["reserve"] = std::move(reserve);
             }
-            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && !empty && !drained && !dropped && !toolless && (line.limit == 0 || counted < line.limit),
+            candidates.push_back({line.rank, !full && !resting && !is_out && !kept && !empty && !drained && !dropped && !toolless && !signed_out && !superseded && (line.limit == 0 || counted < line.limit),
                                   line.left, counted, line.record != nullptr ? line.record->weight.value_or(1) : 1, percent, line.limit,
                                   line.link ? line.link->key : std::string()});
             candidate_pools.push_back(line.pool);
@@ -2588,6 +2609,10 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
     }
     if (some_empty) {
         advice += " An account listed with out_of_balance has no prepaid balance left: start no task under it.";
+    }
+    if (some_signed_out) {
+        advice += " An account listed with signed_out cannot run a task until the operator starts that instance in Cockpit "
+                  "Tools: start none under it.";
     }
     if (some_kept) {
         advice += " An account listed with reserve.reached is down to the part of its quota the operator keeps: start no "

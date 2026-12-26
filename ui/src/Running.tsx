@@ -595,6 +595,8 @@ function AccountState({ account, full }: { account: RunningPool; full: boolean }
   const { t } = useI18n();
   const over = account.limit !== null && (account.account_tasks ?? account.tasks) > account.limit;
   return account.dropped ? <span className="run-account-quota" title={t.running.droppedTitle}><Pill tone="warn">{t.running.droppedTag}</Pill></span>
+    : account.signed_out ? <span className="run-account-quota" title={t.running.signedOutTitle}><Pill tone="danger">{t.running.signedOut}</Pill></span>
+    : account.sign_in_until !== undefined ? <span className="run-account-quota" title={t.running.signInUntilTitle}><Pill tone="warn">{t.running.signInUntil(formatTime(account.sign_in_until, t.dateLocale))}</Pill><QuotaLeft account={account} /></span>
     : account.quota_problem !== undefined && account.quota === undefined && account.balance === undefined
       ? <span className="run-account-quota" title={t.running.quotaProblemTitle(account.quota_problem.read_at ? formatFullTime(account.quota_problem.read_at, t.dateLocale) : '')}><Pill tone="warn">{account.quota_problem.reason === 'failed' ? t.running.quotaFailed : t.running.quotaStale}</Pill></span>
     : account.out_of_quota_until !== undefined ? <Pill tone="danger">{t.running.accountOutUntil(formatTime(account.out_of_quota_until, t.dateLocale))}</Pill>
@@ -678,7 +680,7 @@ function AccountRow({ account, perAccount, keep, onChanged, folder = false }: { 
   const shown = folder ? (account.label ?? name) : accountName(account, t);
   const plan = folder || account.account === undefined ? '' : planOf(shown, account.plan);
   const out = account.out_of_quota_until !== undefined;
-  const full = account.room === 0 && account.resting_until === undefined && !out && !account.reserve?.reached && !account.out_of_balance && !account.dropped;
+  const full = account.room === 0 && account.resting_until === undefined && !out && !account.reserve?.reached && !account.out_of_balance && !account.dropped && !account.signed_out;
   // Where it is started from, as written down; the usual account of an application whose accounts a tool manages says when nobody said whose it is.
   const written = account.workdir ?? account.home ?? account.note;
   const unsaid = written === undefined && !folder && account.pool === 'default' && account.account === undefined && (account.tool?.length ?? 0) > 0;
@@ -1185,6 +1187,7 @@ export function RunningView() {
                               : pool.resting_until !== undefined ? t.running.accountResting(formatTime(pool.resting_until, t.dateLocale))
                               : pool.out_of_balance ? t.running.balanceEmpty
                               : pool.dropped ? t.running.droppedTag
+                              : group.every((entry) => entry.signed_out) ? t.running.signedOut
                               : pool.reserve?.reached ? t.running.keepReached
                               : <>{pool.limit === null ? t.running.poolTasks(tasks) : t.running.poolTasksOf(tasks, pool.limit)}{pool.quota !== undefined && <span className="muted"> · {t.running.accountLeft(pool.quota.left_percent)}</span>}</>}
                           </dd>

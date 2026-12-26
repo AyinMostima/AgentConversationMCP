@@ -429,7 +429,7 @@ function Billing({ state, onState }: Part) {
         const { balance } = places[0];
         const names = [...new Set(places.map((one) => one.label))].join(', ');
         return (
-          <Row key={key} title={t.hpc.balanceOf(names)} note={entering === key ? t.cloud.balanceKeys : balance === null ? t.hpc.balanceNone : balance.from === 'page' ? t.hpc.balanceFromPage(formatTime(balance.entered_at, t.dateLocale)) : t.cloud.balanceEnteredAt(yuan(balance.entered_yuan), formatTime(balance.entered_at, t.dateLocale))}>
+          <Row key={key} title={t.hpc.balanceOf(names)} note={entering === key ? t.cloud.balanceKeys : balance === null ? t.hpc.balanceNone : balance.from === 'page' ? (balance.settled_until ? `${t.hpc.balanceSettled(yuan(balance.entered_yuan), balance.settled_until)} · ${t.hpc.balanceSettledHint(yuan(balance.since_yuan ?? 0))}` : t.hpc.balanceFromPage(formatTime(balance.entered_at, t.dateLocale))) : t.cloud.balanceEnteredAt(yuan(balance.entered_yuan), formatTime(balance.entered_at, t.dateLocale))}>
             {entering === key ? <AmountField sign="¥" was={balance?.estimate_yuan ?? null} label={t.hpc.balanceField} onClose={() => setEntering(null)} save={(yuan) => change(() => api.hpc(data.service.mcp_url!, 'PUT', 'balance', { place: places[0].place, yuan }), t.cloud.balanceSaved)} /> : (
               <>
                 {balance !== null && <span className="hpc-amount">{yuan(Math.max(0, balance.estimate_yuan))}</span>}
@@ -458,7 +458,7 @@ function LimitsForm({ platform, onState }: { platform: HpcPlatform; onState: (ne
   const [hours, setHours] = useState<string | null>(null);
   const touched = Object.keys(limits).length > 0 || hours !== null;
   const save = () => change(() => api.hpc(data.service.mcp_url!, 'POST', 'settings', {
-    platforms: { [platform.name]: { limits: Object.fromEntries(Object.entries(limits).map(([key, value]) => [key, value.trim() === '' ? null : Number(value)])), ...(hours !== null ? { default_hours: Number(hours) } : {}) } },
+    platforms: { [platform.name]: { limits: Object.fromEntries(Object.entries(limits).map(([key, value]) => [key, value.trim() === '' ? null : Number(value)])), ...(hours !== null ? { default_hours: hours.trim() === '' ? null : Number(hours) } : {}) } },
   }), t.thunder.settingsSaved).then((next) => {
     if (next === undefined) return;
     setLimits({});
@@ -479,13 +479,13 @@ function LimitsForm({ platform, onState }: { platform: HpcPlatform; onState: (ne
         {field('max_hours')}
         <label className="field">
           <span>{t.hpc.defaultHours}</span>
-          <input type="number" min="0.1" step="0.5" value={hours ?? platform.default_hours} onChange={(event) => setHours(event.target.value)} />
+          <input type="number" min="0.1" step="0.5" placeholder={t.hpc.defaultHoursFull} title={t.hpc.defaultHoursTitle} value={hours ?? platform.default_hours ?? ''} onChange={(event) => setHours(event.target.value)} />
         </label>
       </FieldRow>
       <FieldRow title={t.hpc.limitsMonth}>
         {(['month_core_hours', 'month_gpu_hours', 'month_yuan'] as const).map(field)}
       </FieldRow>
-      <div className="setting-line hpc-limits-save"><ActionButton className="btn btn-primary" disabled={!touched || (hours !== null && !(Number(hours) > 0))} onAction={save}>{t.common.save}</ActionButton></div>
+      <div className="setting-line hpc-limits-save"><ActionButton className="btn btn-primary" disabled={!touched || (hours !== null && hours.trim() !== '' && !(Number(hours) > 0))} onAction={save}>{t.common.save}</ActionButton></div>
     </div>
   );
 }

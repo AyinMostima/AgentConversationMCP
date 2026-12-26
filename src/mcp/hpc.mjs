@@ -30,7 +30,7 @@ import { passwordDesk, passwordKeeper } from './hpc-secrets.mjs';
 import { portalPrice, portalReader } from './hpc-portal.mjs';
 import { shellPool, ShellError } from './hpc-shell.mjs';
 import { pickFile } from './pick-file.mjs';
-import { arrayHoursLeft, choicesFor, CLUSTERS, homeOfQueue, PlanError, PRESETS, judgeState, parseAssoc, parseQuota, parseSacct, parseSinfo, parseSqueue, parseWaiting, isLive, placeJob, planHours, planJob, planMb, planTotals, presetsFor, roomNow, roomOn, slotsOn, round, sizeAdvice, slurmAt, slurmGb, slurmHours, slurmOptions, slurmTime, usageBetween, yuanPerHour } from './hpc-plan.mjs';
+import { arrayHoursLeft, choicesFor, CLUSTERS, fullTime, homeOfQueue, longestOf, longRun, PlanError, PRESETS, judgeState, parseAssoc, parseQuota, parseSacct, parseSinfo, parseSqueue, parseWaiting, isLive, placeJob, planHours, planJob, planMb, planTotals, presetsFor, roomNow, roomOn, slotsOn, round, sizeAdvice, slurmAt, slurmGb, slurmHours, slurmOptions, slurmTime, usageBetween, usageUnsettled, yuanPerHour } from './hpc-plan.mjs';
 import { PIPE_CLIENT, tabbyLink } from './hpc-tabby.mjs';
 import { proxyFor } from './wake.mjs';
 import { driveUsable } from './thunder-setup.mjs';
@@ -99,7 +99,8 @@ const MAX_ROWS = 20_000;
 const PLATFORM = {
   enabled: true,
   account: null,
-  default_hours: 24,
+  // How long a job may run that says nothing; null: as long as its queue lets it, whatever it says.
+  default_hours: null,
   limits: { max_jobs: null, max_cpus: null, max_gpus: null, max_hours: null, month_core_hours: null, month_gpu_hours: null, month_yuan: null },
 };
 const DEFAULTS = {
@@ -494,6 +495,38 @@ export function startHpc({
       return { at, why: at === null ? /(?:error|failure): (.*)/.exec(text)?.[1] : undefined };
     });
   };
+  const budgeted = (cluster) => ['month_core_hours', 'month_gpu_hours', 'month_yuan'].some((key) => config.platforms[cluster].limits[key] !== null);
+  /** Whether jobs get all the time their queue gives. Not under a monthly budget, which counts what is promised. */
+  const openEnded = (cluster) => config.platforms[cluster].default_hours === null && !budgeted(cluster);
+  const defaultHours = (cluster) => config.platforms[cluster].default_hours ?? (budgeted(cluster) ? 24 : Infinity);
+  /**
+   * All the time a queue gives can cost a job its start: nothing begins that would still run when the
+   * platform goes down for maintenance, and a short job fits in gaps a long one does not. Where Slurm
+   * puts the long one hours off and a shorter one not, the longest of those is taken, never less than expected.
+   */
+  const fitted = new Map();
+  async function fitTime(place, plan) {
+    if (plan.full !== true || costly(place) || (plan.extra ?? []).some((option) => option.startsWith('--dependency='))) return plan;
+    const key = `${place}|${slurmOptions(plan).join(' ')}|${plan.expected_hours ?? ''}`;
+    for (const [one, { at }] of fitted) if (Date.now() - at > 5 * 60_000) fitted.delete(one);
+    if (!fitted.has(key)) {
+      const far = ({ at }) => at !== null && at - Date.now() > LONG_WAIT_MS;
+      const find = async () => {
+        const [whole] = await slurmSays(place, [plan]);
+        if (whole === undefined || !far(whole)) return undefined;
+        const least = plan.expected_hours ?? 24;
+        const steps = [...new Set([72, 24, least])].filter((hours) => hours >= least && hours < plan.hours).sort((a, b) => b - a);
+        if (steps.length === 0) return undefined;
+        const said = await slurmSays(place, steps.map((hours) => ({ ...plan, hours })));
+        const best = steps.findIndex((_, index) => said[index]?.at != null && !far(said[index]));
+        return best < 0 ? undefined : { hours: steps[best], why: `asked for ${steps[best]} h instead of ${round(plan.hours)}: with those it would start only at ${iso(whole.at)}` };
+      };
+      fitted.set(key, { at: Date.now(), found: find().catch(() => undefined) });
+    }
+    const found = await fitted.get(key).found;
+    return found === undefined ? plan : { ...plan, hours: found.hours, notes: [...plan.notes.filter((note) => !/ends when the command does$/.test(note)), found.why] };
+  }
+
   // For a place already settled (placeOf), which may since have been switched off or removed.
   function ensurePlace(place) {
     if (site(place) === undefined) throw new Refusal('UNKNOWN_CLUSTER', `clusters: ${Object.keys(CLUSTERS).join(', ')}`);
@@ -652,7 +685,7 @@ M=$(df -P "$HOME" 2>/dev/null | awk 'NR==2{print $6}'); D=$(awk -v m="$M" '$2==m
   async function lookNow(cluster, asked, all) {
     const now = Date.now();
     const slow = all || asked || !(now - Date.parse(of(cluster).seen?.slow_at ?? 0) < SLOW_MS);
-    const since = Math.min(monthStart(now), now - 24 * 3600_000, Date.parse(balanceOf(cluster)?.at ?? iso(now)));
+    const since = Math.min(monthStart(now), now - 24 * 3600_000, Date.parse(balanceOf(cluster)?.settled_until ?? balanceOf(cluster)?.at ?? iso(now)));
     // What each node of its own queues has free: some kilobytes, the room a job finds at once.
     const ownQueues = Object.entries(site(cluster).queues).filter(([, spec]) => !spec.arm).map(([name]) => name).join(',');
     const mine = Object.entries(ledger).filter(([key, job]) => key.startsWith(`${cluster}:`) && !job.ended_at && job.job_id !== undefined).map(([, job]) => job.job_id);
@@ -833,7 +866,7 @@ echo
   function balanceOf(place) {
     const group = groupOf(place);
     const read = portal.read();
-    const told = read?.account === group && Number.isFinite(read.balance) ? [{ yuan: read.balance, at: read.at, from: 'page' }] : [];
+    const told = read?.account === group && Number.isFinite(read.balance) ? [{ yuan: read.balance, at: read.at, from: 'page', settled_until: read.settled_until }] : [];
     const members = new Set(places().filter((one) => groupOf(one) === group).map((one) => accountOf(one)));
     // Before there was one a platform: {pi: {yuan, at}}.
     const entered = [...members].flatMap(({ balance }) => (balance === undefined || balance === null ? [] : balance.at ? [balance] : Object.values(balance))).filter((one) => one?.at);
@@ -843,10 +876,13 @@ echo
     const balance = balanceOf(place);
     if (balance === undefined) return null;
     const where = places().filter((one) => groupOf(one) === groupOf(place));
-    const used = usageSince(where, Date.parse(balance.at));
+    const settled = Date.parse(balance.settled_until ?? '');
+    const used = Number.isFinite(settled)
+      ? usageUnsettled(where.flatMap((one) => of(one).seen?.accounting?.rows ?? []), settled, Date.now(), prices())
+      : usageSince(where, Date.parse(balance.at));
     const estimate = round(balance.yuan - used.yuan);
     const perHour = jobsNow(where).filter((job) => job.state !== 'PENDING').reduce((sum, job) => sum + (job.yuan_per_hour ?? 0), 0);
-    return { entered_yuan: balance.yuan, entered_at: balance.at, from: balance.from, estimate_yuan: estimate, hours_left: perHour > 0 ? round(Math.max(0, estimate) / perHour, 1) : null, unpriced: used.unpriced };
+    return { entered_yuan: balance.yuan, entered_at: balance.at, from: balance.from, settled_until: balance.settled_until ?? null, since_yuan: used.yuan, estimate_yuan: estimate, hours_left: perHour > 0 ? round(Math.max(0, estimate) / perHour, 1) : null, unpriced: used.unpriced };
   }
   /** Every job of the account that is not over, the ones from AGORA with whose they are. */
   function jobsNow(where = places()) {
@@ -2661,7 +2697,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     const all = presetsFor(cluster, config.presets);
     return Object.entries(all).map(([name, given]) => {
       try {
-        const plan = planJob(cluster, given, queuesOf(cluster), { defaultHours: config.platforms[cluster].default_hours });
+        const plan = planJob(cluster, given, queuesOf(cluster), { defaultHours: defaultHours(cluster) });
         return { name, own: config.presets[cluster]?.[name] !== undefined, builtin: PRESETS[cluster][name] !== undefined, plan, yuan_per_hour: yuanPerHour(prices(), cluster, plan.queue, planTotals(plan)), waits: roomNow(plan, { [cluster]: queuesOf(cluster) }) !== undefined };
       } catch (error) {
         return { name, own: config.presets[cluster]?.[name] !== undefined, builtin: PRESETS[cluster][name] !== undefined, problem: short(error.message, 160) };
@@ -2699,7 +2735,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       })),
       yours: list.filter((job) => job.session_id === who.session_id).slice(0, 20).map((job) => jobLine(job, who)),
       others: list.filter((job) => job.session_id !== who.session_id).length,
-      note: `compute_exec job hands work in (preset, or queue, cpus, gpus, mem_gb, hours, per node). ${config.prefer_best ? 'Cost is no criterion: ask for strong machines, whole nodes and several cards where the program can use them. Without queue, AGORA takes the strongest queue with room on a node now (huge and 192c6t too), and target hpc:any the platform as well: pi first, siyuan when pi has no room now (name siyuan only when what the job reads is there); the preview says whether it starts now. GPU queues take GPU jobs only' : 'Ask for what it needs, it is billed'}. Anything else the platform offers (module avail, conda, sacct, scontrol show) is a command: compute_exec exec.`,
+      note: `compute_exec job hands work in (preset, or queue, cpus, gpus, mem_gb, hours, per node). ${openEnded('pi') || openEnded('siyuan') ? 'hours is only how long you expect it to take: AGORA asks for all the time the queue gives (7 days for CPU, 3 for GPU, 2 on huge and 192c6t), the job ends when its command does, and you stop one that hangs. ' : ''}${config.prefer_best ? 'Cost is no criterion: ask for strong machines, whole nodes and several cards where the program can use them. Without queue, AGORA takes the strongest queue with room on a node now (huge and 192c6t too), and target hpc:any the platform as well: pi first, siyuan when pi has no room now (name siyuan only when what the job reads is there); the preview says whether it starts now. GPU queues take GPU jobs only' : 'Ask for what it needs, it is billed'}. Anything else the platform offers (module avail, conda, sacct, scontrol show) is a command: compute_exec exec.`,
     };
   }
   /** Every job of the accounts, now and back to some days ago. */
@@ -2957,7 +2993,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
         }
         known(value, PRESET_FIELDS, 'preset field');
         // Kept only when a job could be handed in with it.
-        planned(cluster, value, queuesOf(cluster), { defaultHours: config.platforms[cluster].default_hours });
+        planned(cluster, value, queuesOf(cluster), { defaultHours: defaultHours(cluster) });
         own[name] = value;
       }
       if (Object.keys(own).length > 40) throw new Refusal('INVALID_ARGUMENT', 'at most 40 presets a platform');
@@ -2972,7 +3008,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
         if (given.account !== null && !config.accounts.some((one) => one.id === given.account && serves(one, name))) throw new Refusal('UNKNOWN_ACCOUNT', 'no such account on that platform');
         own.account = given.account;
       }
-      if (given.default_hours !== undefined) own.default_hours = number(given.default_hours, 'default_hours', [0.1, 168]);
+      if (given.default_hours !== undefined) own.default_hours = given.default_hours === null ? null : number(given.default_hours, 'default_hours', [0.1, 168]);
       known(given.limits ?? {}, Object.keys(LIMIT_RANGES), 'limit');
       for (const [key, value] of Object.entries(given.limits ?? {})) own.limits[key] = number(value, key, LIMIT_RANGES[key], true);
       next.platforms[name] = own;
@@ -3398,7 +3434,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
         const scored = options.flatMap((place) => {
           try {
             const cluster = clusterOf(place);
-            const plan = placeJob(cluster, args, of(place).seen?.queues ?? {}, { defaultHours: config.platforms[cluster].default_hours, presets: config.presets, best: bestFor(place) });
+            const plan = placeJob(cluster, args, of(place).seen?.queues ?? {}, { defaultHours: defaultHours(cluster), presets: config.presets, best: bestFor(place) });
             const live = of(place).seen?.queues?.[plan.queue];
             const key = `${place}|${plan.queue}`;
             const room = ((plan.nodes > 1 ? roomOn(plan, live) : slotsOn(plan, live)) ?? 0) - (taken.get(key) ?? 0);
@@ -3455,17 +3491,21 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
             return { state: 'cluster' };
           },
           plan: (args) => {
-            const plan = placed(clusterOf(cluster), args, of(cluster).seen?.queues, { defaultHours: Math.min(config.platforms[clusterOf(cluster)].default_hours, config.platforms[clusterOf(cluster)].limits.max_hours ?? Infinity), presets: config.presets, best: bestFor(cluster) });
+            const most = config.platforms[clusterOf(cluster)].limits.max_hours ?? Infinity;
+            let plan = placed(clusterOf(cluster), args, of(cluster).seen?.queues, { defaultHours: Math.min(defaultHours(clusterOf(cluster)), most), presets: config.presets, best: bestFor(cluster) });
+            if (openEnded(clusterOf(cluster))) plan = fullTime(plan, of(cluster).seen?.queues, most);
             const tight = roomNow(plan, { pi: queuesOf('pi'), siyuan: queuesOf('siyuan') });
             if (tight !== undefined) plan.notes.push(tight);
             const first = clusterOf(cluster) === 'siyuan' && places('pi').length > 0 ? choicesFor(plan, { pi: queuesOf('pi'), siyuan: queuesOf('siyuan') }).find((one) => one.cluster === 'pi' && roomOn(one, queuesOf('pi')?.[one.queue]) >= one.nodes) : undefined;
             if (first !== undefined) plan.notes.push(`pi comes first and has room for this now (${first.queue}): use hpc:pi, unless what it reads is on siyuan`);
             if (of(cluster).seen?.assoc?.arrears) plan.notes.push('the platform has taken the compute nodes of this account away (unpaid bills): the job will not start');
-            return { plan, cost: costOf(plan) };
+            // Billed is what it runs, not what it may run: what is expected of it says more.
+            return { plan, cost: { ...costOf(plan), ...(plan.expected_hours === undefined ? {} : { expected: costOf({ ...plan, hours: plan.expected_hours }) }) } };
           },
           /** What Slurm itself says to it, without handing it in: when it would start, or why not. */
           estimate: async (plan) => {
             if (costly(cluster)) return {};
+            Object.assign(plan, await fitTime(cluster, plan));
             // Each platform answers for its own queues only; one that is not logged in is left out.
             const choices = config.prefer_best ? choicesFor(plan, { pi: queuesOf('pi'), siyuan: queuesOf('siyuan') }) : [];
             const here = choices.filter((one) => one.cluster === clusterOf(cluster));
@@ -3528,6 +3568,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
           // A login node gives jobs the path of a certificate store that compute nodes lack.
           before: '[ -z "${SSL_CERT_FILE:-}" ] || [ -r "$SSL_CERT_FILE" ] || unset SSL_CERT_FILE',
           async submit(entry, { command, runner, driveMode }) {
+            entry.plan = await fitTime(cluster, entry.plan).catch(() => entry.plan);
             let driveMount;
             if (driveMode !== undefined) {
               // Relaying helps a copy, not a mount.
@@ -3591,19 +3632,22 @@ fi`,
               const grade = (queue) => CLUSTERS[here].queues[queue]?.grade ?? 0;
               const fits = Object.keys(CLUSTERS[here].queues).filter((queue) => queue !== plan.queue).flatMap((queue) => {
                 try {
-                  const next = { ...plan, queue, notes: [] };
+                  // Time that was only taken because the queue gave it may shrink to what the other one gives.
+                  const hours = plan.full ? Math.min(plan.hours, longestOf(here, queue, live[here])) : plan.hours;
+                  if (plan.full && hours < Math.min(plan.hours, plan.expected_hours ?? 24)) return [];
+                  const next = { ...plan, queue, hours, notes: [] };
                   // What the job would be asked as there: the same, but for the queue.
-                  const fresh = planJob(here, { queue, nodes: plan.nodes, tasks: plan.tasks, cpus: plan.cpus, gpus: plan.gpus, mem_gb: plan.mem_gb, hours: plan.hours }, live[here], { presets: config.presets });
+                  const fresh = planJob(here, { queue, nodes: plan.nodes, tasks: plan.tasks, cpus: plan.cpus, gpus: plan.gpus, mem_gb: plan.mem_gb, hours }, live[here], { presets: config.presets });
                   const room = roomOn(next, live[here]?.[queue]);
-                  return room > 0 && same(fresh) === same(plan) && !CLUSTERS[here].queues[queue].test_only ? [{ next, room }] : [];
+                  return room > 0 && same(fresh) === same(next) && !CLUSTERS[here].queues[queue].test_only ? [{ next, room }] : [];
                 } catch {
                   return [];
                 }
               }).sort((a, b) => grade(b.next.queue) - grade(a.next.queue) || b.room - a.room);
               for (const { next } of fits) {
-                const { code } = await sh(cluster, `scontrol update JobId=${job.job_id} Partition=${next.queue} 2>&1`, { retry: true }).catch(() => ({ code: 1 }));
+                const { code } = await sh(cluster, `scontrol update JobId=${job.job_id} Partition=${next.queue}${next.hours === plan.hours ? '' : ` TimeLimit=${slurmTime(next.hours)}`} 2>&1`, { retry: true }).catch(() => ({ code: 1 }));
                 if (code !== 0) continue;
-                job.plan = { ...plan, queue: next.queue };
+                job.plan = { ...plan, queue: next.queue, hours: next.hours };
                 saveJobs();
                 outdated(cluster);
                 remember(`job ${cluster}:${job.job_id} moved ${plan.queue} -> ${next.queue} after ${minutes} min`, entry.owner?.window ?? entry.owner?.label ?? 'session');
@@ -3613,6 +3657,15 @@ fi`,
             const other = here === 'pi' ? 'siyuan' : 'pi';
             const there = choicesFor(plan, live).filter((one) => one.cluster === other && roomOn({ ...plan, ...one.plan, queue: one.queue }, live[other]?.[one.queue]) > 0)[0];
             return { text: `${entry.name} (${entry.run_id}) has waited ${minutes} min on ${here} ${plan.queue}: no node ${move ? 'of this platform ' : 'of that queue '}has room for it now. It stays queued${move ? ' and AGORA moves it when another queue here gets room' : ' (the queue was named)'}. Do not wait for it: go on with other work${there ? `, or stop it and run it on hpc:${other} (${there.queue} has room now)` : ''}, or on Thunder or Colab if the work cannot wait.` };
+          },
+          /** What to say of a job that runs longer than expected, or for days: nobody else ends one that hangs. `told`: how often it was said. */
+          overdue: (entry, told) => {
+            const job = ledger[`${cluster}:${entry.slurm_id}`];
+            if (job === undefined || !job.began_at || job.ended_at) return undefined;
+            const { hours, expected_hours: expected, queue } = job.plan;
+            const ran = (Date.now() - Date.parse(job.began_at)) / 3600_000;
+            if (!longRun(job.plan, ran, told)) return undefined;
+            return `${entry.name} (${entry.run_id}) has run ${round(ran, 1)} h on ${clusterOf(cluster)} ${queue}${expected === undefined ? '' : `, ${round(expected)} h were expected`}. It may go on until ${iso(Date.parse(job.began_at) + hours * 3600_000)}. Look at it (compute_exec poll): leave it if it makes progress, stop it if it hangs or its work is done.`;
           },
           stop: (entry, by) => cancel(ledger[`${cluster}:${entry.slurm_id}`] ?? { cluster, job_id: entry.slurm_id }, by),
           ...(b2?.set() ? {

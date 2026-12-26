@@ -363,7 +363,7 @@ ${turn('2026-11-22T04:00:41Z', limit)}
     // What a stand-in is allowed without anyone confirming: the acm tools, nothing else.
     const allowed = JSON.parse(readFileSync(join(dataDir, 'stand-in-settings.json'), 'utf8')).permissions.allow;
     assert.ok(allowed.includes('mcp(acm/check_in)') && allowed.includes('mcp(acm/send_message)'));
-    assert.ok(allowed.every((rule) => /^mcp\(acm\/[a-z_]+\)$/.test(rule)));
+    assert.ok(allowed.every((rule) => /^mcp\(acm\/[a-z0-9_]+\)$/.test(rule)));
 
     // The Codex thread itself received the message: its next prompt does not repeat it.
     // What went to everybody was not handed over with it: that comes now, and once.

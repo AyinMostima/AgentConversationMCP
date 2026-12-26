@@ -1099,7 +1099,7 @@ echo "JOB_STARTED=$(cat "$R/.agora/pid" 2>/dev/null)"
     ...(entry.code?.checkout ? { code: { checkout: entry.code.checkout, ...(entry.code.brought ? { brought: entry.code.brought } : {}), ...(entry.code_wrote ? { wrote: entry.code_wrote } : {}) } } : {}),
     ...(entry.recorded ? { recorded: entry.recorded } : {}),
     ...(entry.slurm_id ? { job_id: entry.slurm_id } : {}),
-    ...(entry.plan ? { asked: { queue: entry.plan.queue, nodes: entry.plan.nodes, cpus: entry.plan.cpus, gpus: entry.plan.gpus, mem_gb: entry.plan.mem_gb, hours: entry.plan.hours, ...(entry.plan.array ? { array: entry.plan.array.text } : {}) } } : {}),
+    ...(entry.plan ? { asked: { queue: entry.plan.queue, nodes: entry.plan.nodes, cpus: entry.plan.cpus, gpus: entry.plan.gpus, mem_gb: entry.plan.mem_gb, hours: entry.plan.hours, ...(entry.plan.expected_hours ? { expected_hours: entry.plan.expected_hours } : {}), ...(entry.plan.array ? { array: entry.plan.array.text } : {}) } } : {}),
     ...(entry.use && Object.keys(entry.use).length > 0 ? { used: entry.use } : {}),
     ...(entry.how && entry.how !== 'COMPLETED' ? { slurm: entry.how } : {}),
     ...(entry.parts ? { parts: entry.parts } : {}),
@@ -1821,6 +1821,14 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
     entry.log_tail = seen.log;
     if (target.kind === 'hpc') entry.next_at = Date.now() + Math.max(pollMs, HPC_POLL_MS * (pollMs < 1000 ? 0 : 1));
     if (seen.phase === 'pending' && box.waiting) await waited(box, entry);
+    if (seen.phase === 'running' && box.overdue) {
+      const late = box.overdue(entry, entry.told_overdue ?? 0);
+      if (late !== undefined) {
+        entry.told_overdue = (entry.told_overdue ?? 0) + 1;
+        save();
+        await tell(entry, late, `overdue-${entry.told_overdue}`);
+      }
+    }
     if (!['ended', 'stopped', 'lost'].includes(seen.phase)) return;
     if (finishing.has(entry.run_id) || entry.state !== 'running') return;
     finishing.add(entry.run_id);

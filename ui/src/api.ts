@@ -614,7 +614,7 @@ export interface HpcPlace {
   details_at: string | null;
   used: HpcUsed;
   month: HpcUsage;
-  balance: { entered_yuan: number; entered_at: string; /** Read from the account page, or entered. */ from: 'page' | 'entered'; estimate_yuan: number; hours_left: number | null; unpriced: string[] } | null;
+  balance: { entered_yuan: number; entered_at: string; /** Read from the account page, or entered. */ from: 'page' | 'entered'; /** Jobs that ended before this are in entered_yuan; since_yuan is what came after. */ settled_until?: string | null; since_yuan?: number; estimate_yuan: number; hours_left: number | null; unpriced: string[] } | null;
   mount: { at: string; since: string } | null;
   drive_check: HpcDriveCheck | null;
   /** Drive folders mounted on the data node, put back when they are gone. */
@@ -761,7 +761,8 @@ export interface HpcPlatform {
   account: string | null;
   /** Which account that is at the moment. */
   used_by_default: string | null;
-  default_hours: number;
+  /** null: as long as the queue lets a job run. */
+  default_hours: number | null;
   limits: HpcLimits;
   accounts: HpcPlace[];
   /** The newest reading of its accounts. */
@@ -898,6 +899,10 @@ export interface RunningPool {
   out_of_balance?: boolean;
   // Deleted in the multi-account tool while its folder is still there: no new task is started in it.
   dropped?: boolean;
+  /** The sign-in in its folder has run out: no task is started there until the instance is started in the tool. */
+  signed_out?: boolean;
+  /** Its folder holds an outdated copy of the sign-in, which serves until then. */
+  sign_in_until?: string;
   // The tool has no usable reading of its quota: why, and when it last read it.
   quota_problem?: { reason: 'failed' | 'stale' | 'old'; read_at: string | null };
   // Little left or no reading: used only when no other account has room.

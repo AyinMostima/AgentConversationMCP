@@ -12,12 +12,12 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { startExec } from '../../src/mcp/exec.mjs';
 import { monthStart, placeFor, readCertificate, remoteLines, startHpc } from '../../src/mcp/hpc.mjs';
-import { choicesFor, placeJob, roomOn, CLUSTERS, homeOfQueue, judgeState, parseArray, parseAssoc, parseQuota, parseSinfo, parseWaiting, PRESETS, roomNow, arrayHoursLeft, planHours, planJob, planMb, planTotals, slurmHours, slurmOptions, slurmTime, usageBetween } from '../../src/mcp/hpc-plan.mjs';
+import { choicesFor, placeJob, roomOn, CLUSTERS, fullTime, homeOfQueue, judgeState, longRun, parseArray, parseAssoc, parseQuota, parseSinfo, parseWaiting, PRESETS, roomNow, arrayHoursLeft, planHours, planJob, planMb, planTotals, slurmHours, slurmOptions, slurmTime, usageBetween, usageUnsettled } from '../../src/mcp/hpc-plan.mjs';
 import { classify, shellPool } from '../../src/mcp/hpc-shell.mjs';
 import { passwordKeeper } from '../../src/mcp/hpc-secrets.mjs';
 import { createRequire } from 'node:module';
 import { freePort } from '../support/service.mjs';
-import { parsePortal, portalPrice, portalReader, renewAfter } from '../../src/mcp/hpc-portal.mjs';
+import { parseAccount, parsePortal, portalPrice, portalReader, renewAfter } from '../../src/mcp/hpc-portal.mjs';
 import { createServer } from 'node:http';
 import { miniSshd } from '../support/mini-sshd.mjs';
 
@@ -260,6 +260,19 @@ test('what Slurm prints is read, and a job is completed to what its queue gives'
   assert.equal(readCertificate('nothing').state, 'unreadable');
 });
 
+test('a job gets all the time its queue gives, what was asked stays as what is expected', () => {
+  const short = fullTime(planJob('pi', { hours: 6 }));
+  assert.deepEqual([short.hours, short.expected_hours, short.full], [168, 6, true]);
+  assert.ok(slurmOptions(short).includes('--time=7-00:00:00'));
+  const open = fullTime(planJob('siyuan', { preset: 'gpu' }, {}, { defaultHours: Infinity }));
+  assert.deepEqual([open.hours, open.expected_hours, open.full], [72, undefined, true]);
+  // What Slurm says now counts before the documents, the operator's own limit before both.
+  assert.equal(fullTime(planJob('pi', { hours: 6 }), { cpu: { hours: 100 } }).hours, 100);
+  assert.equal(fullTime(planJob('pi', { hours: 6 }), {}, 10).hours, 10);
+  assert.equal(fullTime(planJob('pi', { hours: 20 }), {}, 10).hours, 20, 'over the limit stays so, to be refused');
+  assert.deepEqual([[short, 5.9, 0], [short, 6.1, 0], [short, 6.1, 1], [short, 31, 1], [open, 71, 0], [open, 73, 0], [planJob('pi', { hours: 6 }), 9, 0]].map((one) => longRun(...one)), [false, true, false, true, false, true, false]);
+});
+
 test('nothing is asked of the platform before the account is entered, and the key needs its certificate', { skip }, async () => {
   assert.equal((await call('status')).error.code, 'SETUP_INCOMPLETE');
   assert.equal(ok(await ui('GET', '')).accounts.length, 0);
@@ -285,7 +298,7 @@ test('a job is previewed with its cost, waits, runs at the commit and its result
   ok(await ui('POST', '/settings', { prices: { 'pi/cpu': 0.1 } }));
   const asked = { command: 'cat "$CODE_DIR/hello.txt" > "$RESULTS_DIR/out.txt"; echo "$http_proxy"; echo done', name: 'first', queue: 'cpu', mem_gb: 12, hours: 2, results: 'runs/first', important: true, scope: 'core' };
   const preview = ok(await run('job', asked)).preview;
-  assert.deepEqual([preview.plan.queue, preview.plan.cpus, preview.at_most.yuan], ['cpu', 3, 0.6]);
+  assert.deepEqual([preview.plan.queue, preview.plan.cpus, preview.plan.hours, preview.at_most.expected.yuan], ['cpu', 3, 168, 0.6]);
   const started = ok(await run('job', { ...asked, yes: true }));
   const seen = await settled(started.run_id);
   assert.equal(seen.state, 'done', JSON.stringify(seen));
@@ -328,7 +341,7 @@ test('both platforms are read once each: queues, quotas, the account, sizes, and
   const job = ok(await run('job', { command: 'echo "$RESULTS_DIR"; echo ok > "$RESULTS_DIR/out.txt"', name: 'plain', preset: 'test', yes: true }));
   assert.match((await settled(job.run_id)).log_tail, /\/results/, 'without results named, the folder is there all the same');
   const told = ok(await call('status', { fresh: true }));
-  assert.match(told.platforms.siyuan.presets.gpu, /^a100: 1 x A100 40G, 16 cores, 128 GB, 24 h$/);
+  assert.match(told.platforms.siyuan.presets.gpu, /^a100: 1 x A100 40G, 16 cores, 128 GB, 72 h$/);
   assert.match(told.platforms.pi.accounts[0].storage, /^group 2234.3 of 5120 GB, this user 1 GB, 7 files$/);
   const rows = ok(await call('jobs', { days: 100 }));
   assert.deepEqual([rows.ended.filter((one) => one.job.endsWith(`:${job.job_id}`)).length, rows.not_read], [1, undefined]);
@@ -378,6 +391,15 @@ const PAGE = `主账户：\nacct-test\n账户余额：\n￥1,234.56\n账单\n已
 正常计费-pi\tpi\t集群\t0.0200 元/核时\tCPU（核时）\t启用\n正常计费-sy\tsy\t集群\t0.0300 元/核时\tCPU（核时）\t启用\n正常计费-arm\tarm\t集群\t0.0100 元/核时\tCPU（核时）\t启用
 正常计费-ai\tai\t集群\t2.5000 元/卡时\tGPU（卡时）\t启用\n正常计费-ai.dgx2\tai.dgx2\t分区\t2.0000 元/卡时\tGPU（卡时）\t启用\n联合计费-在线存储\tpi.lustre|sy.dssg\t存储组\t0.2800 元/TB\t2 段计费\t启用`;
 
+test('what the site has not billed yet: jobs that ended since it settled, whole, and what runs', () => {
+  const hour = 3600_000;
+  const settled = 1000 * hour;
+  const row = (start, end, more = {}) => ({ id: '1', cluster: 'siyuan', queue: 'win32', cpus: 10, gpus: 0, start, end, seconds: ((end ?? settled + 5 * hour) - start) / 1000, ...more });
+  const rows = [row(settled - 9 * hour, settled - hour), row(settled - 2 * hour, settled + hour), row(settled + hour, null), row(null, null, { seconds: 0 })];
+  const left = usageUnsettled(rows, settled, settled + 5 * hour, { 'siyuan/win32': 0.03 });
+  assert.deepEqual([left.core_hours, left.yuan, left.unpriced], [70, 2.1, []]);
+});
+
 test('the account page says balance and prices, each queue getting its own', () => {
   const told = parsePortal(PAGE);
   assert.deepEqual([told.account, told.balance, told.status, Math.round(told.storage_gb), told.storage], ['acct-test', 1234.56, '正常', 1536, { 'pi.lustre|sy.dssg': 0.28 }]);
@@ -385,20 +407,31 @@ test('the account page says balance and prices, each queue getting its own', () 
   assert.deepEqual([price('pi', 'cpu'), price('pi', 'arm128c256g'), price('pi', 'dgx2'), price('siyuan', '64c512g'), price('siyuan', 'a100'), price('siyuan', 'a800')], [0.02, 0.01, 2, 0.03, 2.5, null]);
   assert.equal(parsePortal('主账户：acct-test 账户余额：-12.5 账户状态：欠费').balance, -12.5);
   assert.equal(parsePortal('请登录 jAccount'), undefined);
+  // Queues the documents leave out are billed as their cluster; whose price is not known stays without one.
+  assert.deepEqual([price('siyuan', 'win32'), price('siyuan', 'small'), price('pi', 'scnet_arm')], [0.03, 0.03, null]);
+  const answer = (data) => parseAccount({ code: 1, data: { name: 'acct-test', balance: '800.25', update_datetime: '2026-12-26 00:42:11', ...data } });
+  assert.deepEqual(answer({}), { account: 'acct-test', balance: 800.25, settled_until: '2026-12-24T16:00:00.000Z' });
+  assert.deepEqual([answer({ balance: null }), answer({ update_datetime: null }), parseAccount(undefined)], [undefined, undefined, undefined]);
 });
 
 const browser = ['C:/Program Files/Google/Chrome/Application/chrome.exe', '/usr/bin/google-chrome'].find((path) => existsSync(path));
 test('the account page: signed in by hand once, read again without a window, and told when that is over', { skip: browser ? false : 'needs Chrome' }, async () => {
   let balance = '1,234.56';
+  let present;
   let valid = true;
   const visits = [];
   const page = createServer((request, response) => {
     const signed = valid && /sid=1/.test(request.headers.cookie ?? '');
+    if (request.url === '/api/auth/accounts/current') {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ code: 1, data: { name: 'acct-test', balance: present, update_datetime: '2026-12-26 00:42:11' } }));
+      return;
+    }
     visits.push(`${signed ? 'in' : 'out'} ${request.url}`);
     // The sign-in itself stands for the operator's: the page goes there and back by itself, once.
     if (request.url === '/login' && valid) response.setHeader('set-cookie', 'sid=1; Path=/; HttpOnly');
     response.setHeader('content-type', 'text/html; charset=utf-8');
-    response.end(signed ? `<pre>${PAGE.replace('1,234.56', balance)}</pre>` : request.url === '/login' ? '<p>login</p><script>setTimeout(() => { location.href = "/home"; }, 500)</script>' : '<a href="/login">login</a>');
+    response.end(signed ? `<pre>${PAGE.replace('1,234.56', balance)}</pre>${present === undefined ? '' : '<script>fetch("/api/auth/accounts/current")</script>'}` : request.url === '/login' ? '<p>login</p><script>setTimeout(() => { location.href = "/home"; }, 500)</script>' : '<a href="/login">login</a>');
   });
   await new Promise((done) => page.listen(0, '127.0.0.1', done));
   const base_ = `http://127.0.0.1:${page.address().port}`;
@@ -426,6 +459,13 @@ test('the account page: signed in by hand once, read again without a window, and
     const kept = readFileSync(join(where, 'portal', 'session.json'), 'utf8');
     assert.ok(process.platform !== 'win32' || !Buffer.from(JSON.parse(kept).session.data, 'base64').toString('latin1').includes('sid'));
     assert.ok(!JSON.stringify(later.view()).includes('sid'));
+    // The page's text can be days old: what the site answers it counts, also when it is not heard the next time.
+    present = '6500.10';
+    await later.refresh(0);
+    assert.deepEqual([later.read().balance, later.read().settled_until], [6500.1, '2026-12-24T16:00:00.000Z']);
+    present = undefined;
+    await later.refresh(0);
+    assert.equal(later.read().balance, 6500.1);
     await later.stop();
     // The platform ends the sign-in: one empty look is not enough to say so, the second is.
     valid = false;
@@ -433,7 +473,7 @@ test('the account page: signed in by hand once, read again without a window, and
     await last.refresh(0);
     assert.deepEqual([last.view().state, said.length], ['ok', 0]);
     await last.refresh(0);
-    assert.deepEqual([last.view().state, said.length, last.read().balance], ['signed_out', 1, 7000]);
+    assert.deepEqual([last.view().state, said.length, last.read().balance], ['signed_out', 1, 6500.1]);
     await last.forget();
     assert.deepEqual([last.view().state, last.read(), existsSync(join(where, 'portal'))], ['none', undefined, false]);
   } finally {
@@ -879,6 +919,7 @@ test('a job that waits for room is moved to a queue that has it, or its owner he
     }
     assert.ok(moved && waiting, JSON.stringify(told.slice(-4)));
     assert.equal(ok(await run('poll', { run_id: free.run_id })).asked.queue, 'cpu');
+    assert.equal(ok(await run('poll', { run_id: free.run_id })).asked.expected_hours, 1);
     assert.match(waiting.body, /the queue was named.*Do not wait for it/);
     assert.equal(told.filter((message) => message.body.includes('named-queue') && /has waited/.test(message.body)).length, 1, 'said once');
   } finally {
@@ -887,6 +928,32 @@ test('a job that waits for room is moved to a queue that has it, or its owner he
   }
   assert.equal((await settled(free.run_id)).state, 'done');
   assert.equal((await settled(named.run_id)).state, 'done');
+});
+
+test('a job may run as long as its queue lets it, unless that puts its start off by hours', { skip }, async () => {
+  const see = async (args) => ok(await run('job', { command: 'true', queue: 'cpu', cpus: 1, ...args })).preview.plan;
+  const plain = await see({ hours: 6 });
+  assert.deepEqual([plain.hours, plain.expected_hours], [168, 6], JSON.stringify(plain));
+  assert.match(plain.notes.join(), /6 h expected, may run 168 h/);
+  assert.equal((await see({})).hours, 168);
+  // The platform goes down in some days: what would still run then does not start before.
+  const chinaTime = (hours) => new Date(Date.now() + (hours + 8) * 3600_000).toISOString().slice(0, 19);
+  wsl(`printf '%s\\n' 'cpu:long ${chinaTime(90)}' 'cpu ${chinaTime(0.1)}' > ${root}/starts`);
+  try {
+    const cut = await see({ hours: 7 });
+    assert.deepEqual([cut.hours, cut.expected_hours], [72, 7], JSON.stringify(cut));
+    assert.match(cut.notes.join(), /asked for 72 h instead of 168/);
+    assert.equal((await see({ hours: 100 })).hours, 168, 'never less than expected');
+  } finally {
+    wsl(`rm -f ${root}/starts`);
+  }
+  // The operator's own number, and a monthly budget, keep to what was asked.
+  ok(await ui('POST', '/settings', { platforms: { pi: { default_hours: 24 } } }));
+  assert.deepEqual([(await see({ hours: 6 })).hours, (await see({})).hours], [6, 24]);
+  ok(await ui('POST', '/settings', { platforms: { pi: { default_hours: null, limits: { month_core_hours: 1e6 } } } }));
+  assert.deepEqual([(await see({ hours: 6 })).hours, (await see({})).hours], [6, 24]);
+  ok(await ui('POST', '/settings', { platforms: { pi: { limits: { month_core_hours: null } } } }));
+  assert.equal((await see({ hours: 6 })).hours, 168);
 });
 
 test('a job past the account\'s submit limit waits here and is handed in once others end', { skip }, async () => {
@@ -1255,6 +1322,8 @@ test('what the review found: cut-off hand-ins, links, several jobs of one number
   await exec.stop();
   await hpc.stop();
   start();
+  // From here on jobs keep to the hours they name, which is what the budgets below are about.
+  ok(await ui('POST', '/settings', { platforms: { pi: { default_hours: 24 } } }));
   // Slurm took it and the connection broke before its number was kept: asked again, it is one job.
   const before = Number(wsl(`ls ${root}/slurm | wc -l`));
   wsl(`touch ${root}/cutoff`);

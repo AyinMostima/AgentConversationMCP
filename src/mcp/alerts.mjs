@@ -134,6 +134,20 @@ export function findProblems(state, now = Date.now()) {
   return problems;
 }
 
+// How long before an outdated sign-in runs out the operator hears of it.
+const SIGN_IN_AHEAD_MS = 24 * 60 * 60 * 1000;
+
+/** Codex folders whose sign-in has run out or does so within a day, as Cockpit's link tells them. */
+export function findSignInProblems(signIns, now = Date.now()) {
+  return (signIns ?? [])
+    .filter((entry) => entry.signed_out || Date.parse(entry.sign_in_until) - now < SIGN_IN_AHEAD_MS)
+    .map((entry) => ({
+      key: `sign-in:${entry.pool}:${entry.signed_out ? 'out' : 'soon'}`,
+      title: `AGORA: Codex sign-in ${entry.signed_out ? 'expired' : 'expires soon'} in ${entry.pool}`,
+      text: `${entry.account ?? 'This account'} is signed in at Cockpit, but this instance's folder holds an older copy${entry.signed_out ? '; no task is started there' : ` that serves until ${entry.sign_in_until}`}. Start the instance once in Cockpit Tools to write the current sign-in.`,
+    }));
+}
+
 /** A notification of the operating system. On Windows: a balloon from the notification area. */
 export function systemNotification({ title, text }) {
   if (process.platform !== 'win32') {
@@ -162,7 +176,7 @@ export function systemNotification({ title, text }) {
  * (JSON array, e.g. ["node","stand-in.mjs"]) replaces the system notification;
  * title and text are appended as two arguments. Returns a function that stops it.
  */
-export function startAlerts({ coreUrl, adminToken, dataDir, intervalMs = 30000, say, env = process.env, codeState = () => undefined }) {
+export function startAlerts({ coreUrl, adminToken, dataDir, intervalMs = 30000, say, env = process.env, codeState = () => undefined, signIns = () => [] }) {
   const announced = new Map();
   let busy = false;
   const standIn = env.ACM_ALERT_COMMAND ? JSON.parse(env.ACM_ALERT_COMMAND) : undefined;
@@ -192,7 +206,7 @@ export function startAlerts({ coreUrl, adminToken, dataDir, intervalMs = 30000, 
       } catch {
         code = undefined;
       }
-      const problems = [...findProblems(envelope.result), ...findCodeProblems(code)];
+      const problems = [...findProblems(envelope.result), ...findCodeProblems(code), ...findSignInProblems(signIns())];
       const lobby = (envelope.result.conversations ?? []).find((entry) => entry.kind === 'lobby')?.conversation_id;
       const present = new Set(problems.map((problem) => problem.key));
       for (const key of [...announced.keys()]) {

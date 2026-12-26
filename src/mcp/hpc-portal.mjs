@@ -52,11 +52,29 @@ export function parsePortal(text) {
   };
 }
 
+// Where the page gets the account from. Its text can show the balance of days ago, which it keeps
+// from the last sign-in; this answer is the present one.
+const ACCOUNT = '/api/auth/accounts/current';
+const DAY = 24 * 60 * MINUTE;
+
+/**
+ * The balance as the site itself answers it, or undefined. The site settles once a night, by the
+ * day a job ended (Beijing time), and is a day behind then: `settled_until` is the moment up to
+ * which ended jobs are taken off.
+ */
+export function parseAccount(answer) {
+  const { name, balance, update_datetime: updated } = answer?.data ?? {};
+  const day = /^\d{4}-\d\d-\d\d/.exec(updated ?? '')?.[0];
+  if (typeof name !== 'string' || balance === null || balance === undefined || balance === '' || !Number.isFinite(Number(balance)) || day === undefined) return undefined;
+  return { account: name, balance: Number(balance), settled_until: new Date(Date.parse(`${day}T00:00:00+08:00`) - DAY).toISOString() };
+}
+
 /** The price of a queue among the page's: its own line first, then the one of its cluster. */
 export function portalPrice(prices, cluster, queue, spec) {
   const short = { pi: 'pi', siyuan: 'sy' }[cluster];
   const per = spec?.gpus > 0 ? 'gpu' : 'core';
-  const family = spec === undefined || spec.own_price ? undefined : per === 'gpu' ? 'ai' : spec.arm ? 'arm' : short;
+  // A queue nobody described is billed as its cluster is, as the site's own bills show.
+  const family = spec?.own_price || (spec === undefined && /arm/.test(queue)) ? undefined : per === 'gpu' ? 'ai' : spec?.arm ? 'arm' : short;
   const found = [`ai.${queue}`, `arm.${queue}`, `${short}.${queue}`, family].map((name) => prices?.[name]).find((one) => one !== undefined && one.per === per);
   return found?.yuan ?? null;
 }
@@ -69,13 +87,15 @@ export function browserOf(env) {
   return [env.ACM_HPC_BROWSER, ...roots.map((root) => join(root, 'Google', 'Chrome', 'Application', 'chrome.exe')), '/usr/bin/google-chrome', '/usr/bin/chromium'].find((path) => path && existsSync(path));
 }
 
-/** A browser on the profile, spoken to over two pipes that only this process holds: no port is open. `event` hears what it tells unasked. */
-export function openBrowser({ program, profile, shown, url, flags = [], event = () => undefined }) {
+/** A browser on the profile, spoken to over two pipes that only this process holds: no port is open. `event` hears what it tells unasked; what the address `listen` answers a page can be read with heard(). */
+export function openBrowser({ program, profile, shown, url, flags = [], event = () => undefined, listen }) {
   const child = spawn(program, [
     `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync', '--disable-background-mode',
     ...(shown ? ['--new-window', '--window-size=1100,860'] : ['--headless=new', '--mute-audio']), ...flags, url,
   ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: !shown });
   const waiting = new Map();
+  const calls = new Set();
+  let last;
   let count = 0;
   let rest = Buffer.alloc(0);
   let gone = false;
@@ -96,6 +116,8 @@ export function openBrowser({ program, profile, shown, url, flags = [], event = 
       const message = JSON.parse(rest.subarray(0, end).toString('utf8'));
       rest = rest.subarray(end + 1);
       if (message.id === undefined) {
+        if (listen !== undefined && message.method === 'Network.loadingFinished' && calls.has(message.params.requestId)) last = { requestId: message.params.requestId, session: message.sessionId };
+        if (listen !== undefined && message.method === 'Network.responseReceived' && message.params.response.url === listen && message.params.response.status === 200) calls.add(message.params.requestId);
         event(message);
         continue;
       }
@@ -124,6 +146,16 @@ export function openBrowser({ program, profile, shown, url, flags = [], event = 
   });
   const sessions = new Map();
   return {
+    /** What `listen` answered the page last, or undefined. */
+    async heard() {
+      if (last === undefined) return undefined;
+      try {
+        const { body, base64Encoded } = await ask('Network.getResponseBody', { requestId: last.requestId }, last.session);
+        return JSON.parse(base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body);
+      } catch {
+        return undefined;
+      }
+    },
     ask,
     over,
     gone: () => gone,
@@ -133,8 +165,10 @@ export function openBrowser({ program, profile, shown, url, flags = [], event = 
       const list = [];
       for (const { targetId } of targetInfos.filter((one) => one.type === 'page')) {
         try {
-          if (!sessions.has(targetId)) sessions.set(targetId, (await ask('Target.attachToTarget', { targetId, flatten: true })).sessionId);
+          const known = sessions.has(targetId);
+          if (!known) sessions.set(targetId, (await ask('Target.attachToTarget', { targetId, flatten: true })).sessionId);
           const session = sessions.get(targetId);
+          if (!known && listen !== undefined) await ask('Network.enable', {}, session);
           // What the site wrote under the same name for good belongs to it: whether somebody is signed in.
           const { result } = await ask('Runtime.evaluate', { expression: 'JSON.stringify([location.href, (document.body?.innerText ?? "").slice(0, 200000), ...(location.protocol === "about:" ? [{}, {}] : [{ ...sessionStorage }, Object.fromEntries(Object.keys(sessionStorage).map((key) => [key, localStorage.getItem(key)]).filter(([, value]) => value !== null))])])', returnByValue: true }, session);
           const [at, text, tab, local] = JSON.parse(result.value);
@@ -291,7 +325,7 @@ export function portalReader({ dir, env = process.env, say = () => undefined, no
     if (program === undefined) throw Object.assign(new Error('Chrome was not found on this computer'), { code: 'NO_BROWSER' });
     mkdirSync(profile, { recursive: true });
     const kept = shown || login !== undefined ? undefined : await keptSession();
-    const browser = openBrowser({ program, profile, shown: shown && env.ACM_HPC_PORTAL_HIDDEN !== '1', url: kept === undefined ? url : 'about:blank' });
+    const browser = openBrowser({ program, profile, shown: shown && env.ACM_HPC_PORTAL_HIDDEN !== '1', url: kept === undefined ? url : 'about:blank', listen: `${origin}${ACCOUNT}` });
     open = browser;
     let came = false;
     let tab = {};
@@ -354,12 +388,16 @@ export function portalReader({ dir, env = process.env, say = () => undefined, no
         if (signedIn || renewed()) await keep().catch(() => undefined);
         return false;
       };
-      const read = await watch(browser, Date.now() + ms, shown || login !== undefined, look);
+      let read = await watch(browser, Date.now() + ms, shown || login !== undefined, look);
       if (read !== undefined) {
         // The site may be fetching a new sign-in behind the figures: closed now, that one would be lost.
         await pause(2000);
         await look(await browser.pages().catch(() => []));
         await keepSession(browser, tab, local).catch(() => undefined);
+        // Not heard this time: what the site answered before is still nearer than the page's text.
+        const { account, balance, settled_until } = state.read ?? {};
+        const known = settled_until !== undefined && account === read.account ? { balance, settled_until } : {};
+        read = { ...read, ...(parseAccount(await browser.heard()) ?? known) };
       }
       return { read, came, said, renew_ms: renewAfter(tab) };
     } finally {

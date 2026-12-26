@@ -62,7 +62,9 @@ function Tiles({ state, platform }: { state: HpcState; platform: HpcPlatform }) 
         warn={!gone && balance !== null && balance.hours_left !== null && balance.hours_left < 24}
       >
         {balance !== null && balance.from === 'page' && state.portal.state !== 'signed_out' ? (
-          <span className="cloud-tile-sub">{t.hpc.balanceFromPage(formatTime(balance.entered_at, t.dateLocale))}</span>
+          balance.settled_until
+            ? <span className="cloud-tile-sub" title={`${t.hpc.balanceSettledHint(yuan(balance.since_yuan ?? 0))} ${t.hpc.balanceFromPage(formatTime(balance.entered_at, t.dateLocale))}`}>{t.hpc.balanceSettled(yuan(balance.entered_yuan), balance.settled_until)}</span>
+            : <span className="cloud-tile-sub">{t.hpc.balanceFromPage(formatTime(balance.entered_at, t.dateLocale))}</span>
         ) : shown !== undefined && (state.portal.state === 'signed_out' || (balance === null && state.portal.state !== 'signing_in')) && (
           <div className="hpc-balance-ways">
             <button type="button" className={`cloud-fold-chip hpc-go ${state.portal.state === 'signed_out' ? 'is-warn' : ''}`} onClick={() => openSettings('hpc')}>{state.portal.state === 'signed_out' ? t.hpc.portalAgain : t.hpc.balanceSet}<Icon name="down" size={12} /></button>

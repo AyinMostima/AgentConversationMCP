@@ -10,8 +10,9 @@
 //
 // Every few minutes this module asks and tells the control service: the accounts
 // Cockpit manages (a shortened name, the plan, the quota window that is
-// tightest), and which of its folders runs under which of them. Nothing else is
-// read: no credential file, no token. Names are shortened here, so that a full
+// tightest), and which of its folders runs under which of them. Whether the sign-in in a
+// folder still holds is told from times alone: when it was written, and when Cockpit's
+// log says it renewed the account. No credential file is opened, no token read. Names are shortened here, so that a full
 // address never leaves this process. The application's usual account (the one
 // outside Cockpit's instance folders) is not assumed to be Cockpit's: the
 // operator says in the console which of the accounts it is, if any.
@@ -21,7 +22,8 @@
 // Cockpit's own variable for where its data is.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { open, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 
@@ -42,6 +44,12 @@ const QUOTA_READ = new Set(['codex']);
 // A reading older than this says nothing about now.
 const QUOTA_MAX_AGE_MS = 6 * 3600_000;
 const MAX_ACCOUNTS = 24;
+// A Codex sign-in serves this long after it was written. Cockpit renews the ones it keeps
+// about two days before that, which ends every older copy: a copy cannot be renewed again.
+const SIGN_IN_MS = 10 * 86_400_000;
+const AFTER_RENEWAL_MS = 2 * 86_400_000;
+// The vendor tells the same reset a second earlier or later from one reading to the next.
+const SAME_RESET_MS = 5 * 60_000;
 
 /** "abcdef@example.com" as "abc...@example.com": enough to tell accounts apart, not the address. */
 export function shortName(name) {
@@ -135,6 +143,122 @@ export function quotaOf(answer, now = Date.now()) {
   const usage = quota.data?.providerUsage ?? quota.data?.provider_usage;
   const money = usage?.remaining ?? usage?.balance;
   return typeof money === 'number' && Number.isFinite(money) ? { balance: money.toFixed(2) } : {};
+}
+
+/** The reset as it was told before, when `resets` is the same one but for the jitter of the reading. */
+export function steadyReset(before, resets) {
+  return before !== undefined && Math.abs(Date.parse(resets) - Date.parse(before)) <= SAME_RESET_MS ? before : resets;
+}
+
+const RENEWAL_BEGINS = /^(\S+)\s.*Codex Token Authority 开始刷新: account_id=([\w-]+),.*reason=(.*)$/;
+const RENEWAL_DONE = /^(\S+)\s.*Codex Token Authority 刷新成功: account_id=([\w-]+)/;
+
+/**
+ * Follows Cockpit's own log for when it last renewed the sign-in of each account:
+ * read() resolves to Map(account id -> {at, expired}); `expired` says that the sign-in before
+ * it had run out already. Each file is read once, then only what was added to it.
+ */
+export function renewalLog(dataDir) {
+  const seen = new Map();
+  const begun = new Map();
+  const renewed = new Map();
+  const line = (text) => {
+    const [, begins, starting, reason] = RENEWAL_BEGINS.exec(text) ?? [];
+    if (starting !== undefined) {
+      begun.set(starting, { at: begins, expired: /过期/.test(reason) });
+      return;
+    }
+    const [, done, account] = RENEWAL_DONE.exec(text) ?? [];
+    // Cockpit writes nine digits of a second; three are what a date takes.
+    const at = Date.parse((done ?? '').replace(/(\.\d{3})\d+/, '$1'));
+    if (Number.isFinite(at) && at >= (renewed.get(account)?.at ?? 0)) {
+      renewed.set(account, { at, expired: begun.get(account)?.expired === true });
+    }
+  };
+  return {
+    async read() {
+      const folder = join(dataDir, 'logs');
+      const names = await readdir(folder).catch(() => []);
+      for (const name of names.filter((entry) => /^app\.log\.\d{4}-\d\d-\d\d$/.test(entry)).sort()) {
+        const file = await open(join(folder, name), 'r').catch(() => undefined);
+        if (file === undefined) {
+          continue;
+        }
+        try {
+          let { offset, rest } = seen.get(name) ?? { offset: 0, rest: Buffer.alloc(0) };
+          const { size } = await file.stat();
+          if (size < offset) {
+            offset = 0;
+            rest = Buffer.alloc(0);
+          }
+          while (offset < size) {
+            const part = Buffer.alloc(Math.min(1024 * 1024, size - offset));
+            const { bytesRead } = await file.read(part, 0, part.length, offset);
+            if (bytesRead === 0) {
+              break;
+            }
+            offset += bytesRead;
+            const all = Buffer.concat([rest, part.subarray(0, bytesRead)]);
+            const end = all.lastIndexOf(10) + 1;
+            rest = Buffer.from(all.subarray(end));
+            const whole = all.subarray(0, end);
+            if (whole.includes('Codex Token Authority')) {
+              for (const text of whole.toString('utf8').split('\n')) {
+                line(text.trimEnd());
+              }
+            }
+          }
+          seen.set(name, { offset, rest });
+        } catch {
+          // What was read before stands; the rest is read next time.
+        } finally {
+          await file.close().catch(() => undefined);
+        }
+      }
+      return renewed;
+    },
+  };
+}
+
+/** Whether an account of Cockpit's is a prepaid key, not a sign-in. */
+function keyedAccount(id, plan) {
+  return /api.?key/i.test(String(plan ?? '')) || /^[a-z]+_apikey_/i.test(id);
+}
+
+/** Whether Cockpit renews the sign-ins it keeps by itself: its own setting, on unless switched off. */
+function renewsByItself(dataDir) {
+  try {
+    return JSON.parse(readFileSync(join(dataDir, 'config.json'), 'utf8')).token_keeper_enabled !== false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the sign-in in an instance's folder still holds. Cockpit renews an account in its
+ * own store and writes that to a folder only when the instance is started there; until then
+ * the folder has the older copy, which serves until it runs out and cannot be renewed ("refresh
+ * token was already used"). {signed_out: true} once it has run out, {sign_in_until} while
+ * an outdated copy still serves, {} when nothing is known against it.
+ */
+export function signInOf({ folder, account, renewal, keeper, now = Date.now() }) {
+  let written;
+  try {
+    const mark = JSON.parse(readFileSync(join(folder, '.cockpit_codex_auth.json'), 'utf8'));
+    if ((mark.credential_account_id ?? mark.account_id) !== account) {
+      return {};
+    }
+    written = statSync(join(folder, 'auth.json')).mtimeMs;
+  } catch {
+    return {};
+  }
+  const oldest = written + SIGN_IN_MS;
+  const outdated = renewal !== undefined && renewal.at > written;
+  if (!outdated && !(keeper && now >= oldest)) {
+    return {};
+  }
+  const until = outdated ? Math.min(oldest, renewal.at + (renewal.expired ? 0 : AFTER_RENEWAL_MS)) : oldest;
+  return now >= until ? { signed_out: true } : { sign_in_until: new Date(until).toISOString() };
 }
 
 /** Where Cockpit keeps its data, or undefined when it is not on this computer. */
@@ -246,13 +370,15 @@ export async function findCli(env = process.env) {
  */
 // When each account was last read anew at Cockpit, by "<platform>/<id>": kept for the life of the gateway.
 const refreshedAt = new Map();
+// The reset told last per account.
+const resets = new Map();
 
 /**
  * `refresh`: "stale" reads anew, at Cockpit, an account whose reading failed or is old (at
  * most every REFRESH_AFTER_MS); "all" reads every account anew now, which also tests that
  * each still works. `checked` says how each account came out.
  */
-export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf(env), now = Date.now(), refresh = 'none' } = {}) {
+export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf(env), now = Date.now(), refresh = 'none', renewals = new Map() } = {}) {
   if (dataDir === undefined) {
     return { accounts: [], known: [], problem: 'Cockpit Tools has no data on this computer' };
   }
@@ -297,7 +423,7 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
           continue;
         }
         const key = keyOf(platform, account.id);
-        const keyed = /api.?key/i.test(String(account.plan ?? ''));
+        const keyed = keyedAccount(account.id, account.plan);
         const entry = { app: APP_OF_PLATFORM[platform], key, account: keyed ? `API key ${key}` : shortName(account.email ?? account.name), plan: String(account.plan ?? '').toLowerCase().slice(0, 24) };
         const id = `${platform}/${account.id}`;
         let answer;
@@ -318,6 +444,10 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
           }
         }
         const reading = answer === undefined ? {} : quotaOf(answer, now);
+        if (reading.resets_at !== undefined) {
+          reading.resets_at = steadyReset(resets.get(id), reading.resets_at);
+          resets.set(id, reading.resets_at);
+        }
         // A stale percentage must not clear a limit reported by the client.
         const problem = QUOTA_READ.has(platform) ? quotaProblem(answer, now) : {};
         // A sound reading says when it was taken too: a client's older word that the quota was
@@ -333,6 +463,7 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
     }
   }
   const accounts = [];
+  const keeper = dataDir !== undefined && renewsByItself(dataDir);
   for (const entry of instances.slice(0, MAX_ACCOUNTS)) {
     const folder = { app: APP_OF_PLATFORM[entry.platform], pool: poolOf(entry.folder), home: entry.folder };
     if (entry.account_id !== '' && !entry.account_id.startsWith('__')) {
@@ -341,6 +472,10 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
     }
     // A Codex folder without AGORA's MCP entry: tasks started there cannot use AGORA's tools.
     if (folder.app === 'codex' && lacksAgora(entry.folder)) folder.no_tools = true;
+    // A prepaid key does not run out with time.
+    if (folder.app === 'codex' && command !== undefined && !keyedAccount(entry.account_id, folder.plan)) {
+      Object.assign(folder, signInOf({ folder: entry.folder, account: entry.account_id, renewal: renewals.get(entry.account_id), keeper, now }));
+    }
     accounts.push(folder);
   }
   return { accounts, known: [...told.values()], problem, checked, complete: listed.complete === true && instances.length <= MAX_ACCOUNTS };
@@ -364,6 +499,8 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
   let running = false;
   let last = '';
   let told = false;
+  let log;
+  let signIns = [];
   async function round(refresh = 'stale') {
     if (running && refresh !== 'all') {
       return undefined;
@@ -381,7 +518,9 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
       if (dataDir === undefined && !told) {
         return { checked: [], problem: 'Cockpit Tools has no data on this computer' };
       }
-      const { accounts, known, problem, checked, complete } = await readAccounts({ env, dataDir, refresh });
+      log ??= dataDir === undefined ? undefined : renewalLog(dataDir);
+      const { accounts, known, problem, checked, complete } = await readAccounts({ env, dataDir, refresh, renewals: await log?.read() });
+      signIns = accounts.filter((entry) => entry.signed_out || entry.sign_in_until !== undefined).map(({ pool, account, signed_out, sign_in_until }) => ({ pool, account, signed_out, sign_in_until }));
       const response = await fetch(`${coreUrl}/api/v1/running/accounts`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
@@ -424,5 +563,7 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
   };
   // The operator's "refresh and check": every account read anew at Cockpit now, and told at once.
   stop.refreshNow = () => round('all');
+  // The folders whose sign-in has run out or is about to: for the operator's alerts.
+  stop.signIns = () => signIns;
   return stop;
 }

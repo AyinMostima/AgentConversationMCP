@@ -65,22 +65,22 @@ export function homeOfQueue(queue) {
  */
 export const PRESETS = {
   pi: {
-    'gpu-8': { queue: 'dgx2', gpus: 8, hours: 24 },
-    'gpu-4': { queue: 'dgx2', gpus: 4, hours: 24 },
-    gpu: { queue: 'dgx2', gpus: 1, hours: 24 },
-    'many-cores': { queue: '192c6t', cpus: 96, hours: 24 },
-    'cpu-node': { queue: 'cpu', cpus: 40, hours: 24 },
-    bigmem: { queue: 'huge', cpus: 8, hours: 24 },
-    cpu: { queue: 'cpu', cpus: 8, hours: 24 },
-    arm: { queue: 'arm128c256g', cpus: 32, hours: 24 },
+    'gpu-8': { queue: 'dgx2', gpus: 8 },
+    'gpu-4': { queue: 'dgx2', gpus: 4 },
+    gpu: { queue: 'dgx2', gpus: 1 },
+    'many-cores': { queue: '192c6t', cpus: 96 },
+    'cpu-node': { queue: 'cpu', cpus: 40 },
+    bigmem: { queue: 'huge', cpus: 8 },
+    cpu: { queue: 'cpu', cpus: 8 },
+    arm: { queue: 'arm128c256g', cpus: 32 },
     test: { queue: 'debug', cpus: 4, hours: 0.3 },
   },
   siyuan: {
-    'gpu-80g': { queue: 'a800', gpus: 1, hours: 24 },
-    'gpu-node': { queue: 'a100', gpus: 4, hours: 24 },
-    gpu: { queue: 'a100', gpus: 1, hours: 24 },
-    'cpu-node': { queue: '64c512g', cpus: 64, hours: 24 },
-    cpu: { queue: '64c512g', cpus: 8, hours: 24 },
+    'gpu-80g': { queue: 'a800', gpus: 1 },
+    'gpu-node': { queue: 'a100', gpus: 4 },
+    gpu: { queue: 'a100', gpus: 1 },
+    'cpu-node': { queue: '64c512g', cpus: 64 },
+    cpu: { queue: '64c512g', cpus: 8 },
     test: { queue: 'debug64c512g', cpus: 4, hours: 0.5 },
     'test-gpu': { queue: 'debuga100', gpus: 1, hours: 0.3 },
   },
@@ -247,6 +247,14 @@ export function usageBetween(rows, since, now, prices = {}) {
   };
 }
 
+/**
+ * What the site has still to bill: it takes a job off whole, on the day it ended, so everything that
+ * ended from `settled` on and what runs now counts from its beginning.
+ */
+export function usageUnsettled(rows, settled, now, prices = {}) {
+  return usageBetween(rows.filter((row) => row.start > 0 && (row.end === null || row.end >= settled)), 0, now, prices);
+}
+
 /** What one hour of these resources costs in yuan, or null without a price. */
 export function yuanPerHour(prices, cluster, queue, { cpus, gpus }) {
   const price = prices?.[`${cluster}/${queue}`];
@@ -384,6 +392,26 @@ export function planJob(cluster, given = {}, live = {}, { defaultHours = 24, pre
   if (spec.qos !== undefined && args.options?.qos === undefined) options.push(`--qos=${spec.qos}`);
   return { cluster, queue, nodes, tasks, cpus, gpus, mem_gb: mem ?? round(cpus * spec.per_core_gb), ...(mem === undefined ? { mem_default: true } : {}), hours: round(Math.ceil(hours * 60 - 1e-6) / 60, 3) /* Slurm counts whole minutes */, ...(gpus > 0 ? { gpu: spec.gpu } : {}), ...(array ? { array } : {}), ...(exclusive ? { exclusive: true } : {}), ...(options.length > 0 ? { extra: options } : {}), notes };
 }
+
+/** The longest a queue lets a job run, in hours: as Slurm says now, else as documented. */
+export const longestOf = (cluster, queue, live = {}) => (live?.[queue]?.hours > 0 ? live[queue].hours : CLUSTERS[cluster]?.queues[queue]?.hours ?? 168);
+
+/**
+ * The plan with all the time its queue gives (`most`: not above that). A job ends when its command
+ * does, and is billed for what it ran; one that was given too little is killed with its work undone,
+ * and Slurm lets nobody lengthen it. The hours that were asked are kept as what is expected.
+ */
+export function fullTime(plan, live = {}, most = Infinity) {
+  const hours = round(Math.floor(Math.min(longestOf(plan.cluster, plan.queue, live), most) * 60 + 1e-6) / 60, 3);
+  const open = plan.notes.some((note) => note.startsWith('hours not given'));
+  const notes = plan.notes.filter((note) => !note.startsWith('hours not given'));
+  if (open) return { ...plan, hours, full: true, notes: [...notes, `may run ${round(hours)} h, the most the queue gives; it ends when the command does`] };
+  if (plan.hours >= hours) return plan;
+  return { ...plan, hours, full: true, expected_hours: plan.hours, notes: [...notes, `${round(plan.hours)} h expected, may run ${round(hours)} h (the most the queue gives); it ends when the command does`] };
+}
+
+/** Whether a job that has run `ran` hours is due to be looked at: past what was expected (three days when nobody said), then once a day. */
+export const longRun = (plan, ran, told = 0) => plan.full === true && !plan.array && ran >= (plan.expected_hours ?? 72) + told * 24;
 
 /** The memory a plan asks of Slurm in MB: never above what its cores may have, or Slurm adds cores. */
 export function planMb(plan) {

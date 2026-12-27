@@ -636,6 +636,10 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
       return;
     }
     const link = pendingDriveLink(history.out, job.since);
+    if (link.uri === undefined && link.reason !== 'foreign' && commands.mount) {
+      await mountDrive(job);
+      return;
+    }
     if (link.uri === undefined) {
       const since = new Date(job.since).toISOString();
       const why = {
@@ -678,6 +682,30 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
     }
   }
 
+  /** No drivemount waits for its sign-in: the whole of it is done here. */
+  async function mountDrive(job) {
+    const run = runCommand(filled(commands.mount, { runtime: job.runtime }), { timeoutMs: AUTH_TIMEOUT_MS.drive });
+    authRunning.kill = run.kill;
+    const ran = await run.done;
+    if (job.state !== 'trying') {
+      return;
+    }
+    const result = vmResult(ran.out);
+    const code = ran.timedOut ? 'TIMEOUT' : ran.code === 0 ? result.code ?? 'NO_RESULT' : 'FAILED';
+    note(job, code, result.why);
+    if (result.reauth) {
+      needsUser(job, result.reauth);
+    } else if (code === 'SUCCESS') {
+      end(job, 'got', `Google Drive is mounted on "${job.runtime}" at /content/drive (your files are below /content/drive/MyDrive). Nothing else is to be done: no drivemount, no Enter.`);
+    } else {
+      end(job, 'failed', `Google Drive could not be mounted on "${job.runtime}" (${reasonOf(code, result.why)}). ${adviceFor(result.why)}`);
+    }
+  }
+  const reasonOf = (code, why) => (code === 'NO_RESULT' ? 'it reported no result' : code === 'TIMEOUT' ? 'it took too long' : `${code}${why ? ` ${why}` : ''}`);
+  const adviceFor = (why) => (/^NO_SESSION/.test(why ?? '')
+    ? 'No running runtime of that name is known on this computer: take the name colab_status lists, or start one with colab_call start_runtime.'
+    : 'Check that the runtime runs (colab_status), then try once more; if it fails again, ask the user.');
+
   async function signInVm(job) {
     const run = runCommand(filled(commands.vm, { runtime: job.runtime, mode: job.mode }), { timeoutMs: AUTH_TIMEOUT_MS.vm });
     authRunning.kill = run.kill;
@@ -701,8 +729,8 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
         ? `The Drive API answers on "${job.runtime}".`
         : `"${job.runtime}" may call the Drive API now (DRIVE_API_OK). In code use google.auth.default() and do not set GOOGLE_APPLICATION_CREDENTIALS. The token lasts about an hour and has been renewed by itself so far (seen up to about 70 minutes): retry on 401 in long jobs, and colab_auth with mode "check" tells whether it still works.`);
     } else {
-      const why = code === 'NO_RESULT' ? 'it reported no result' : code === 'TIMEOUT' ? 'it took too long' : `${code}${result.why ? ` ${result.why}` : ''}`;
-      end(job, 'failed', `${job.mode === 'check' ? 'The Drive API does not answer' : 'Authorizing the Drive API did not go through'} on "${job.runtime}" (${why}). ${job.mode === 'check' ? 'Authorize it again with colab_auth kind "vm".' : 'Check that the runtime runs (colab_status), then try once more; if it fails again, ask the user.'}`);
+      const why = reasonOf(code, result.why);
+      end(job, 'failed', `${job.mode === 'check' ? 'The Drive API does not answer' : 'Authorizing the Drive API did not go through'} on "${job.runtime}" (${why}). ${job.mode === 'check' ? 'Authorize it again with colab_auth kind "vm".' : adviceFor(result.why)}`);
     }
   }
 
@@ -795,7 +823,7 @@ export function startColab({ coreUrl, adminToken, dataDir, callCore, intervalMs 
     nextAuth();
     return {
       job: viewOf(job),
-      note: `${ahead > 0 ? `${ahead} sign-in(s) go first. ` : ''}It takes ${what === 'drive' ? 'up to a few minutes' : 'about 80 seconds'}; you are written to (urgently) when it is done. Do not wait in this turn${what === 'drive' ? ', and keep the drivemount waiting' : ''}.`,
+      note: `${ahead > 0 ? `${ahead} sign-in(s) go first. ` : ''}It takes ${what === 'drive' ? 'up to a few minutes' : 'about 80 seconds'}; you are written to (urgently) when it is done. Do not wait in this turn${what === 'drive' ? '; a drivemount that waits is left waiting' : ''}.`,
     };
   }
 

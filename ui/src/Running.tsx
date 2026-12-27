@@ -4,7 +4,7 @@
 // heard from and what went wrong lately. Read again every few seconds while the
 // page is in view.
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import type { AccountPoolChange, AccountsChecked, RunningLoad, RunningPool, RunningProcess, RunningSession, RunningView as Running, ToolAccount } from './api';
+import type { AccountPoolChange, AccountsChecked, OldInstance, OldInstanceCleared, RunningLoad, RunningPool, RunningProcess, RunningSession, RunningView as Running, ToolAccount } from './api';
 import { ConfirmDialog, useConsole } from './App';
 import { ActionButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, formatFullTime, formatTime, useBusy } from './format';
 import { useI18n, type Messages } from './i18n';
@@ -591,10 +591,11 @@ function QuotaLeft({ account }: { account: RunningPool }) {
 }
 
 /** What stands at the end of an account's line: the one thing about it that matters most right now, and how much of it is left. */
-function AccountState({ account, full }: { account: RunningPool; full: boolean }) {
+function AccountState({ account, full, replaced = false }: { account: RunningPool; full: boolean; replaced?: boolean }) {
   const { t } = useI18n();
   const over = account.limit !== null && (account.account_tasks ?? account.tasks) > account.limit;
   return account.dropped ? <span className="run-account-quota" title={t.running.droppedTitle}><Pill tone="warn">{t.running.droppedTag}</Pill></span>
+    : replaced ? <span className="run-account-quota" title={t.running.replacedTitle}><Pill tone="muted">{t.running.replaced}</Pill></span>
     : account.signed_out ? <span className="run-account-quota" title={t.running.signedOutTitle}><Pill tone="danger">{t.running.signedOut}</Pill></span>
     : account.sign_in_until !== undefined ? <span className="run-account-quota" title={t.running.signInUntilTitle}><Pill tone="warn">{t.running.signInUntil(formatTime(account.sign_in_until, t.dateLocale))}</Pill><QuotaLeft account={account} /></span>
     : account.quota_problem !== undefined && account.quota === undefined && account.balance === undefined
@@ -621,15 +622,88 @@ function AccountLoad({ tasks, limit, full }: { tasks: number; limit: number | nu
   );
 }
 
+/** Whether the sign-in in an account's folder is an older copy, still good or not. */
+const outdated = (pool: RunningPool) => pool.signed_out === true || pool.sign_in_until !== undefined;
+
+const gigabytes = (bytes: number) => (bytes >= 1e8 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`);
+
+/** Clears old instances away: which ones, what they hold, and whether their session records move to the one in use. */
+function OldInstances({ mcpUrl, onClose, onChanged }: { mcpUrl: string; onClose: () => void; onChanged: () => void }) {
+  const { api, run } = useConsole();
+  const { t } = useI18n();
+  const [list, setList] = useState<OldInstance[] | null>(null);
+  const [left, setLeft] = useState<Set<string>>(new Set());
+  const [keep, setKeep] = useState(true);
+  const [failed, setFailed] = useState<OldInstanceCleared[]>([]);
+  useEffect(() => {
+    let here = true;
+    void run(() => api.oldInstances(mcpUrl), undefined).then((found) => {
+      if (here) setList(found ?? []);
+    });
+    return () => { here = false; };
+  }, []);
+  const chosen = (list ?? []).filter((one) => !one.in_use && !left.has(one.pool));
+  const sum = (field: 'bytes' | 'session_bytes' | 'sessions') => chosen.reduce((total, one) => total + one[field], 0);
+  const clear = async () => {
+    if (chosen.length === 0) return false;
+    const done = await run(() => api.clearOldInstances(mcpUrl, chosen.map((one) => one.pool), keep), undefined);
+    onChanged();
+    if (done === undefined) return false;
+    const bad = done.filter((one) => !one.ok);
+    if (bad.length === 0) return true;
+    setFailed(bad);
+    setList((all) => (all ?? []).filter((one) => !done.some((gone) => gone.ok && gone.pool === one.pool)));
+    return false;
+  };
+  return (
+    <ConfirmDialog title={t.running.oldTitle} message={t.running.oldMessage} confirmLabel={list === null ? t.running.oldLooking : t.running.oldConfirm(chosen.length, gigabytes(keep ? sum('bytes') - sum('session_bytes') : sum('bytes')))} onClose={onClose} onConfirm={clear}>
+      {list === null ? <p className="muted small">{t.running.oldLooking}</p> : list.length === 0 ? <p className="muted small">{t.running.oldNone}</p> : (
+        <ul className="run-old">
+          {list.map((one) => (
+            <li key={one.pool}>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={!one.in_use && !left.has(one.pool)}
+                  disabled={one.in_use}
+                  onChange={() => setLeft((now) => { const next = new Set(now); if (!next.delete(one.pool)) next.add(one.pool); return next; })}
+                />
+                <span className="run-old-name">
+                  <strong>{one.account ?? one.pool}</strong>
+                  <span className="mono" title={t.running.oldInto(one.into)}>{one.pool} → {one.into}</span>
+                </span>
+                <span className="run-old-size">
+                  <strong>{gigabytes(one.bytes)}</strong>
+                  <span>{one.in_use ? t.running.oldInUse : t.running.oldSessions(one.sessions)}</span>
+                </span>
+              </label>
+            </li>
+          ))}
+        </ul>
+      )}
+      {list !== null && list.length > 0 && (
+        <span className="run-switch">
+          <Switch checked={keep} label={t.running.oldKeep} onChange={setKeep} />
+          <span>{t.running.oldKeep}<span className="muted small"> {keep ? t.running.oldKeepOn : t.running.oldKeepOff(sum('sessions'))}</span></span>
+        </span>
+      )}
+      {failed.map((one) => <p key={one.pool} className="small run-link-problem">{t.running.oldFailed(one.pool, one.code === 'IN_USE' ? t.running.oldInUse : one.error ?? '')}</p>)}
+    </ConfirmDialog>
+  );
+}
+
 /** One account that runs under several folders: said in one line, its folders behind "...". */
 function AccountGroup({ group, perAccount, keep, onChanged }: { group: Account[]; perAccount: number | null; keep: RunningLoad['quota_reserve']; onChanged: () => void }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const first = group[0];
+  // An old instance says nothing of the account while another one has the current sign-in.
+  const current = group.filter((entry) => !outdated(entry) && !entry.dropped);
+  const told = current.length > 0 ? current : group;
+  const first = told[0];
   const shown = first.account ?? first.account_key ?? first.pool;
   const plan = planOf(shown, first.plan);
   const tasks = first.account_tasks ?? group.reduce((sum, entry) => sum + entry.tasks, 0);
-  const full = group.every((entry) => entry.room === 0 && entry.resting_until === undefined && entry.out_of_quota_until === undefined && !entry.reserve?.reached && !entry.out_of_balance);
+  const full = told.every((entry) => entry.room === 0 && entry.resting_until === undefined && entry.out_of_quota_until === undefined && !entry.reserve?.reached && !entry.out_of_balance);
   const names = group.map((entry) => (entry.pool === 'default' ? t.running.poolDefault : entry.pool)).join(' · ');
   const linked = [
     first.plan,
@@ -654,7 +728,7 @@ function AccountGroup({ group, perAccount, keep, onChanged }: { group: Account[]
           </span>
         </div>
         <AccountLoad tasks={tasks} limit={first.limit} full={full} />
-        <span className="run-account-state"><AccountState account={group.find((entry) => entry.out_of_quota_until !== undefined) ?? first} full={full} /></span>
+        <span className="run-account-state"><AccountState account={told.find((entry) => entry.out_of_quota_until !== undefined) ?? first} full={full} /></span>
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(shown)} />
       </div>
       {open && (
@@ -664,7 +738,7 @@ function AccountGroup({ group, perAccount, keep, onChanged }: { group: Account[]
             <AccountUse app={first.app} accountKey={first.account_key} accounts={group} used name={shown} onChanged={onChanged} />
           </div>
           <ul className="run-accounts run-accounts-nested">
-            {group.map((entry) => <AccountRow key={entry.pool} account={entry} perAccount={perAccount} keep={keep} onChanged={onChanged} folder />)}
+            {group.map((entry) => <AccountRow key={entry.pool} account={entry} perAccount={perAccount} keep={keep} onChanged={onChanged} folder replaced={current.length > 0 && outdated(entry)} />)}
           </ul>
         </div>
       )}
@@ -672,7 +746,7 @@ function AccountGroup({ group, perAccount, keep, onChanged }: { group: Account[]
   );
 }
 
-function AccountRow({ account, perAccount, keep, onChanged, folder = false }: { account: Account; perAccount: number | null; keep: RunningLoad['quota_reserve']; onChanged: () => void; folder?: boolean }) {
+function AccountRow({ account, perAccount, keep, onChanged, folder = false, replaced = false }: { account: Account; perAccount: number | null; keep: RunningLoad['quota_reserve']; onChanged: () => void; folder?: boolean; replaced?: boolean }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const name = account.pool === 'default' ? t.running.poolDefault : account.pool;
@@ -712,7 +786,7 @@ function AccountRow({ account, perAccount, keep, onChanged, folder = false }: { 
           </span>
         </div>
         <AccountLoad tasks={account.tasks} limit={account.limit} full={full} />
-        <span className="run-account-state"><AccountState account={account} full={full} /></span>
+        <span className="run-account-state"><AccountState account={account} full={full} replaced={replaced} /></span>
         <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={t.running.accountEditAria(shown)} />
       </div>
       {open && (
@@ -796,6 +870,9 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
   const [restoring, setRestoring] = useState(false);
   // One row per account: folders that run under the same account are one, the usual account of each application first.
   const everything: Account[][] = load.applications.map((entry) => entry.pools.map((pool) => ({ ...pool, app: entry.app, tool: entry.tool_accounts, main: entry.main_account ?? null, next: load.start_with !== undefined ? load.start_with !== null && load.start_with.app === entry.app && load.start_with.pool === pool.pool : entry.start_under === pool.pool, order: entry.start_order?.map((name) => { const found = entry.pools.find((other) => other.pool === name); return found === undefined ? name : accountName(found, t); }) })));
+  // Folders another one of the same account has replaced.
+  const old = everything.flatMap((pools) => byAccount(pools)).reduce((sum, group) => (group.some((pool) => pool.account_key !== undefined && pool.pool !== 'default' && !outdated(pool)) ? sum + group.filter(outdated).length : sum), 0);
+  const [clearing, setClearing] = useState(false);
   const accounts: Account[][] = everything.flatMap((pools) => byAccount(pools.filter((pool) => !pool.off)));
   // Switched off: out of the list, in one folded line below it. An account of the tool that
   // is off as a whole is one line, whatever folders it has; a single folder is one of its own.
@@ -847,6 +924,8 @@ function Accounts({ load, onChanged }: { load: RunningLoad; onChanged: () => voi
               {t.running.accountsRefresh}
             </ActionButton>
           )}
+          {local && old > 0 && <button type="button" className="btn btn-quiet btn-sm" title={t.running.oldButtonTitle} onClick={() => setClearing(true)}>{t.running.oldButton(old)}</button>}
+          {clearing && mcpUrl !== undefined && <OldInstances mcpUrl={mcpUrl} onClose={() => setClearing(false)} onChanged={onChanged} />}
           {load.accounts_adjusted && <button type="button" className="btn btn-quiet btn-sm" onClick={() => setRestoring(true)}>{t.running.accountsRestore}</button>}
           {restoring && (
             <ConfirmDialog

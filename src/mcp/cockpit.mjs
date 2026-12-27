@@ -26,6 +26,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { open, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { replacedInstances } from './instance-clean.mjs';
 
 // Cockpit's name of a platform, and the application it is here.
 const APP_OF_PLATFORM = { codex: 'codex', claude: 'claude' };
@@ -501,8 +502,9 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
   let told = false;
   let log;
   let signIns = [];
+  let folders = [];
   async function round(refresh = 'stale') {
-    if (running && refresh !== 'all') {
+    if (running && refresh !== 'all' && refresh !== 'told') {
       return undefined;
     }
     // One reading at a time; one that was asked for waits for the one under way.
@@ -520,7 +522,10 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
       }
       log ??= dataDir === undefined ? undefined : renewalLog(dataDir);
       const { accounts, known, problem, checked, complete } = await readAccounts({ env, dataDir, refresh, renewals: await log?.read() });
-      signIns = accounts.filter((entry) => entry.signed_out || entry.sign_in_until !== undefined).map(({ pool, account, signed_out, sign_in_until }) => ({ pool, account, signed_out, sign_in_until }));
+      folders = accounts;
+      // One whose account has another folder with the current sign-in is an old instance, no trouble.
+      const replaced = new Set(replacedInstances(accounts).map((entry) => entry.pool));
+      signIns = accounts.filter((entry) => (entry.signed_out || entry.sign_in_until !== undefined) && !replaced.has(entry.pool)).map(({ pool, account, signed_out, sign_in_until }) => ({ pool, account, signed_out, sign_in_until }));
       const response = await fetch(`${coreUrl}/api/v1/running/accounts`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() },
@@ -563,7 +568,11 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
   };
   // The operator's "refresh and check": every account read anew at Cockpit now, and told at once.
   stop.refreshNow = () => round('all');
+  // The register was changed: told anew at once, without asking the vendor.
+  stop.tellNow = () => round('told');
   // The folders whose sign-in has run out or is about to: for the operator's alerts.
   stop.signIns = () => signIns;
+  // What was told last of each folder.
+  stop.folders = () => folders;
   return stop;
 }

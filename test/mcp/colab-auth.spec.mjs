@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { driveResult, filled, pendingDriveLink, vmResult } from '../../src/mcp/colab-auth.mjs';
+import { authCommands, driveResult, filled, pendingDriveLink, vmResult } from '../../src/mcp/colab-auth.mjs';
 import { startColab } from '../../src/mcp/colab.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
 
@@ -108,6 +108,33 @@ describe('pieces of a sign-in', () => {
     while (jobs.jobs()[0].state === 'trying' && Date.now() < until) await sleep(30);
     assert.equal(jobs.jobs()[0].state, 'failed');
     assert.equal(jobs.jobs()[0].last.code, 'FAILED');
+  });
+
+  it('mounts Drive itself where no drivemount waits, and says why when it cannot', async (t) => {
+    const outcome = async (history, mount) => {
+      const jobs = startColab({
+        dataDir: mkdtempSync(join(base, 'mount-')),
+        callCore: async () => ({ ok: true, result: { session_id: 'one' } }),
+        env: { ACM_COLAB_AUTH_COMMANDS: JSON.stringify({ history: [process.execPath, '-e', `console.log(${JSON.stringify(history)})`], drive: [process.execPath, '-e', "console.log('RESULT=SUCCESS')"], mount: [process.execPath, '-e', mount, '{runtime}'] }) },
+      });
+      t.after(() => jobs.stop());
+      await jobs.handle('one', 'colab_auth', { kind: 'drive', runtime: 'rt-mount' });
+      for (const until = Date.now() + 8000; ['waiting', 'trying'].includes(jobs.jobs()[0].state) && Date.now() < until; ) await sleep(30);
+      const { state, last } = jobs.jobs()[0];
+      return [state, last.code, last.detail ?? last.why ?? null];
+    };
+    const mounted = "console.log('VM_AUTH=SUCCESS MOUNTED')";
+    assert.deepEqual((await outcome('', mounted)).slice(0, 2), ['got', 'SUCCESS']);
+    assert.deepEqual((await outcome(event('drive_auth_needed', Date.now() - 30 * 60_000, { uri: LINK }), mounted)).slice(0, 2), ['got', 'SUCCESS']);
+    assert.deepEqual((await outcome('', "console.log('VM_AUTH=FAILED NO_SESSION'); process.exitCode = 1")).slice(0, 2), ['failed', 'FAILED']);
+    assert.equal((await outcome('', "console.log('VM_AUTH=FAILED CHROME_NEED_REAUTH_PASSWORD'); process.exitCode = 3"))[0], 'needs_user');
+    // One that waits is signed in as before, and a link to elsewhere is not gone round.
+    assert.deepEqual((await outcome(event('drive_auth_needed', Date.now() - 5000, { uri: LINK }), 'process.exitCode = 9')).slice(0, 2), ['got', 'SUCCESS']);
+    assert.equal((await outcome(event('drive_auth_needed', Date.now() - 5000, { uri: 'https://elsewhere.example/x' }), mounted))[0], 'failed');
+  });
+
+  it('uses the mount of this machine only where no commands of one\'s own are given', () => {
+    assert.equal(authCommands({ ACM_COLAB_AUTH_COMMANDS: JSON.stringify({ vm: ['x'] }) }).mount, null);
   });
 
   it('reports interrupted and queued sign-ins once to their owners after restart', async (t) => {

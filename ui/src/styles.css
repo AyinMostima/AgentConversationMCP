@@ -2334,3 +2334,15 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
 .b2-bad { color: var(--invalid); }
 /* A group reached by its anchor stays clear of the tabs that stick above it. */
 .setting-group[id^="set-"] { scroll-margin-top: 64px; }
+/* The old instances to clear away, each with what it holds. */
+.run-old { list-style: none; margin: 0; padding: 0 12px; border-radius: 13px; background: var(--card); box-shadow: inset 0 0 0 1px var(--rule-subtle); }
+.run-old li + li { border-top: 1px solid var(--rule-subtle); }
+.form .run-old label { display: flex; align-items: center; gap: 12px; padding: 10px 0; }
+.run-old-name, .run-old-size { display: grid; gap: 2px; }
+.run-old-name { flex: 1; min-width: 0; }
+.run-old-size { flex: none; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.run-old strong { color: var(--ink); font-size: 13px; font-weight: 600; }
+.run-old-name span, .run-old-size span { color: var(--muted); font-size: 11.5px; font-weight: 400; }
+.run-old-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.form .run-switch { display: flex; align-items: center; gap: 10px; }
+.form .run-old input[type="checkbox"] { flex: none; width: 16px; min-width: 0; height: 16px; margin: 0; padding: 0; }

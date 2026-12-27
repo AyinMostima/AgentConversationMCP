@@ -18,7 +18,8 @@ import { TOOL_CONTRACT } from './tools.mjs';
 import { resolveDataDir } from './paths.mjs';
 import { ngrokComponent, startRemoteAccess } from './remote.mjs';
 import { startAlerts } from './alerts.mjs';
-import { startCockpitLink } from './cockpit.mjs';
+import { dataDirOf, startCockpitLink } from './cockpit.mjs';
+import { instanceCleaner } from './instance-clean.mjs';
 import { startColab } from './colab.mjs';
 import { driveUsable, thunderSetup, SetupError } from './thunder-setup.mjs';
 import { codeVersions, LedgerError } from './code-versions.mjs';
@@ -229,6 +230,26 @@ let stopDispatch = () => undefined;
 let stopDiscovery = () => undefined;
 let stopAlerts = () => undefined;
 let stopCockpit = () => undefined;
+// The operator's "clear old instances": see instance-clean.mjs.
+const runningNow = async () => {
+  const envelope = await fetch(`${coreUrl}/api/v1/running`, { headers: { 'x-acm-admin-token': adminToken() }, signal: AbortSignal.timeout(15_000) }).then((answer) => answer.json());
+  if (!envelope.ok) throw new Error(envelope.error.message);
+  return envelope.result;
+};
+const oldInstances = instanceCleaner({
+  dataDir: () => dataDirOf(process.env),
+  accounts: () => stopCockpit.folders?.() ?? [],
+  running: async () => new Set((await runningNow()).processes.filter((one) => one.app === 'codex' && one.pool !== null).map((one) => one.pool)),
+  // Used first before: so is the one that takes its place, unless the operator said something of that one.
+  inherit: async (entry) => {
+    const pools = (await runningNow()).load.applications.find((one) => one.app === 'codex')?.pools ?? [];
+    const priority = pools.find((one) => one.pool === entry.pool)?.priority;
+    if (priority !== 'first' || pools.find((one) => one.pool === entry.into.pool)?.priority !== undefined) return;
+    await fetch(`${coreUrl}/api/v1/running/pools`, { method: 'PUT', headers: { 'content-type': 'application/json', 'x-acm-admin-token': adminToken() }, body: JSON.stringify({ app: 'codex', pool: entry.into.pool, priority }), signal: AbortSignal.timeout(10_000) });
+  },
+  backups: join(options.dataDir, 'backups'),
+  say: (line) => console.log(line),
+});
 // The Thunder Compute setup the operator enters in the console (nothing runs until asked).
 const thunderSetupLayer = thunderSetup({ dataDir: options.dataDir });
 // Backblaze B2, where uploads go first: its key is entered at the console and kept encrypted here.
@@ -344,6 +365,33 @@ const http = createServer((request, response) => {
           const result = colab.stopJob(path.split('/')[4]);
           // The control service is told before the answer, so that the page that asks next sees it ended.
           await Promise.race([colab.told(), new Promise((done) => setTimeout(done, 4000))]);
+          sendJson(response, 200, { ok: true, result }, consoleCors);
+        } catch (error) {
+          sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 200) } }, consoleCors);
+        }
+      })
+      .catch(fail);
+  } else if (path === '/connectors/accounts/old' && (request.method === 'GET' || request.method === 'POST')) {
+    // Instances of Cockpit Tools another one has replaced: what they hold, and clearing them away for good.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        try {
+          if (request.method === 'GET') {
+            sendJson(response, 200, { ok: true, result: { instances: await oldInstances.list() } }, consoleCors);
+            return;
+          }
+          const body = (await readJsonBody(request)) ?? {};
+          if (!Array.isArray(body.pools) || body.pools.length === 0 || body.pools.length > 24 || !body.pools.every((one) => typeof one === 'string') || typeof body.keep_sessions !== 'boolean') {
+            sendJson(response, 400, { ok: false, error: { code: 'INVALID_ARGUMENT', message: 'give pools (names) and keep_sessions (true or false)' } }, consoleCors);
+            return;
+          }
+          const result = await oldInstances.clean([...new Set(body.pools)], { keepSessions: body.keep_sessions });
+          // Told to the control service at once, so that the page shows them gone.
+          await Promise.race([stopCockpit.tellNow?.(), new Promise((done) => setTimeout(done, 15_000))]);
           sendJson(response, 200, { ok: true, result }, consoleCors);
         } catch (error) {
           sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 200) } }, consoleCors);
@@ -701,6 +749,7 @@ try {
   // that program is installed. Off with the reading of this machine's own records (tests),
   // unless ACM_COCKPIT=on asks for it.
   if (process.env.ACM_COCKPIT === 'on' || (process.env.ACM_COCKPIT !== 'off' && process.env.ACM_DISCOVER !== 'off')) {
+    void oldInstances.resume().catch((error) => console.error(`[WARN] old instances: ${error.message}`));
     stopCockpit = startCockpitLink({
       coreUrl,
       adminToken,

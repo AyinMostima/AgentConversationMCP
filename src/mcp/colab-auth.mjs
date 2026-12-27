@@ -5,13 +5,14 @@
 //   drive   the sign-in a `colab drivemount` asks for: its link is read from the colab-cli
 //           history of that runtime (never handed in by a session), opened in Chrome, and the
 //           account is picked and approved there. The session then presses Enter in its
-//           waiting drivemount.
+//           waiting drivemount. Where no drivemount waits, Drive is mounted here in one step:
+//           asked for on the runtime, approved, and mounted at /content/drive.
 //   vm      lets programs on the runtime call the Drive API (google.auth.default()); once per
 //           new VM, no link and no code to type in. "check" only tests the API, "show" only
 //           says what would be approved.
 //
 // Both invoke configured host sign-in helpers, customized via ACM_COLAB_AUTH_COMMANDS
-// (a JSON object {history, drive, vm} of argument lists with {runtime}, {url_file}, and
+// (a JSON object {history, drive, mount, vm} of argument lists with {runtime}, {url_file}, and
 // {mode} placeholders), ACM_COLAB_DRIVE_AUTH_SCRIPT, or ACM_COLAB_VM_AUTH_SCRIPT. Only
 // result codes leave this module: no link, no account name, and no token is passed on.
 import { spawn } from 'node:child_process';
@@ -52,6 +53,8 @@ export function authCommands(env = process.env) {
     // The runtime goes in as $0 of the shell, never into the script text.
     history: list(given.history) ?? (onWindows ? ['wsl.exe', '-d', distro, '-e', 'bash', '-c', `tail -n ${HISTORY_LINES} ~/.config/colab-cli/history/"$0".jsonl`, '{runtime}'] : null),
     drive: list(given.drive) ?? (onWindows && existsSync(flow) ? ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', flow, 'auth-flow', '{url_file}'] : null),
+    // Not beside commands of one's own: those say themselves whether they can.
+    mount: list(given.mount) ?? (onWindows && Object.keys(given).length === 0 && existsSync(vmScript) ? ['wsl.exe', '-d', distro, '-e', 'bash', inWsl(vmScript), '{runtime}', '--mount'] : null),
     vm: list(given.vm) ?? (onWindows && existsSync(vmScript) ? ['wsl.exe', '-d', distro, '-e', 'bash', inWsl(vmScript), '{runtime}', '{mode}'] : null),
   };
 }

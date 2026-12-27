@@ -477,6 +477,9 @@ export interface ColabRuntime {
 
 /** Standing work of the service on Colab: asking for hardware until it is got, or keeping a runtime alive. */
 /** How each account came out of a fresh reading of the multi-account tool. */
+export interface OldInstance { pool: string; account: string | null; home: string; signed_out: boolean; into: string; in_use: boolean; bytes: number; session_bytes: number; sessions: number }
+export interface OldInstanceCleared { pool: string; ok: boolean; sessions?: number; into?: string; code?: string; error?: string }
+
 export interface AccountsChecked {
   checked: { app: string; account: string; ok: boolean; problem?: 'failed' | 'stale' | 'old'; refreshed?: boolean; untested?: boolean }[];
   folders: number;
@@ -1342,6 +1345,10 @@ export interface Api {
   stopColabJob(mcpUrl: string, id: string): Promise<ColabJob>;
   /** Has the multi-account tool read every account's quota anew now (which also tests each), and tells how each came out. */
   refreshAccounts(mcpUrl: string): Promise<AccountsChecked>;
+  /** Instances of Cockpit Tools that another one of the same account has replaced, with what they hold. */
+  oldInstances(mcpUrl: string): Promise<OldInstance[]>;
+  /** Deletes them for good, files and all; their session records are moved to the instance in use, or deleted too. */
+  clearOldInstances(mcpUrl: string, pools: string[], keepSessions: boolean): Promise<OldInstanceCleared[]>;
   /** Ends a command-line task or terminal, with what it started; only the process listed with this start time. */
   stopProcess(mcpUrl: string, pid: number, startedAt: string | null): Promise<{ pid: number; ended: boolean }>;
   /** One account: its own limit, a rest, and what is written down about how it is started. */
@@ -1504,6 +1511,22 @@ export function createApi(token: string): Api {
         throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
       }
       return envelope.result as ColabJob;
+    },
+    oldInstances: async (mcpUrl) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/connectors/accounts/old`, { headers: { 'x-acm-admin-token': token } });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result.instances as OldInstance[];
+    },
+    clearOldInstances: async (mcpUrl, pools, keepSessions) => {
+      const response = await fetch(`${new URL(mcpUrl).origin}/connectors/accounts/old`, { method: 'POST', headers: { 'x-acm-admin-token': token, 'content-type': 'application/json' }, body: JSON.stringify({ pools, keep_sessions: keepSessions }) });
+      const envelope = await response.json();
+      if (!envelope.ok) {
+        throw new ApiError(envelope.error.code, envelope.error.message, response.status, {});
+      }
+      return envelope.result.done as OldInstanceCleared[];
     },
     refreshAccounts: async (mcpUrl) => {
       const response = await fetch(`${new URL(mcpUrl).origin}/connectors/accounts/refresh`, { method: 'POST', headers: { 'x-acm-admin-token': token } });

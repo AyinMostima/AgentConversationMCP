@@ -100,7 +100,7 @@ describe('pieces of a sign-in', () => {
     const jobs = startColab({
       dataDir: mkdtempSync(join(base, 'exit-')),
       callCore: async () => ({ ok: true, result: { session_id: 'one' } }),
-      env: { ACM_COLAB_AUTH_COMMANDS: JSON.stringify({ vm: [process.execPath, '-e', "console.log('DRIVE_API_OK\\nVM_AUTH=SUCCESS'); process.exitCode = 1"] }) },
+      env: { COLAB_PLAYGROUND_EXE: process.env.COLAB_PLAYGROUND_EXE, ACM_COLAB_AUTH_COMMANDS: JSON.stringify({ vm: [process.execPath, '-e', "console.log('DRIVE_API_OK\\nVM_AUTH=SUCCESS'); process.exitCode = 1"] }) },
     });
     t.after(() => jobs.stop());
     await jobs.handle('one', 'colab_auth', { kind: 'vm', runtime: 'rt-exit' });
@@ -110,18 +110,21 @@ describe('pieces of a sign-in', () => {
     assert.equal(jobs.jobs()[0].last.code, 'FAILED');
   });
 
-  it('mounts Drive itself where no drivemount waits, and says why when it cannot', async (t) => {
+  it('mounts Drive itself where no drivemount waits, and says why when it cannot', async () => {
     const outcome = async (history, mount) => {
       const jobs = startColab({
         dataDir: mkdtempSync(join(base, 'mount-')),
         callCore: async () => ({ ok: true, result: { session_id: 'one' } }),
-        env: { ACM_COLAB_AUTH_COMMANDS: JSON.stringify({ history: [process.execPath, '-e', `console.log(${JSON.stringify(history)})`], drive: [process.execPath, '-e', "console.log('RESULT=SUCCESS')"], mount: [process.execPath, '-e', mount, '{runtime}'] }) },
+        env: { COLAB_PLAYGROUND_EXE: process.env.COLAB_PLAYGROUND_EXE, ACM_COLAB_AUTH_COMMANDS: JSON.stringify({ history: [process.execPath, '-e', `console.log(${JSON.stringify(history)})`], drive: [process.execPath, '-e', "console.log('RESULT=SUCCESS')"], mount: [process.execPath, '-e', mount, '{runtime}'] }) },
       });
-      t.after(() => jobs.stop());
-      await jobs.handle('one', 'colab_auth', { kind: 'drive', runtime: 'rt-mount' });
-      for (const until = Date.now() + 8000; ['waiting', 'trying'].includes(jobs.jobs()[0].state) && Date.now() < until; ) await sleep(30);
-      const { state, last } = jobs.jobs()[0];
-      return [state, last.code, last.detail ?? last.why ?? null];
+      try {
+        await jobs.handle('one', 'colab_auth', { kind: 'drive', runtime: 'rt-mount' });
+        for (const until = Date.now() + 8000; ['waiting', 'trying'].includes(jobs.jobs()[0].state) && Date.now() < until; ) await sleep(30);
+        const { state, last } = jobs.jobs()[0];
+        return [state, last.code, last.detail ?? last.why ?? null];
+      } finally {
+        await jobs.stop();
+      }
     };
     const mounted = "console.log('VM_AUTH=SUCCESS MOUNTED')";
     assert.deepEqual((await outcome('', mounted)).slice(0, 2), ['got', 'SUCCESS']);

@@ -538,6 +538,29 @@ const http = createServer((request, response) => {
         }
       })
       .catch(fail);
+  } else if (/^\/connectors\/colab-official(\/check)?$/.test(path) && (request.method === 'GET' || request.method === 'POST')) {
+    // The way to a Colab runtime: Google's own service, Colab Playground, or both.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        if (colab === undefined) {
+          sendJson(response, 503, { ok: false, error: colabOff.error }, consoleCors);
+          return;
+        }
+        try {
+          if (request.method === 'POST') {
+            if (path.endsWith('/check')) await colab.official.check();
+            else await colab.official.set((await readJsonBody(request)) ?? {});
+          }
+          sendJson(response, 200, { ok: true, result: colab.official.view() }, consoleCors);
+        } catch (error) {
+          sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 200) } }, consoleCors);
+        }
+      })
+      .catch(fail);
   } else if ((path === '/connectors/colab-playground' && request.method === 'GET') || (path === '/connectors/colab-playground/open' && request.method === 'POST')) {
     // A desktop app beside this service, shown and opened from the console. The connector
     // is a module of its own (connectors/colab-playground) that knows nothing of this

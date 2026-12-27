@@ -477,6 +477,16 @@ export interface ColabRuntime {
 
 /** Standing work of the service on Colab: asking for hardware until it is got, or keeping a runtime alive. */
 /** How each account came out of a fresh reading of the multi-account tool. */
+export type ColabWay = 'both' | 'official' | 'playground';
+export interface ColabOfficial {
+  via: ColabWay;
+  /** The Google Cloud project whose Colab API is asked. */
+  project: string | null;
+  /** Whether the Colab CLI it signs in with is on this computer. */
+  possible: boolean;
+  ready: boolean;
+  checked?: { ok: boolean; at: string; hardware?: string[]; code?: string };
+}
 export interface OldInstance { pool: string; account: string | null; home: string; signed_out: boolean; into: string; in_use: boolean; bytes: number; session_bytes: number; sessions: number }
 export interface OldInstanceCleared { pool: string; ok: boolean; sessions?: number; into?: string; code?: string; error?: string }
 
@@ -1357,6 +1367,8 @@ export interface Api {
   restoreAccountPools(): Promise<RunningLoad>;
   /** Asks the gateway how Colab Playground stands, or to open it. Only from the machine the service runs on. */
   colabPlayground(mcpUrl: string, open?: boolean): Promise<ColabPlaygroundStatus>;
+  /** The way to a Colab runtime: read, chosen, or tried. */
+  colabOfficial(mcpUrl: string, change?: { via?: ColabWay; project?: string | null } | 'check'): Promise<ColabOfficial>;
   /** Reads the Thunder connector state from the gateway origin. */
   thunderState(mcpUrl: string): Promise<ThunderState>;
   thunderSettings(mcpUrl: string, body: Partial<ThunderSettings>): Promise<{ settings: ThunderSettings }>;
@@ -1587,6 +1599,7 @@ export function createApi(token: string): Api {
     setLimits: (body) => request('PUT', '/api/v1/settings', body),
     setTidyDays: (days) => request('PUT', '/api/v1/settings', { tidy_days: days }),
     tidyNow: () => request('POST', '/api/v1/tidy', {}),
+    colabOfficial: (mcpUrl, change) => thunderRequest<ColabOfficial>(mcpUrl, change === undefined ? 'GET' : 'POST', `/connectors/colab-official${change === 'check' ? '/check' : ''}`, change === undefined ? undefined : change === 'check' ? {} : change),
     colabPlayground: async (mcpUrl, open = false) => {
       const response = await fetch(`${new URL(mcpUrl).origin}/connectors/colab-playground${open ? '/open' : ''}`, { method: open ? 'POST' : 'GET', headers: { 'x-acm-admin-token': token } });
       const envelope = await response.json();

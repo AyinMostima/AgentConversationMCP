@@ -1,12 +1,12 @@
 // What is set up once for Backblaze B2, Google Colab and Thunder Compute, the Google Drive access that Thunder and
 // the supercomputer share, and the sources of code. The Cloud page shows what comes of it.
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import type { B2State, ColabPlaygroundStatus, ThunderSettings, ThunderState } from './api';
+import type { B2State, ColabOfficial, ColabPlaygroundStatus, ColabWay, ThunderSettings, ThunderState } from './api';
 import { ConfirmDialog, useConsole } from './App';
 import { B2_TONE, b2Problem, useB2Change } from './B2';
 import { useCached } from './cached';
 import { CodeSources } from './CodeSources';
-import { ActionButton, Icon, MoreButton, Pill, SubmitButton, Switch, formatTime, useBusy } from './format';
+import { ActionButton, Icon, MoreButton, Pill, Segmented, SubmitButton, Switch, formatTime, useBusy } from './format';
 import { useI18n } from './i18n';
 import { AmountField, FieldRow, Group, Row } from './SettingParts';
 import { thunderError } from './Thunder';
@@ -81,6 +81,65 @@ function ColabPlayground() {
       ) : (
         <ActionButton className="btn btn-sm" disabled={known === undefined} onAction={() => run(() => api.colabPlayground(mcpUrl, true), t.settings.colabOpened).then((after) => after !== undefined && setStatus(after))}>{t.settings.colabOpen}</ActionButton>
       )}
+    </Row>
+  );
+}
+
+/** How a Colab runtime is started: through Google's own service, through Colab Playground, or the one after the other. */
+function ColabStart() {
+  const { api, data, run } = useConsole();
+  const { t } = useI18n();
+  const s = t.settings.cloudSet;
+  const mcpUrl = data.service.mcp_url;
+  const local = ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
+  const [state, setState] = useState<ColabOfficial | null>(null);
+  const [open, setOpen] = useState(false);
+  const [project, setProject] = useState<string | null>(null);
+  useEffect(() => {
+    if (local && mcpUrl !== undefined) void api.colabOfficial(mcpUrl).then(setState, () => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mcpUrl]);
+  if (mcpUrl === undefined || !local || state === null) return null;
+  const change = (next: { via?: ColabWay; project?: string | null } | 'check', said?: string) => run(() => api.colabOfficial(mcpUrl, next), said).then((after) => {
+    if (after !== undefined) setState(after);
+    return after;
+  });
+  const { checked } = state;
+  const note = !state.possible ? s.colabNoCli
+    : state.project === null ? s.colabNoProject
+    : checked === undefined ? s.colabWay[state.via]
+    : checked.ok ? s.colabCheckedOk(checked.hardware?.join(', ') ?? '') : s.colabCheckedBad(checked.code ?? '');
+  return (
+    <Row
+      title={s.colabStart}
+      note={checked?.ok === false ? <Pill tone="warn">{note}</Pill> : note}
+      below={open && (
+        <form
+          className="setting-line-below"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void change({ project: (project ?? state.project ?? '').trim() || null }).then((after) => {
+              setProject(null);
+              if (after !== undefined && after.project !== null) return change('check');
+            });
+          }}
+        >
+          <label className="field">
+            <span>{s.colabProject}</span>
+            <input value={project ?? state.project ?? ''} placeholder="my-project-123456" spellCheck={false} onChange={(event) => setProject(event.target.value)} />
+          </label>
+          <p className="muted small">{s.colabProjectHint} <a href={`https://console.cloud.google.com/apis/library/colaboratory.googleapis.com${state.project === null ? '' : `?project=${encodeURIComponent(state.project)}`}`} target="_blank" rel="noreferrer noopener">{s.colabEnable}</a></p>
+          <div className="row-actions">
+            {state.ready && <ActionButton className="btn btn-quiet btn-sm" onAction={() => change('check')}>{s.colabTry}</ActionButton>}
+            <button type="submit" className="btn btn-sm" disabled={project === null || project.trim() === (state.project ?? '')}>{t.common.save}</button>
+          </div>
+        </form>
+      )}
+    >
+      {state.ready
+        ? <Segmented size="sm" label={s.colabStart} value={state.via} onChange={(via) => void change({ via }, s.colabWaySet)} options={(['both', 'official', 'playground'] as const).map((id) => ({ id, label: s.colabWayName[id] }))} />
+        : null}
+      <MoreButton open={open} onToggle={() => setOpen((value) => !value)} label={s.colabStart} />
     </Row>
   );
 }
@@ -362,6 +421,7 @@ export function CloudSettings() {
       </Group>
       <Group id="colab" title="Google Colab" hint={s.colabHint}>
         <ColabPlayground />
+        <ColabStart />
         <SessionsRow on={data.settings.colab_sessions !== false} title={t.running.colabSessions} note={s.colabSessionsHint} said={(on) => (on ? t.running.colabSessionsOn : t.running.colabSessionsOff)} set={(on) => api.setColabSessions(on)} />
       </Group>
       <Thunder />

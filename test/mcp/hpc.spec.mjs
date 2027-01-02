@@ -155,6 +155,19 @@ after(async () => {
   }
 });
 
+test('a run that left no results waits for nothing: its folder in the bucket is not held up by it', async () => {
+  const mine = join(base, 'held-data');
+  mkdirSync(join(mine, 'hpc'), { recursive: true });
+  const held = (id, more) => ({ id: `run_${id}`, kind: 'results', state: 'kept', held_at: `pi@lab:/work/${id}/results`, for_drive: 'MyDrive/10_RAW/era5', ...more });
+  // None, and the whole folder was read; none, as far as could be counted; some; not counted, as the node did not answer; and a copy that waits for Drive and has not been counted yet.
+  writeFileSync(join(mine, 'hpc', 'held.json'), JSON.stringify([held('none', { files: 0, bytes: 0, manifest: createHash('sha256').update('').digest('hex') }), held('unsure', { files: 0, bytes: 0 }), held('some', { files: 2, bytes: 9 }), held('unknown', {}), { ...held('copy', { files: 0, bytes: 0 }), kind: 'copy', state: 'waiting' }]));
+  const one = startHpc({ coreUrl: 'http://core', adminToken: () => 'x', dataDir: mine, setup, callCore, env, fetchImpl, tickMs: 3600_000, say: () => undefined, notifyUser: () => undefined });
+  try {
+    for (const path of ['10_RAW/era5', '10_RAW', '10_RAW/era5/2020']) assert.deepEqual(one.waitsIn(path).map((each) => each.id), ['run_unsure', 'run_some', 'run_unknown', 'run_copy'], path);
+    assert.deepEqual(one.whereHeld('10_RAW/era5').map((each) => each.id), ['run_unsure', 'run_some', 'run_unknown', 'run_copy']);
+  } finally { await one.stop(); }
+});
+
 test('what Slurm prints is read, and a job is completed to what its queue gives', () => {
   assert.equal(slurmHours('7-00:00:00'), 168);
   assert.equal(slurmTime(36.5), '1-12:30:00');

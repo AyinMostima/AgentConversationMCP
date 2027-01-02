@@ -136,6 +136,8 @@ export function startCleaner({ dir, facts, guarded = () => undefined, register, 
         ...(target.place_id === undefined ? {} : { place: target.place_id }), path: shown(target.key), files: target.size.files, size: size(target.size.bytes),
         decides: { auto: 'nobody: it goes by itself', owner: 'you: place clean with this plan', operator: 'the operator (place clean asks them)', nobody: 'nothing to decide yet: put right what holds it' }[target.verdict],
         ...(target.checks.some((check) => !check.ok) ? { holds: target.checks.filter((check) => !check.ok).map((check) => check.note) } : {}),
+        // What is on the list of what stays is no dead end: the user can let it go by name.
+        ...(target.checks.some((check) => check.way === true) ? { way: `ask the user in this conversation; with their yes: place config ${JSON.stringify({ unprotect: [shown(target.key)], user_said: 'their words' })}` } : {}),
         ...(target.size.hard?.files > 0 || target.size.links > 0 ? { links: target.checks.find((check) => check.n === 9)?.note } : {}),
         ...(target.keep.length > 0 ? { stays: target.keep } : {}),
         ...(target.result === undefined ? {} : { result: target.result }),

@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import { createCoreClient } from '../../src/mcp/mcp-server.mjs';
+import { startConfig } from '../../src/mcp/place-config.mjs';
 import { guard, rulesOf } from '../../src/mcp/place-guard.mjs';
 import { placeConsole } from '../../src/mcp/place-console.mjs';
 import { startLedger } from '../../src/mcp/place-ledger.mjs';
@@ -25,7 +26,7 @@ const put = (path, text = 'x', age = 0) => { mkdirSync(join(path, '..'), { recur
 const key = (path) => localKey(path).key;
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
-let service; let places; let patrol; let console_; let instance; let trace;
+let config; let service; let places; let patrol; let console_; let instance; let trace;
 /** What the hook of a client sees before a command runs. */
 const does = (session, command, more = {}) => guard({ client: 'claude', dataDir, input: { session_id: session, tool_name: 'Bash', tool_input: { command }, cwd: project, tool_use_id: 't', ...more }, env: {} });
 const busy = [];
@@ -61,7 +62,7 @@ describe('the register of working places', { concurrency: false }, () => {
     await service.admin('POST', '/api/v1/places/policy', { policy: { work_roots: [work], projects: [{ name: 'PaperX', path: project }], space: { 'C:': 0, 'F:': 0 }, read_too: [] } });
     const callCore = createCoreClient(service.coreUrl);
     places = startPlaces({
-      dataDir, callCore, coreUrl: service.coreUrl, adminToken: () => service.adminToken, tasks: false, trace: () => trace, temp: join(base, 'temp'),
+      config: () => config, dataDir, callCore, coreUrl: service.coreUrl, adminToken: () => service.adminToken, tasks: false, trace: () => trace, temp: join(base, 'temp'),
       processes: async () => busy, schtasks: async (args) => { scheduled.asked.push(args); const name = args[args.indexOf('/tn') + 1]; if (args[0] === '/query') return { ok: scheduled.there.has(name), text: '' }; return { ok: scheduled.there.delete(name), text: '' }; }, say: (line) => sent.push(line),
       cloud: () => ({ keep: async (what) => { cloudKept.push(what.source); return { location: `b2:bucket/80_BACKUP/${what.project}/${what.name}_${cloudKept.length}`, checked: 'sha1 of every file' }; }, same: async () => ({ same: new Map(), key: 'b2:x', fault: 'none there' }), plan: async (targets) => ({ plan_id: 'pln_c', targets: targets.map(() => ({ decides: 'nobody: it goes by itself' })) }), holds: (id) => id === 'pln_c', doc: () => ({ plan_id: 'pln_c', targets: [] }), clean: async () => ({ targets: [{ result: { state: 'removed' } }] }) }),
     });
@@ -653,6 +654,51 @@ describe('the register of working places', { concurrency: false }, () => {
     rmSync(extra);
     assert.equal((await places.operator.clean({ plan: twice.plan_id })).targets[0].result.state, 'removed');
     assert.deepEqual((await story(fourth.place)).slice(-2), [['cleaning', 'operator'], ['removed', 'operator']]);
+  });
+
+  it('old versions inside a finished folder go once the user said so to the session that asks, and nothing beside them', async () => {
+    config = startConfig({ dataDir, places });
+    const paper = join(project, 'report_v2');
+    const [first, second] = ['export_1', 'export_2'].map((name) => join(paper, name));
+    put(join(first, 'text.docx'), 'first', 48); put(join(second, 'text.docx'), 'second', 48); put(join(paper, 'export_3', 'text.docx'), 'third', 48);
+    put(join(project, 'archive', 'export_1', 'text.docx'), 'first', 48);
+    put(join(paper, 'README.md'), `The version before is ${first}`, 48); put(join(second, 'build.py'), `open(r"${first}\\text.docx")`, 48);
+    const before = (await places.core('policy', {})).policy;
+    await service.admin('POST', '/api/v1/places/policy', { policy: { ...before, imported: [{ path: paper, level: 'final', note: 'ProjA final_workdir' }] } });
+    try {
+      await places.readPolicy(); await places.writeRules(); await places.refreshRefs();
+      const copies = [{ from: '.', to: join(project, 'archive', 'export_1') }];
+      const held = (await place(ME, 'plan', { paths: [first], copies })).targets[0];
+      assert.ok(held.holds.includes('protected: ProjA final_workdir'), JSON.stringify(held));
+      assert.match(held.way, /"unprotect":\[".*export_1"\]/i);
+      assert.match(JSON.stringify(await does('conv-a', `rm -rf "${first.replaceAll('\\', '/')}"`)), /unprotect/);
+      await place(ME, 'config', { unprotect: [first, second], user_said: 'the two old exports may go' });
+      assert.doesNotMatch(JSON.stringify(await does('conv-a', `rm -rf "${first.replaceAll('\\', '/')}"`)), /unprotect/);
+      assert.match(JSON.stringify(await does('conv-a', `rm -rf "${join(paper, 'export_3').replaceAll('\\', '/')}"`)), /unprotect/);
+      const plan = await place(ME, 'plan', { paths: [first], copies });
+      assert.equal(plan.targets[0].holds, undefined, JSON.stringify(plan));
+      // Without a copy the files that are nowhere else are still asked about.
+      assert.match((await place(ME, 'plan', { paths: [second] })).targets[0].holds.join(), /only here/);
+      const done = await place(ME, 'clean', { plan: plan.plan_id });
+      assert.equal(done.targets[0].result.state, 'removed', JSON.stringify(done));
+      assert.deepEqual([existsSync(first), existsSync(second), existsSync(join(paper, 'export_3', 'text.docx'))], [false, true, true]);
+      // A single file goes the same way, and what stands beside it stays.
+      const old = put(join(paper, 'tracked.zip'), 'old', 48); put(join(paper, 'tracked.docx'), 'new', 48); put(join(project, 'archive', 'tracked.zip'), 'old', 48);
+      assert.ok((await place(ME, 'plan', { paths: [old] })).targets[0].holds.includes('protected: ProjA final_workdir'));
+      await place(ME, 'config', { unprotect: [old], user_said: 'the old file may go' });
+      const single = await place(ME, 'plan', { paths: [old], copies: [{ from: '.', to: join(project, 'archive', 'tracked.zip') }] });
+      assert.equal(single.targets[0].holds, undefined, JSON.stringify(single));
+      assert.equal((await place(ME, 'clean', { plan: single.plan_id })).targets[0].result.state, 'removed');
+      assert.deepEqual([existsSync(old), existsSync(join(paper, 'tracked.docx'))], [false, true]);
+      // Something new under the name that was let go is protected as before, in the hook as well.
+      const again = `rm -rf "${first.replaceAll('\\', '/')}"`;
+      put(join(first, 'text.docx'), 'made anew', 48);
+      assert.match(JSON.stringify(await does('conv-a', again)), /unprotect/);
+      assert.ok((await place(ME, 'plan', { paths: [first], copies })).targets[0].holds.includes('protected: ProjA final_workdir'));
+      // The console shows what is let go, and protects it again.
+      const shown_ = await console_.handle({ method: 'GET', path: '/connectors/places' });
+      assert.deepEqual(shown_.opened.map((each) => [each.path, each.said]), [[second, 'the two old exports may go']]);
+    } finally { config = undefined; await service.admin('POST', '/api/v1/places/policy', { policy: before }); await places.readPolicy(); await places.writeRules(); }
   });
 
   it('a list made before a project was added says nothing about what that project reads', async () => {

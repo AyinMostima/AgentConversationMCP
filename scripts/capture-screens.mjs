@@ -159,29 +159,29 @@ await shot('places-decide-light', 'light', desktop, async (page) => {
   await page.locator('.place-projects .place-row').first().waitFor();
   await page.locator('.place-projects .place-row').first().getByRole('button').click();
   await page.locator('.place-log li').first().waitFor();
-  await page.getByRole('checkbox', { name: /Choose D:/ }).first().check();
+  await page.getByRole('checkbox', { name: /Select D:/ }).first().check();
   // What can be done stands in the bar only once something is chosen, with how much it is.
-  await page.getByRole('toolbar', { name: 'Waiting for you' }).getByRole('button', { name: /^Remove 1 · / }).click();
+  await page.getByRole('toolbar', { name: 'Pending approval' }).getByRole('button', { name: /^Remove 1 · / }).click();
   await page.getByRole('heading', { name: 'Remove this folder?' }).waitFor();
   await page.getByRole('slider', { name: 'Slide to remove' }).waitFor();
 });
 await shot('places-rules-light', 'light', desktop, async (page) => {
   await inPlaces(page);
   await page.getByRole('button', { name: /^Rules/ }).click();
-  await page.getByRole('combobox', { name: 'Clutter in a project root' }).selectOption('warn');
+  await page.getByRole('combobox', { name: 'Project-root clutter' }).selectOption('warn');
   await page.getByText('Saved').first().waitFor();
-  await page.getByRole('switch', { name: 'Rules in force' }).click();
+  await page.getByRole('switch', { name: 'Rules active' }).click();
   await page.locator('.place-off').waitFor();
-  await page.getByRole('switch', { name: 'Rules in force' }).click();
+  await page.getByRole('switch', { name: 'Rules active' }).click();
   await page.locator('.place-off').waitFor({ state: 'detached' });
 });
-// Who writes where: its four views, and the settings of the page.
+// Write activity: its four views, and the settings of the page.
 await shot('places-who-light', 'light', desktop, async (page) => {
   await inPlaces(page);
   // The lines of the other lists look alike, and may be there first.
   await page.locator('.who-line:not(.old-line, .todo-line) .more-btn').first().click();
   await page.locator('.who-folders li').first().waitFor();
-  for (const name of [/^Running now/, /^Jobs/, /^Scheduled/, /^Who/]) { const tab = page.locator('.who-tabs').getByRole('tab', { name }); if (await tab.count() > 0) { await tab.first().click(); await page.waitForTimeout(250); } }
+  for (const name of [/^Running/, /^Cloud jobs/, /^Scheduled/, /^Sessions/]) { const tab = page.locator('.who-tabs').getByRole('tab', { name }); if (await tab.count() > 0) { await tab.first().click(); await page.waitForTimeout(250); } }
 });
 await shot('places-settings-light', 'light', { width: 1440, height: 1800 }, async (page) => {
   await inPlaces(page);
@@ -194,11 +194,11 @@ await shot('places-settings-kept-light', 'light', { width: 1440, height: 1100 },
   await page.getByRole('button', { name: /^Settings/ }).last().click();
   await page.getByRole('tab', { name: 'Protection' }).click();
   await page.getByText('Keep list: 64 paths').click();
-  await page.getByText(/^50 of 64 shown/).waitFor();
-  await page.getByRole('searchbox', { name: 'Find a path' }).fill('moved_away');
+  await page.getByText(/^Showing 50 of 64/).waitFor();
+  await page.getByRole('searchbox', { name: 'Search paths' }).fill('moved_away');
   await page.waitForFunction(() => document.querySelectorAll('.set-kept li').length === 2);
   await page.screenshot({ path: join(outDir, 'places-settings-kept-found.png') });
-  await page.getByRole('button', { name: /^Lift .*part_01$/ }).click();
+  await page.getByRole('button', { name: /^Release .*part_01$/ }).click();
   await page.getByText('Keep list: 63 paths').waitFor();
   await page.waitForFunction(() => document.querySelectorAll('.set-kept li').length === 1);
   await page.locator('.set-tabs').getByRole('tab').last().click();
@@ -209,20 +209,20 @@ await shot('places-settings-kept-light', 'light', { width: 1440, height: 1100 },
   await page.getByText('Keep list: 64 paths').waitFor();
 });
 // Old conversations: another age answers at once, one that is kept is left out, and an order runs to its end.
-const toOld = async (page) => { await inPlaces(page); const card = page.getByRole('region', { name: 'Old conversations and caches' }); await card.locator('.old-section').first().waitFor({ timeout: 8000 }); await card.scrollIntoViewIfNeeded(); return card; };
+const toOld = async (page) => { await inPlaces(page); const card = page.getByRole('region', { name: 'Old conversations & caches' }); await card.locator('.old-section').first().waitFor({ timeout: 8000 }); await card.scrollIntoViewIfNeeded(); return card; };
 await shot('places-old-light', 'light', { width: 1440, height: 1500 }, async (page) => {
   const card = await toOld(page);
-  await card.getByRole('button', { name: /^More about .*/ }).nth(1).click();
-  // One track for "old after": it says at once what a stop would give, and saves when it is let go.
-  const after = card.getByRole('slider', { name: 'Old after' });
+  await card.getByRole('button', { name: /^Details for .*/ }).nth(1).click();
+  // One track for retention age: updates eligible counts live and saves on release.
+  const after = card.getByRole('slider', { name: 'Retention age' });
   await after.focus();
   await page.keyboard.press('ArrowRight');
   await card.locator('.old-slide-head strong', { hasText: '60 days' }).waitFor();
-  await card.getByText('unused for 60 days').first().waitFor();
+  await card.getByText('inactive > 60 days').first().waitFor();
   await card.locator('.old-item').first().getByRole('button', { name: 'Keep' }).click();
   await card.locator('.old-item.is-kept').first().waitFor();
 });
-await shot('places-old-narrow-dark', 'dark', { width: 420, height: 1500 }, async (page) => { const card = await toOld(page); await card.getByRole('button', { name: /^More about .*/ }).nth(1).click(); await card.locator('.old-item').first().waitFor(); });
+await shot('places-old-narrow-dark', 'dark', { width: 420, height: 1500 }, async (page) => { const card = await toOld(page); await card.getByRole('button', { name: /^Details for .*/ }).nth(1).click(); await card.locator('.old-item').first().waitFor(); });
 await shot('places-old-clear-light', 'light', desktop, async (page) => {
   const card = await toOld(page);
   await card.locator('.place-row').filter({ hasText: 'Program caches' }).getByRole('button', { name: 'Remove', exact: true }).click();
@@ -242,9 +242,9 @@ await shot('places-old-clear-light', 'light', desktop, async (page) => {
   await page.mouse.down();
   await page.mouse.move(track.x + track.width + 20, from.y + from.height / 2, { steps: 10 });
   await page.mouse.up();
-  await page.getByText(/^2 cleared/).first().waitFor({ timeout: 15_000 });
+  await page.getByText(/^Cleared 2/).first().waitFor({ timeout: 15_000 });
 });
-// ---- folders page: what is looked at, requests, work in the background, following --------------
+// ---- folders page: tracked scope, requests, background work, tracking --------------------------
 const zh = [1, undefined, 'zh-CN'];
 const inPlacesZh = async (page) => { await page.getByRole('button', { name: '目录与清理', exact: true }).click(); await page.locator('.place-row').first().waitFor({ timeout: 40_000 }); };
 const cardOf = async (page, name) => { const card = page.getByRole('region', { name, exact: true }); await card.waitFor({ timeout: 40_000 }); await card.evaluate((node) => node.scrollIntoView({ block: 'start' })); await page.waitForTimeout(150); return card; };
@@ -253,11 +253,11 @@ const aligned = async (rows, what, part) => {
   const boxes = await rows.evaluateAll((list, inner) => list.map((row) => { const of = inner === null ? row : row.querySelector(inner); const box = of?.getBoundingClientRect(); return box === undefined ? null : { h: Math.round(row.getBoundingClientRect().height), r: Math.round(box.right) }; }).filter(Boolean), part ?? null);
   if (boxes.length > 1 && (new Set(boxes.map((one) => one.r)).size > 1 || (part === undefined && new Set(boxes.map((one) => one.h)).size > 1))) throw new Error(`${what} do not line up: ${JSON.stringify(boxes)}`);
 };
-// What is looked at: the drives as slim bars, the folders taken in with how they may be used; a row opens to its largest parts.
+// Tracked scope: drives as slim bars, tracked folders with access mode; a row opens to its largest parts.
 const scope = async (page) => {
-  const card = await cardOf(page, '范围');
+  const card = await cardOf(page, '统计范围');
   await card.locator('.scope-drives li').first().waitFor();
-  await card.getByText('只清点这里列出的文件夹').waitFor();
+  await card.getByText('仅扫描并统计下方列出的目录').waitFor();
   const row = card.locator('.place-row', { hasText: 'D:\\work' }).first();
   await row.locator('.more-btn').click();
   await row.locator('.place-parts li').first().waitFor();
@@ -280,21 +280,21 @@ await shot('places-scope-light', 'light', { width: 1440, height: 1000 }, async (
 }, ...zh);
 await shot('places-scope-dark', 'dark', { width: 1440, height: 1000 }, async (page) => { await inPlacesZh(page); await scope(page); }, ...zh);
 await shot('places-scope-narrow', 'light', { width: 420, height: 1000 }, async (page) => { await inPlacesZh(page); await scope(page); }, ...zh);
-// Walking to a folder: from the folder that is taken in down to one in it, which is then taken in as read only, and taken out again.
+// Walking to a folder: from the tracked folder down to a child, added as read only, then removed again.
 await shot('places-browse-light', 'light', desktop, async (page) => {
   await inPlacesZh(page);
-  const card = await cardOf(page, '范围');
+  const card = await cardOf(page, '统计范围');
   const row = card.locator('.place-row', { hasText: 'demo-project' }).first();
   await row.locator('.more-btn').click();
-  await row.getByRole('button', { name: '查看子文件夹' }).click();
-  const panel = page.getByRole('dialog', { name: '选择文件夹' });
+  await row.getByRole('button', { name: '浏览子目录' }).click();
+  const panel = page.getByRole('dialog', { name: '选择目录' });
   await panel.locator('.browse-row').first().waitFor();
-  await panel.getByText(/^已在范围内/).waitFor();
+  await panel.getByText(/^已纳入/).waitFor();
   await panel.locator('.browse-row').first().click();
   await panel.getByRole('tab', { name: '只读' }).click();
   await panel.getByRole('button', { name: '加入范围' }).waitFor();
   if (await panel.locator('.browse-way button').count() < 4) throw new Error('the way to the folder is not shown step by step');
-  await panel.locator('.browse-here small', { hasText: /盘点|B$/ }).waitFor({ timeout: 20_000 });
+  await panel.locator('.browse-here small', { hasText: /扫描|B$/ }).waitFor({ timeout: 20_000 });
   await page.waitForTimeout(450);
   await page.screenshot({ path: join(outDir, 'places-browse-folder.png') });
   await panel.getByRole('button', { name: '加入范围' }).click();
@@ -305,25 +305,25 @@ await shot('places-browse-light', 'light', desktop, async (page) => {
   await added.getByRole('button', { name: '移出范围' }).click();
   await added.waitFor({ state: 'detached' });
   // From the computer down: the drives first.
-  await card.getByRole('button', { name: '添加文件夹' }).click();
+  await card.getByRole('button', { name: '添加目录' }).click();
   await panel.locator('.browse-row').first().waitFor();
   await panel.getByText('此电脑').waitFor();
 }, ...zh);
-// Requests to change settings: who, what in plain words, why; a no with a reason, a yes, and the record with a way back.
+// Settings requests: actor, setting label, reason; reject with reason, approve, and undo from log.
 const requests = async (page) => {
   const card = await cardOf(page, '设置申请');
   await card.locator('.req').nth(1).waitFor();
-  await card.getByText('工作目录的期限').waitFor();
-  await card.getByText('调度也可以决定').waitFor();
-  await card.getByText('只有你能决定').waitFor();
+  await card.getByText('工作目录保留期').waitFor();
+  await card.getByText('调度与操作员均可审批').waitFor();
+  await card.getByText('仅操作员可审批').waitFor();
   return card;
 };
 await shot('places-requests-light', 'light', desktop, async (page) => { await inPlacesZh(page); await requests(page); }, ...zh);
 await shot('places-requests-dark', 'dark', desktop, async (page) => { await inPlacesZh(page); await requests(page); }, ...zh);
 await shot('places-requests-narrow', 'light', { width: 420, height: 860 }, async (page) => { await inPlacesZh(page); await requests(page); }, ...zh);
-// Waiting for you: in groups that fold and are found folded again, chosen a group at a time, with a bar only once something is chosen.
+// Pending approval: collapsible project groups, group selection, toolbar actions on selection.
 const asking = async (page) => {
-  const card = await cardOf(page, '等你决定');
+  const card = await cardOf(page, '待审批');
   await card.locator('.ask-group').nth(1).waitFor();
   if (await card.getByRole('toolbar').getByRole('button').count() !== 0) throw new Error('the bar offers something before anything is chosen');
   await card.getByRole('checkbox', { name: '全选 report' }).check();
@@ -340,15 +340,15 @@ await shot('places-asking-light', 'light', { width: 1440, height: 1000 }, async 
   await card.locator('.ask-group.is-folded').waitFor();
   await page.reload();
   await inPlacesZh(page);
-  const again = await cardOf(page, '等你决定');
+  const again = await cardOf(page, '待审批');
   await again.locator('.ask-group.is-folded').waitFor();
   await again.getByRole('button', { name: '展开sensors' }).click();
   await again.locator('.ask-group.is-folded').waitFor({ state: 'detached' });
   await again.getByRole('checkbox', { name: '全选 report' }).check();
   // The whole card folds to its head line as well.
-  await again.getByRole('button', { name: '收起等你决定' }).click();
+  await again.getByRole('button', { name: '收起待审批' }).click();
   await again.locator('.place-bar').waitFor({ state: 'detached' });
-  await again.getByRole('button', { name: '展开等你决定' }).click();
+  await again.getByRole('button', { name: '展开待审批' }).click();
   await again.locator('.place-bar').waitFor();
 }, ...zh);
 await shot('places-asking-dark', 'dark', { width: 1440, height: 1000 }, async (page) => { await inPlacesZh(page); await asking(page); }, ...zh);
@@ -361,7 +361,7 @@ const longList = async (page, down) => {
     await route.fulfill({ response, json });
   });
   await inPlacesZh(page);
-  const card = await cardOf(page, '等你决定');
+  const card = await cardOf(page, '待审批');
   const area = card.locator('.scroll-area');
   await page.waitForTimeout(500);
   const size = () => area.evaluate((box) => ({ high: box.clientHeight, all: box.scrollHeight, slider: box.offsetWidth - box.clientWidth, edge: box.className }));
@@ -395,7 +395,7 @@ const underWay = async (page) => {
   await page.route('**/connectors/places/clearing', (route) => route.fulfill({ json: { ok: true, result: { clearing: kept } } }));
   await page.reload();
   await inPlacesZh(page);
-  const card = await cardOf(page, '等你决定');
+  const card = await cardOf(page, '待审批');
   await card.getByText('正在清除 1 / 3').waitFor();
   await card.locator('.place-doing.is-current').waitFor();
   await card.locator('.place-doing.is-removed').waitFor();
@@ -405,10 +405,10 @@ const underWay = async (page) => {
 };
 await shot('places-clearing-look-light', 'light', { width: 1440, height: 1000 }, async (page) => { await underWay(page); }, ...zh);
 await shot('places-clearing-look-narrow-dark', 'dark', { width: 420, height: 1000 }, async (page) => { await underWay(page); }, ...zh);
-// Who writes where: a folder opens to a closer look, and can be followed; what is followed stands in a strip of its own.
+// Write activity: a folder opens to inspect details and can be tracked; tracked items show in a dedicated strip.
 await shot('places-follow-light', 'light', { width: 1440, height: 1000 }, async (page) => {
   await inPlacesZh(page);
-  const card = await cardOf(page, '谁在写哪里');
+  const card = await cardOf(page, '写入记录');
   const who = card.locator('.place-row', { has: page.locator('.who-line') }).filter({ hasText: /\d+ 个目录/ }).first();
   await who.locator('.who-line .more-btn').click();
   const folder = who.locator('.who-folder-row').first();
@@ -417,15 +417,15 @@ await shot('places-follow-light', 'light', { width: 1440, height: 1000 }, async 
   await folder.locator('.more-btn').click();
   await folder.locator('.look').waitFor({ timeout: 15_000 });
   await folder.getByRole('switch', { name: '持续跟踪' }).click();
-  await page.getByText('已开始跟踪').first().waitFor();
-  await card.getByRole('button', { name: /^正在跟踪 1 个文件夹/ }).click();
+  await page.getByText('已开启跟踪').first().waitFor();
+  await card.getByRole('button', { name: /^正在跟踪 1 个目录/ }).click();
   await card.locator('.following-rows li').first().waitFor();
   await folder.getByRole('switch', { name: '持续跟踪', checked: true }).waitFor();
 }, ...zh);
 await shot('places-follow-narrow-dark', 'dark', { width: 420, height: 1000 }, async (page) => {
   await inPlacesZh(page);
-  const card = await cardOf(page, '谁在写哪里');
-  await card.getByRole('button', { name: /^正在跟踪 1 个文件夹/ }).click();
+  const card = await cardOf(page, '写入记录');
+  await card.getByRole('button', { name: /^正在跟踪 1 个目录/ }).click();
   await card.locator('.following-rows li').first().waitFor();
   await card.locator('.following-rows li').first().getByRole('button', { name: '停止' }).click();
   await card.locator('.following').waitFor({ state: 'detached' });
@@ -460,7 +460,7 @@ await shot('places-settings-sliders-light', 'light', { width: 1440, height: 1500
   await page.screenshot({ path: join(outDir, 'places-settings-cloud-list.png') });
   await part.getByRole('button', { name: '取消' }).click();
   if (await part.getByRole('textbox', { name: '云端目录清单' }).inputValue() !== '') throw new Error('what was not saved stays in the field');
-  await part.getByRole('tab', { name: '界限' }).click();
+  await part.getByRole('tab', { name: '阈值' }).click();
   await part.getByRole('slider').first().waitFor();
   await part.evaluate((node) => node.scrollIntoView({ block: 'center' }));
   // The list that cannot be read is refused by the service, which the browser notes.
@@ -475,34 +475,34 @@ await shot('places-settings-sliders-narrow', 'light', { width: 420, height: 1000
 await shot('places-requests-decide-light', 'light', { width: 1440, height: 1200 }, async (page) => {
   await inPlacesZh(page);
   const card = await requests(page);
-  const first = card.locator('.req', { hasText: '只有你能决定' });
-  await first.getByRole('button', { name: '拒绝' }).click();
-  await first.getByRole('textbox', { name: '拒绝的理由（可不填）' }).fill('根目录保持干净');
-  await first.getByRole('button', { name: '拒绝' }).click();
-  await page.getByText('已拒绝').first().waitFor();
+  const first = card.locator('.req', { hasText: '仅操作员可审批' });
+  await first.getByRole('button', { name: '驳回' }).click();
+  await first.getByRole('textbox', { name: '驳回理由（可选）' }).fill('根目录保持干净');
+  await first.getByRole('button', { name: '驳回' }).click();
+  await page.getByText('已驳回').first().waitFor();
   await card.locator('.req').nth(1).waitFor({ state: 'detached' });
-  await card.locator('.req').getByRole('button', { name: '同意' }).click();
-  await page.getByText('已同意，设置已修改').first().waitFor();
+  await card.locator('.req').getByRole('button', { name: '批准' }).click();
+  await page.getByText('已批准并生效').first().waitFor();
   await card.waitFor({ state: 'detached' });
   await page.getByRole('button', { name: /^设置/ }).last().click();
   const part = page.locator('.place-settings');
   await part.getByRole('textbox', { name: '工作目录' }).waitFor();
   if (await part.getByRole('textbox', { name: '工作目录' }).inputValue() !== '30') throw new Error('what was agreed to is not in the settings');
-  await part.getByRole('tab', { name: '改动' }).click();
+  await part.getByRole('tab', { name: '变更' }).click();
   await part.locator('.set-log li').first().waitFor();
-  await part.getByText('可以直接改设置的窗口').waitFor();
+  await part.getByText('可直接修改设置的窗口').waitFor();
   await part.locator('.set-log li').getByRole('button', { name: '撤回' }).first().click();
   await page.getByText('已撤回').first().waitFor();
-  await part.getByRole('tab', { name: '期限' }).click();
+  await part.getByRole('tab', { name: '保留期' }).click();
   if (await part.getByRole('textbox', { name: '工作目录' }).inputValue() !== '14') throw new Error('what was taken back still stands');
-  await part.getByRole('tab', { name: '改动' }).click();
+  await part.getByRole('tab', { name: '变更' }).click();
   await part.locator('.set-log li').first().waitFor();
   await part.evaluate((node) => node.scrollIntoView({ block: 'center' }));
 }, ...zh);
 // A removal in the background: the question closes at once, the page stays free, and what came of it is said.
 await shot('places-clearing-light', 'light', { width: 1440, height: 1000 }, async (page) => {
   await inPlacesZh(page);
-  const card = await cardOf(page, '等你决定');
+  const card = await cardOf(page, '待审批');
   const before = await card.locator('.place-row').count();
   await card.getByRole('checkbox', { name: '全选 report' }).check();
   await card.getByRole('toolbar').getByRole('button', { name: /^清除 2 个/ }).click();
@@ -517,15 +517,15 @@ await shot('places-clearing-light', 'light', { width: 1440, height: 1000 }, asyn
   await ask.waitFor({ state: 'detached', timeout: 4000 });
   const took = Date.now() - at;
   // Another card answers while it runs.
-  await page.getByRole('region', { name: '范围', exact: true }).getByRole('button', { name: '收起范围' }).click();
-  await page.getByRole('region', { name: '范围', exact: true }).getByRole('button', { name: '展开范围' }).click();
-  await page.getByText(/已清除 \d 个|个没有清除/).first().waitFor({ timeout: 60_000 });
+  await page.getByRole('region', { name: '统计范围', exact: true }).getByRole('button', { name: '收起统计范围' }).click();
+  await page.getByRole('region', { name: '统计范围', exact: true }).getByRole('button', { name: '展开统计范围' }).click();
+  await page.getByText(/已清除 \d 个|保留 \d 个/).first().waitFor({ timeout: 60_000 });
   await page.waitForTimeout(2500);
-  const left = await page.getByRole('region', { name: '等你决定', exact: true }).locator('.place-row').count();
+  const left = await page.getByRole('region', { name: '待审批', exact: true }).locator('.place-row').count();
   const stayed = await page.locator('.place-stayed').count();
   if (left + 0 > before || (left === before && stayed === 0)) throw new Error(`nothing came of the removal: ${before} -> ${left}, ${stayed} said why`);
   console.log(`  the question closed after ${took} ms; ${before} -> ${left} rows, ${stayed} stayed with a reason`);
-  await cardOf(page, '等你决定').catch(() => undefined);
+  await cardOf(page, '待审批').catch(() => undefined);
 }, ...zh);
 // Old conversations: a group that is cleared by itself is known without opening it; the logs stand beside the caches.
 const oldAuto = async (page) => {
@@ -539,7 +539,7 @@ const oldAuto = async (page) => {
   await card.locator('.place-row', { hasText: '程序日志' }).waitFor();
   await row.locator('.more-btn').click();
   await row.getByRole('tab', { name: '自动', selected: true }).waitFor();
-  await row.getByText('每天自动清一次，删了找不回来。').waitFor();
+  await row.getByText('每日自动清理一次，删除后无法恢复。').waitFor();
   await row.locator('.old-item').first().waitFor();
   await row.evaluate((node) => node.scrollIntoView({ block: 'center' }));
   await page.waitForTimeout(400);
@@ -547,20 +547,20 @@ const oldAuto = async (page) => {
 };
 await shot('places-old-auto-light', 'light', { width: 1440, height: 1300 }, async (page) => {
   const card = await oldAuto(page);
-  // The operator's own conversations: automatic is asked about once, and nothing changes when it is not meant.
-  const talks = card.locator('.old-section', { hasText: '你自己的对话' }).locator('.place-row').first();
+  // Personal conversations: automatic cleanup prompts once, and cancelling leaves authority unchanged.
+  const talks = card.locator('.old-section', { hasText: '个人对话' }).locator('.place-row').first();
   await talks.locator('.more-btn').click();
   await talks.getByRole('tab', { name: '自动' }).click();
-  const ask = page.getByRole('dialog', { name: '自动清除你自己的对话？' });
+  const ask = page.getByRole('dialog', { name: '对个人对话启用自动清理？' });
   await ask.waitFor();
   await page.screenshot({ path: join(outDir, 'places-old-auto-ask.png') });
   await ask.getByRole('button', { name: '取消' }).click();
   await ask.waitFor({ state: 'detached' });
-  await talks.getByRole('tab', { name: '我', selected: true }).waitFor();
-  // The logs: what is in them, said once, and day by day below.
+  await talks.getByRole('tab', { name: '操作员', selected: true }).waitFor();
+  // The logs: grouped daily archive summary and rows below.
   const logs = card.locator('.place-row', { hasText: '程序日志' });
   await logs.locator('.more-btn').click();
-  await logs.getByText('Claude、Codex、Grok、Antigravity、Cockpit、npm 的日志和崩溃转储，按天归并。').waitFor();
+  await logs.getByText('按天归并 Claude、Codex、Grok、Antigravity、Cockpit 与 npm 的日志和崩溃转储。').waitFor();
   await logs.locator('.old-item').first().waitFor();
   await logs.evaluate((node) => node.scrollIntoView({ block: 'center' }));
   await page.waitForTimeout(700);
@@ -615,103 +615,103 @@ const inPrograms = async (page) => {
 };
 const programs = async (page) => {
   const card = await inPrograms(page);
-  // Only what needs a look stands open: nothing that works or helps.
+  // Only flagged entries expand by default; normal and helper items stay folded.
   const shown = await card.locator('.place-rows:not(.prog-fine) .prog-state').allInnerTexts();
-  if (shown.length === 0 || shown.some((text) => !/占用过高|滞留|长时间没动/.test(text))) throw new Error(`the list shows more than what needs a look: ${shown.join(' | ')}`);
+  if (shown.length === 0 || shown.some((text) => !/占用过高|已滞留|长时间闲置/.test(text))) throw new Error(`the list shows more than what needs a look: ${shown.join(' | ')}`);
   if (await card.locator('.prog-fine').count() !== 0) throw new Error('the rest is open before it was asked for');
   await aligned(card.locator('.place-rows:not(.prog-fine) .prog-line'), 'the programs');
   await aligned(card.locator('.place-rows:not(.prog-fine) .prog-line'), 'what the programs take', '.place-size');
   await card.getByRole('checkbox', { name: /^全选 \d+ 个$/ }).check();
-  await card.getByRole('toolbar').getByRole('button', { name: /^关闭 \d+ 个$/ }).waitFor();
+  await card.getByRole('toolbar').getByRole('button', { name: /^终止 \d+ 个$/ }).waitFor();
   await card.getByRole('toolbar').getByRole('button', { name: '降低优先级' }).waitFor();
-  await card.getByRole('toolbar').getByRole('button', { name: '保留不管' }).waitFor();
+  await card.getByRole('toolbar').getByRole('button', { name: '豁免监控' }).waitFor();
   await card.locator('.prog-line.has-check').first().locator('.more-btn').click();
-  await card.getByText('这类任务更适合放到云端跑，本机可以腾出来。').waitFor();
+  await card.getByText('建议迁移至云端运行，释放本机算力。').waitFor();
   return card;
 };
 await shot('running-programs-light', 'light', { width: 1440, height: 1000 }, async (page) => { await programs(page); }, ...zh);
 await shot('running-programs-dark', 'dark', { width: 1440, height: 1000 }, async (page) => {
   const card = await programs(page);
-  await card.getByRole('button', { name: /^其余 \d+ 个$/ }).click();
+  await card.getByRole('button', { name: /^其余 \d+ 个正常程序$/ }).click();
   await card.locator('.prog-fine .prog-line').first().waitFor();
-  await card.getByRole('button', { name: '请它关闭' }).first().waitFor();
+  await card.getByRole('button', { name: '请求关闭' }).first().waitFor();
 }, ...zh);
 await shot('running-programs-narrow', 'light', { width: 420, height: 1000 }, async (page) => { await programs(page); }, ...zh);
-// The panel open: from when the computer counts as full, and in one quiet line what AGORA takes itself.
+// Threshold panel open: high-load thresholds and compact AGORA self-overhead readout.
 const panel = async (page) => {
   const card = await inPrograms(page);
   const own = card.locator('.prog-own').first();
   await own.waitFor();
   if (!/^AGORA 自身 \d+\.\d% · [\d.]+ (MB|GB)/.test(await own.innerText())) throw new Error(`what AGORA takes itself reads: ${await own.innerText()}`);
   if (await card.locator('.prog-own').count() !== 1) throw new Error('more than one line about AGORA itself');
-  await card.getByRole('button', { name: '界限与自动处理' }).click();
-  await card.getByRole('slider', { name: '电脑算满：处理器超过' }).waitFor();
-  await card.getByRole('slider', { name: '电脑算满：空闲内存低于' }).waitFor();
+  await card.getByRole('button', { name: '阈值与自动策略' }).click();
+  await card.getByRole('slider', { name: '高负载 CPU 阈值' }).waitFor();
+  await card.getByRole('slider', { name: '高负载空闲内存下限' }).waitFor();
   for (const side of ['odd', 'even']) await aligned(card.locator(`.prog-limits .set-figure:nth-child(${side})`), `the limits (${side})`, 'output');
   return card;
 };
 await shot('running-programs-panel-light', 'light', { width: 1440, height: 1000 }, async (page) => {
   const card = await panel(page);
   // Saved when the thumb is let go, and put back.
-  const full = card.getByRole('slider', { name: '电脑算满：处理器超过' });
+  const full = card.getByRole('slider', { name: '高负载 CPU 阈值' });
   await full.focus();
   await page.keyboard.press('ArrowRight');
   await page.getByText('已保存').first().waitFor();
   await card.locator('.prog-limits output', { hasText: '90%' }).waitFor();
   await page.keyboard.press('ArrowLeft');
-  await card.locator('.prog-limits .set-figure', { hasText: '处理器超过' }).filter({ hasText: '85%' }).waitFor();
-  // What the sessions' programs may take together on a busy computer, kept as it is set.
-  const share = card.getByRole('slider', { name: '电脑忙时会话最多用' });
-  const figure = card.locator('.prog-limits .set-figure', { hasText: '电脑忙时会话最多用' });
+  await card.locator('.prog-limits .set-figure', { hasText: '高负载 CPU 阈值' }).filter({ hasText: '85%' }).waitFor();
+  // Session CPU cap under load persists across refreshes.
+  const share = card.getByRole('slider', { name: '高负载时会话 CPU 上限' });
+  const figure = card.locator('.prog-limits .set-figure', { hasText: '高负载时会话 CPU 上限' });
   await share.focus();
   await page.keyboard.press('ArrowLeft');
   await figure.filter({ hasText: '80%' }).waitFor();
   await page.keyboard.press('ArrowRight');
   await figure.filter({ hasText: '85%' }).waitFor();
-  // Two moves right after each other: the second is the one that holds, here and after the page was read again.
+  // Two moves right after each other: the second holds across reloads.
   await page.waitForTimeout(2600);
   if (!/85%/.test(await figure.innerText())) throw new Error(`the second move was lost: ${await figure.innerText()}`);
   await page.waitForTimeout(2600);
 }, ...zh);
 await shot('running-programs-panel-dark', 'dark', { width: 1440, height: 1000 }, async (page) => { await panel(page); }, ...zh);
 await shot('running-programs-panel-narrow', 'light', { width: 420, height: 1000 }, async (page) => { await panel(page); }, ...zh);
-// The limits behind "...": saved when a slider is let go; one program given a lower priority, one left alone, one closed after one question.
+// Thresholds panel and program actions: lower priority, exempt, terminate with confirmation.
 await shot('running-programs-act-light', 'light', { width: 1440, height: 1100 }, async (page) => {
   const card = await inPrograms(page);
-  await card.getByRole('button', { name: '界限与自动处理' }).click();
-  const slider = card.getByRole('slider', { name: '处理器超过', exact: true });
+  await card.getByRole('button', { name: '阈值与自动策略' }).click();
+  const slider = card.getByRole('slider', { name: 'CPU 占用阈值', exact: true });
   await slider.focus();
   await page.keyboard.press('ArrowRight');
   await page.getByText('已保存').first().waitFor();
   await card.locator('.prog-limits output', { hasText: '45%' }).waitFor();
   await page.keyboard.press('ArrowLeft');
   await card.locator('.prog-limits output', { hasText: '40%' }).first().waitFor();
-  await card.getByText('只会自动关闭对话已结束、没有人在用、而且几小时没动的程序。').waitFor();
+  await card.getByText('自动终止仅作用于所属会话已结束、无外部连接且长时间闲置的脚本进程。').waitFor();
   await page.screenshot({ path: join(outDir, 'running-programs-limits.png') });
-  await card.getByRole('button', { name: '界限与自动处理' }).click();
+  await card.getByRole('button', { name: '阈值与自动策略' }).click();
   const rows = card.locator('.place-rows:not(.prog-fine) > .place-row');
   const before = await rows.count();
   const name = await rows.first().locator('.place-name b').innerText();
-  // Left alone: it goes to the rest and is not spoken of again.
+  // Exempt: moves to the normal list and stops flagging.
   await rows.first().getByRole('checkbox').check();
-  await card.getByRole('toolbar').getByRole('button', { name: '保留不管' }).click();
-  await page.getByText('1 个以后不再提醒').first().waitFor();
+  await card.getByRole('toolbar').getByRole('button', { name: '豁免监控' }).click();
+  await page.getByText('已豁免 1 个程序').first().waitFor();
   await rows.filter({ hasText: name }).waitFor({ state: 'detached', timeout: 20_000 });
   if (before > 1) {
-    // A lower priority, then closed after one question: both go on in the background and say what came of it.
+    // Lower priority, then terminate after confirmation: both run in the background and report results.
     await rows.first().getByRole('checkbox').check();
     await card.getByRole('toolbar').getByRole('button', { name: '降低优先级' }).click();
-    await page.getByText(/已降低优先级|还在|没有变化/).first().waitFor({ timeout: 30_000 });
+    await page.getByText(/已降优先级|仍在运行|无状态变更/).first().waitFor({ timeout: 30_000 });
     await page.waitForTimeout(1500);
     await rows.first().getByRole('checkbox').check();
-    await card.getByRole('toolbar').getByRole('button', { name: '关闭 1 个' }).click();
-    await page.getByRole('dialog', { name: '关闭这个程序？' }).locator('.form-actions').getByRole('button', { name: '关闭', exact: true }).click();
-    await page.getByRole('dialog', { name: '关闭这个程序？' }).waitFor({ state: 'detached' });
-    await page.getByText(/已关闭 1 个|个还在/).first().waitFor({ timeout: 40_000 });
+    await card.getByRole('toolbar').getByRole('button', { name: '终止 1 个' }).click();
+    await page.getByRole('dialog', { name: '终止该程序？' }).locator('.form-actions').getByRole('button', { name: '终止', exact: true }).click();
+    await page.getByRole('dialog', { name: '终止该程序？' }).waitFor({ state: 'detached' });
+    await page.getByText(/已终止 1 个|仍在运行/).first().waitFor({ timeout: 40_000 });
   }
-  await card.getByRole('button', { name: /^其余 \d+ 个$/ }).click();
-  await card.getByRole('button', { name: '重新关注' }).first().click();
-  await page.getByText('已重新关注').first().waitFor();
+  await card.getByRole('button', { name: /^其余 \d+ 个正常程序$/ }).click();
+  await card.getByRole('button', { name: '恢复监控' }).first().click();
+  await page.getByText('已恢复监控').first().waitFor();
 }, ...zh);
 await shot('workspace-top-light', 'light', desktop, async (page) => page.evaluate(() => { document.querySelector('.timeline').scrollTop = 0; }));
 await shot('workspace-details-light', 'light', desktop, async (page) => {

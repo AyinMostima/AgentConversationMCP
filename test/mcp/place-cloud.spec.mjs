@@ -619,6 +619,62 @@ describe('working places in the cloud', { concurrency: false }, () => {
     assert.deepEqual(await cloud.round(), [], 'somebody answers for it now');
   });
 
+  it('what was only found by its growth is no finished work by that: public data can be let go in parts, the rest stays until somebody says what it is', async () => {
+    const at = (hour, more) => { state.usage = { at: `2027-01-01T1${hour}:00:00Z`, tree: [{ path: '10_RAW', bytes: 1900e9 }, { path: '10_RAW/era5', bytes: 1900e9, files: 7 }, ...more.map((path) => ({ path, bytes: 60e9 }))] }; };
+    const both = (path) => { put(join(store, path), path); put(join(drive, path), path); };
+    for (const path of ['10_RAW/sat/one/a.nc', '20_STAGED/grid/one/a.nc', '50_RESULTS/tables/one/a.nc', '10_RAW/old/one/a.nc', '10_RAW/mine/one/a.nc', '10_RAW/said/one/a.nc']) both(path);
+    const refused = (path) => cloud.removing(path, {}).then((found) => { found.over(); return undefined; }, (error) => error.code);
+    const key = (path) => `b2:lab/${path}`;
+    // Records from before, when all that grew was taken for finished work; one is somebody's, of one it was said.
+    const older = async (path, data = {}, more = {}) => places.register.add({ root: key(path), key: key(path), store: 'b2', kind: 'support', data: { found: 'upload', ...data }, ...more });
+    const [old, mine, tellsSo] = [await older('10_RAW/old'), await older('10_RAW/mine', {}, { owner }), await older('10_RAW/said', { said: 'support' })];
+    const waits = await older('10_RAW/waits', {}, { state: 'asking' });
+    const plain = await places.register.add({ root: key('10_RAW/plain'), key: key('10_RAW/plain'), store: 'b2', kind: 'support' });
+    await places.readPlaces();
+    assert.equal(await refused('10_RAW/old/one'), 'STAYS');
+    at(1, ['10_RAW/sat', '20_STAGED/grid', '50_RESULTS/tables']);
+    const found = await cloud.round();
+    await places.readPlaces();
+    const kinds = Object.fromEntries(await Promise.all(found.map(async (each) => [each.key.slice(7), (await get(each.place)).kind])));
+    assert.deepEqual(kinds, { '10_RAW/sat': 'work', '20_STAGED/grid': 'work', '50_RESULTS/tables': 'support' });
+    assert.deepEqual(await Promise.all([old, waits, mine, tellsSo, plain].map(async (each) => (await get(each.id)).kind)), ['work', 'work', 'support', 'support', 'support'], 'put right is only what nobody claimed or said anything of');
+    assert.equal((await get(waits.id)).state, 'asking');
+    // A part of it goes when Drive has the same; the whole of it is still asked about.
+    for (const path of ['10_RAW/sat/one', '20_STAGED/grid/one', '10_RAW/old/one']) assert.equal(await refused(path), undefined, path);
+    for (const path of ['50_RESULTS/tables/one', '10_RAW/mine/one', '10_RAW/said/one']) assert.equal(await refused(path), 'STAYS', path);
+    assert.equal(await refused('10_RAW/sat'), 'BY_PLACE');
+    // Whoever claims it says what it is, also when "finished work stays" was said of the guess; its removal as a whole stays the operator's.
+    assert.equal((await place(ME, 'close', { place: mine.id })).state, 'kept');
+    await fails(place(ME, 'claim', { place: mine.id, kind: 'final' }), 'INVALID_ARGUMENT');
+    const said = await place(ME, 'claim', { place: mine.id, kind: 'work' });
+    assert.deepEqual([said.kind, said.state, /operator confirms/.test(said.note)], ['work', 'open', true], JSON.stringify(said));
+    await places.readPlaces();
+    assert.equal(await refused('10_RAW/mine/one'), undefined);
+    const plan = await place(ME, 'close', { place: mine.id, copies: [{ from: '', to: 'drive:10_RAW/mine' }] });
+    assert.equal((await place(ME, 'clean', { plan: plan.plan_id })).targets[0].result.code, 'OPERATOR_DECIDES');
+    assert.ok(existsSync(join(store, '10_RAW/mine/one/a.nc')));
+    // Claimed without a word of what it is: the same. Nor does it go with a folder around it that its owner may clear.
+    const sat = found.find((each) => each.key.endsWith('/sat')).place;
+    await fails(place(ME, 'claim', { place: sat, kind: 'work', days: 366 }), 'INVALID_ARGUMENT');
+    assert.equal((await get(sat)).session_id, undefined, 'refused is refused: it is nobody\'s still');
+    await place(ME, 'claim', { place: sat });
+    const closed = await place(ME, 'close', { place: sat, copies: [{ from: '', to: 'drive:10_RAW/sat' }] });
+    assert.equal((await place(ME, 'clean', { plan: closed.plan_id })).targets[0].result.code, 'OPERATOR_DECIDES');
+    both('40_RUNS/around/in/a.nc');
+    const inner = await older('40_RUNS/around/in', { adopted: true, said: 'work' }, { owner, kind: 'work', state: 'closed' });
+    const around = await places.register.add({ root: key('40_RUNS/around'), key: key('40_RUNS/around'), store: 'b2', kind: 'work', state: 'closed', owner });
+    const held = await place(ME, 'plan', { place: around.id, copies: [{ from: '', to: 'drive:40_RUNS/around' }] });
+    assert.match(held.targets[0].holds.join(), new RegExp(`holds 1 place.*${inner.id}`), JSON.stringify(held));
+    // Said to stay while the bucket is read for the last time: it stays.
+    const going = await cloud.removing('10_RAW/old/one', { yes: true });
+    state.during = async () => { await place(ME, 'claim', { place: old.id, kind: 'support' }); };
+    await assert.rejects(going.same(), { code: 'STAYS' });
+    going.over();
+    // Said once; and what was registered with its kind is not changed this way.
+    assert.match((await place(ME, 'claim', { place: mine.id, kind: 'support' })).note, /stays work/);
+    assert.deepEqual([(await place(ME, 'claim', { place: plain.id, kind: 'work' })).kind, (await get(plain.id)).kind], ['support', 'support']);
+  });
+
   it('what only the operator may let go waits for them at the console, and goes on their word', async () => {
     const consoled = placeConsole({ places, dataDir });
     put(join(store, '40_RUNS/alone/only.nc'), 'nowhere else');

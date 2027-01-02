@@ -22,11 +22,11 @@ import { classesFrom } from './place-classes.mjs';
 import { PlaceError, startCleaner, writeWhole } from './place-clean.mjs';
 import { cachesIn, inventory, keptOf, kindOf, long, measure, realPlace, removeTree, sumOf } from './place-disk.mjs';
 import { committed, git } from './place-git.mjs';
-import { diskOf } from './place-guard.mjs';
+import { diskOf, stillOpen } from './place-guard.mjs';
 import { belowOf, inDriveRoot, isDriveRoot, localKey, locationKey, nameOf, parentOf, shown, within } from './place-paths.mjs';
 import { compiled, DEFAULT_POLICY, policyOf, SEALED_NAME } from './place-policy.mjs';
 import { TEMPORARY, cloudKey, keysIn } from './place-refs.mjs';
-import { areaOf, placesAt, protectedIn, protectionOf } from './place-rules.mjs';
+import { areaOf, openedAt, placesAt, protectedIn, protectionOf } from './place-rules.mjs';
 
 const DAY = 86_400_000;
 const GB = 1024 ** 3;
@@ -37,6 +37,8 @@ const REFS_FRESH_MS = 8 * 60_000;
 const MARK = 'PLACE.json';
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 const KINDS = ['final', 'support', 'work', 'worktree', 'backup', 'trial', 'cache', 'task', 'env'];
+/** What a folder in the cloud can be said to be that was found there. */
+const SAID = ['support', 'work', 'trial', 'cache'];
 const iso = (at = Date.now()) => new Date(at).toISOString();
 const short = (text, most = 200) => String(text ?? '').slice(0, most);
 const native = (path) => path.replaceAll('/', '\\');
@@ -95,6 +97,8 @@ export function startPlaces({
   old = () => undefined,
   // Changes of the settings by sessions (place-config.mjs) and the programs they started (programs.mjs).
   config = () => undefined, programs = () => undefined,
+  // Lists of what may go although the keep list names it (place-release.mjs).
+  releases = () => undefined,
   // When AGORA's own heavy work is done (pace.mjs).
   pace = noPace,
   // Writes to a window once about one thing: (owner, text, about).
@@ -118,8 +122,11 @@ export function startPlaces({
     if (!envelope.ok) throw new PlaceError(envelope.error?.code ?? 'FAILED', envelope.error?.message ?? 'the control service refused', answer.status, envelope.error?.details ?? {});
     return envelope.result;
   }
+  // Counted with each change to the register: what was read before says nothing after.
+  let edition = 0;
   const core = async (what, args) => {
-    const said = await admin(`/api/v1/places/${what}`, args);
+    const reads = ['list', 'get', 'relied_on', 'window'].includes(what) || (what === 'policy' && args?.policy === undefined);
+    const said = await admin(`/api/v1/places/${what}`, args).finally(() => { if (!reads) edition += 1; });
     // Written first and looked at then, as the removal does it the other way round: one of the two sees the other. Whoever asked takes the word back.
     if (what === 'vouch' && args.state === 'planned' && cloud?.()?.leaves?.(args.by_key)) throw new PlaceError('COPY_GOES', `the copy at ${args.by_key} is being removed itself just now`, 409);
     return said;
@@ -143,6 +150,7 @@ export function startPlaces({
     policyRead = true;
     const classes = readClasses(policy.cloud_classes);
     rules = { ...compiled(policy, { home, temp }), quiet_hours: policy.quiet_hours, ...(classes === undefined ? {} : { classes }) };
+    rules.opened = stillOpen(rules.opened);
     return policy;
   }
   async function readPlaces() {
@@ -167,6 +175,8 @@ export function startPlaces({
 
   /** What the operator set to stay at the console, in a folder or around it. */
   const marked = (key) => old()?.marked?.(key) ?? [];
+  /** Whether what protects there is a line of the keep list that was taken over, and nothing the operator or AGORA set. */
+  const listed = (key) => (policy.imported ?? []).some((each) => locationKey(each.path, { home }).key === key);
 
   // -- who asks ---------------------------------------------------------------
   /** Whether the caller answers for a record: it made it, or one above it. */
@@ -200,6 +210,7 @@ export function startPlaces({
   };
   dated();
   const PROGRAM = /\.(py|pyw|ps1|psm1|sh|bash|r|m|jl|ipynb|js|mjs)$/;
+  const TABLE_OR_TEXT = /\.(csv|tsv|json|md|txt)$/;
   // Names of folders whose scripts are no finished work: notes, logs, what was set aside.
   const ASIDE_IN_PROJECT = /\/(_[^/]*|[^/]*(log|archive|superseded|backup|scratch|old|coordination|redteam)[^/]*)\//;
   // What is temporary is so in finished work too, unless that very thing is what was named.
@@ -211,6 +222,19 @@ export function startPlaces({
     if (placesAt(file, known).some((place) => ['final', 'support'].includes(place.kind) && properly(file, place.key))) return true;
     const at = PROGRAM.test(file) ? rules.projects.find((each) => within(file, each.key)) : undefined;
     return at !== undefined && !ASIDE_IN_PROJECT.test(file.slice(at.key.length)) && properly(file, at.key);
+  };
+  const NOTES_IN_PROJECT = /\/(_[^/]*|[^/]*coordination[^/]*)\//;
+  /**
+   * Which files are notes beside a list about other folders: the tables and texts of the very folder of notes the
+   * list lies in, written there to sort them. They say what those folders are, and are no use of them. Not a program
+   * or the settings of one, and nothing in a folder registered by itself. Undefined for a list that lies in no such folder.
+   */
+  const notesAround = (file) => {
+    const innermost = (path) => placesAt(path, known).find((each) => each.state !== 'removed');
+    const place = innermost(file);
+    const at = rules.projects.find((each) => within(file, each.key));
+    if (place === undefined || place.kind === 'final' || at === undefined || !NOTES_IN_PROJECT.test(`${place.key.slice(at.key.length)}/`)) return undefined;
+    return (path) => within(path, place.key) && TABLE_OR_TEXT.test(path) && innermost(path)?.id === place.id;
   };
   /** What the list is to be made of, with a number of its own: one that was made of something else does not count. */
   const refsWanted = () => {
@@ -273,8 +297,8 @@ export function startPlaces({
   });
   /** One of the files that could not be read, when it may be finished work: it may name anything. */
   const missed = (unread) => (unread ?? []).find((path) => (path.endsWith('/') ? finished(`${path}x.py`) || known.some((each) => ['final', 'support'].includes(each.kind) && each.state !== 'removed' && within(each.key, path.slice(0, -1))) || rules.protected.some((each) => LEVELS.includes(each.level) && within(each.key, path.slice(0, -1))) : finished(path)));
-  /** What finished work names below some folders: {names: [[key, file]]}, or {pending} while that is not known. A key that ends in "/*" may mean anything below. `since`: what was written up to then has been read. */
-  async function namesUnder(roots, kind = 'asked', since = 0) {
+  /** What finished work names below some folders: {names: [[key, file]]}, or {pending} while that is not known. A key that ends in "/*" may mean anything below. `since`: what was written up to then has been read. `beside`: says of a file that it does not count. */
+  async function namesUnder(roots, kind = 'asked', since = 0, beside) {
     if (!refsGood(refsAt, refsOf) || refsAt < since) { if (reading === undefined) void refreshRefs(kind); else pace.raise('names', kind); return { pending: 'the list of names is being made, some minutes the first time' }; }
     const found = await askRefs(undefined, roots);
     if (found === undefined || !refsGood(Date.parse(found.at), found.scope) || Date.parse(found.at) < since) return { pending: 'the list of names is being renewed' };
@@ -282,7 +306,7 @@ export function startPlaces({
     if (missing !== undefined) return { pending: `${shown(missing)} could not be read` };
     // Each file is judged once, however many names it has. A name in more files than were listed counts as named.
     const judged = new Map();
-    const counts = (at) => { if (!judged.has(at)) judged.set(at, finished(found.files[at])); return judged.get(at); };
+    const counts = (at) => { if (!judged.has(at)) judged.set(at, finished(found.files[at]) && beside?.(found.files[at]) !== true); return judged.get(at); };
     return { names: found.names.map(([key, files, more]) => [key, found.files[files.find(counts) ?? (more === true ? files[0] : -1)]]).filter(([, file]) => file !== undefined) };
   }
   let waited;
@@ -309,7 +333,10 @@ export function startPlaces({
       if (missing !== undefined) return unknown(`${shown(missing)} could not be read`);
       // The rule that names a file by a place of its own, and the register's, are no reading.
       const hard = new Set(); const soft = new Set();
-      for (const file of found.files) (finished(file) ? hard : soft).add(file);
+      // Of a folder the user let go by name, notes and tables that name it are told and do not hold it; nor does what was let go as well.
+      const free = openedAt(key, rules) !== undefined;
+      const holds = (file) => finished(file) && !(free && (TABLE_OR_TEXT.test(file) || openedAt(file, rules) !== undefined));
+      for (const file of found.files) (holds(file) ? hard : soft).add(file);
       if (here) for (const name of found.tasks) hard.add(`scheduled task ${name}`);
       return { hard: [...hard], soft: [...soft] };
     }
@@ -324,7 +351,7 @@ export function startPlaces({
   const facts = async (who) => {
     const list = await readPlaces();
     return {
-      policy: rules, places: list, cut: cut.has('local'), caller: who === 'operator' ? 'operator' : who.name, answers: who === 'operator' ? () => true : answersIn(who, list), marked,
+      policy: rules, places: list, cut: cut.has('local'), caller: who === 'operator' ? 'operator' : who.name, letGo: (key) => who !== 'operator' && openedAt(key, rules)?.by === (who.window ?? who.label), answers: who === 'operator' ? () => true : answersIn(who, list), marked,
       processes: freshProcesses, jobs, references, now: now(),
       relied: async (key) => (await core('relied_on', { key })).for,
       cloud: async (root, from, to, files) => (cloud()?.same === undefined ? { same: new Map(), key: to, fault: 'copies in the cloud cannot be read just now' } : cloud().same(root, from, to, files)),
@@ -751,9 +778,21 @@ export function startPlaces({
   async function claim(args, who) {
     await readPolicy();
     if (args.place !== undefined) {
-      const place = placeOf(await who.call('claim', { place_id: String(args.place) }));
+      if (args.kind !== undefined && !SAID.includes(args.kind)) throw bad(`kind is one of ${SAID.join(', ')}`);
+      // Read before anything is written: a claim that is refused changes nothing.
+      const given = args.kind === undefined ? {} : { kind: args.kind, expires_at: expiry(args.kind, args.days) ?? null, ...(args.project === undefined ? {} : { project: projectOf(args.project) }), ...(args.purpose === undefined ? {} : { purpose: short(args.purpose, 300) }) };
+      let place = placeOf(await who.call('claim', { place_id: String(args.place) }));
+      let note = place.transition ? 'it is from before the register: the operator confirms its removal' : undefined;
+      if (args.kind !== undefined && place.data.found === 'upload' && place.data.said === undefined) {
+        // It was found by its growth, and what it is was a guess: whoever claims it says so, once. "Finished work stays" was said of the guess.
+        const again = place.state === 'kept' && place.data.kept === undefined ? { state: 'open', closed_at: null } : {};
+        place = await asSession(who).change(place, 'said what it is', {
+          ...given, ...again, data: { said: args.kind, adopted: true },
+        }, { was: place.kind });
+        note = 'it was there before it was registered, so the operator confirms the removal of the whole';
+      } else if (args.kind !== undefined && args.kind !== place.kind) note = `it stays ${place.kind}, as it was registered`;
       void writeRules().catch(() => undefined);
-      return lean(place, place.transition ? { note: 'it is from before the register: the operator confirms its removal' } : {});
+      return lean(place, note === undefined ? {} : { note });
     }
     const path = String(args.path ?? '');
     const at = localKey(path);
@@ -976,7 +1015,12 @@ export function startPlaces({
   }
 
   const layer = (what, name) => { const found = what(); if (found === undefined) throw new PlaceError('UNAVAILABLE', `${name} is not running here`, 503); return found; };
-  const configure = (args, who) => layer(config, 'this').use(args, who);
+  const configure = (args, who) => {
+    // A list of what may go although the keep list names it, and its own way back.
+    if (args.release !== undefined) return layer(releases, 'this').submit(args, who);
+    if (/^rel_/.test(args.withdraw ?? '')) return layer(releases, 'this').withdraw(args.withdraw, who);
+    return layer(config, 'this').use(args, who);
+  };
   const programsOf = (args, who) => layer(programs, 'the watch over programs').use(args, who, who === 'operator' || config()?.isScheduler(who) === true);
 
   // A large folder takes its time, and whoever hears nothing for minutes takes it for a failure and orders it again.
@@ -987,6 +1031,7 @@ export function startPlaces({
     return doc.targets.every((target) => target.result !== undefined) ? { ...brief(doc), note: 'this is how it ended, and nothing was begun for this call: to try again make a new plan' } : undefined;
   }
   async function cleanTold(args, who) {
+    if (args.release !== undefined) return layer(releases, 'this').order(args.release, who);
     const id = String(args.plan ?? '');
     const key = `${who.session_id} ${id}`;
     let one = cleans.get(key);
@@ -1016,8 +1061,8 @@ export function startPlaces({
     child: ['place', 'parent', 'name', 'card', 'task', 'purpose', 'days'], backup: ['path', 'place', 'local', 'accept_smaller', 'project', 'purpose', 'days', 'yes'],
     supersede: ['new', 'old', 'evidence'], close: ['place', 'keep', 'copies', 'rebuild', 'evidence', 'note'],
     list: ['project', 'kind', 'state', 'store', 'due', 'ownerless', 'todo', 'why', 'limit', 'under', 'place', 'mine'], where: ['path', 'project', 'hours'],
-    plan: [...COMMON, 'places', 'paths', 'keep', 'copies', 'rebuild'], clean: ['plan'], keep: ['place', 'days', 'reason'], claim: [...COMMON, 'project', 'kind', 'purpose', 'days'],
-    revise: [...COMMON, 'reason', 'hours', 'done'], old: ['group', 'ids', 'clean', 'why', 'limit'], config: ['set', 'reason', 'show', 'grant', 'refuse', 'withdraw'], programs: ['end', 'ease', 'keep'],
+    plan: [...COMMON, 'places', 'paths', 'keep', 'copies', 'rebuild'], clean: ['plan', 'release'], keep: ['place', 'days', 'reason'], claim: [...COMMON, 'project', 'kind', 'purpose', 'days'],
+    revise: [...COMMON, 'reason', 'hours', 'done'], old: ['group', 'ids', 'clean', 'why', 'limit'], config: ['set', 'reason', 'show', 'grant', 'refuse', 'withdraw', 'release', 'unprotect', 'protect', 'level', 'user_said'], programs: ['end', 'ease', 'keep'],
   };
   async function handle(token, tool, args = {}, origin = {}) {
     const op = String(args.op ?? '');
@@ -1029,7 +1074,7 @@ export function startPlaces({
     if (!asked.ok) return asked;
     const who = {
       ...asked.result, window_id: asked.result.window_id ?? undefined, window: asked.result.window ?? undefined, conversation: origin?.clientSession,
-      call: async (what, more) => { const answer = await callCore(token, 'place_use', { do: what, args: more }, origin); if (!answer.ok) throw new PlaceError(answer.error.code, answer.error.message, answer.status, answer.error.details ?? {}); return answer.result; },
+      call: async (what, more) => { const answer = await callCore(token, 'place_use', { do: what, args: more }, origin).finally(() => { if (what !== 'list') edition += 1; }); if (!answer.ok) throw new PlaceError(answer.error.code, answer.error.message, answer.status, answer.error.details ?? {}); return answer.result; },
     };
     try { return { status: 200, ok: true, result: await OPS[op](given, who) }; } catch (error) { return refusal(error); }
   }
@@ -1039,7 +1084,7 @@ export function startPlaces({
   }
 
   return {
-    handle, register, cleaner, cloud, admin, core, running, readPolicy, readPlaces, writeRules, cut: (store) => cut.has(store), relocate, refreshRefs, references, namesUnder, listSums, askOperator, answersIn, marked, dir, freshProcesses, facts,
+    handle, register, cleaner, cloud, admin, core, running, readPolicy, readPlaces, writeRules, cut: (store) => cut.has(store), relocate, refreshRefs, references, namesUnder, notesAround, edition: () => edition, listSums, askOperator, answersIn, marked, listed, dir, freshProcesses, facts,
     operator: { plan: (args) => plan(args, 'operator'), clean: (args, asked, still) => clean(args, 'operator', asked, still), keep: (args) => keep(args, 'operator') },
     policy: () => policy, known_policy: () => policyRead, rules: () => rules, places: () => known, disk: diskOf, free, line, refsAge: () => (refsAt === undefined ? undefined : now() - refsAt),
     lobby: async () => { lobby ??= ((await admin('/api/v1/bootstrap', undefined, 'GET')).conversations ?? []).find((entry) => entry.kind === 'lobby')?.conversation_id; return lobby; },

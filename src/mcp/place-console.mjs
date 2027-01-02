@@ -9,7 +9,7 @@ import { readClasses } from './place-classes.mjs';
 import { OTHER_WORD, PlaceError } from './place-clean.mjs';
 import { measure } from './place-disk.mjs';
 import { worse } from './place-check.mjs';
-import { localKey, shown, within } from './place-paths.mjs';
+import { localKey, locationKey, shown, within } from './place-paths.mjs';
 import { DEFAULT_POLICY, MODES, RULES, builtInProtected, policyOf } from './place-policy.mjs';
 import { protectionOf } from './place-rules.mjs';
 
@@ -18,7 +18,7 @@ const round2 = (value) => Math.round(value * 100) / 100;
 
 const total = (root) => { try { const at = statfsSync(root); return Math.round((at.blocks * at.bsize) / GB); } catch { return null; } };
 
-export function placeConsole({ places, patrol, trace, old, config, survey, follow, programs, cloud = () => undefined, jobs = () => [], dataDir }) {
+export function placeConsole({ places, patrol, trace, old, config, survey, follow, programs, releases, cloud = () => undefined, jobs = () => [], dataDir }) {
   const row = (place) => ({
     place: place.id, path: place.root ?? place.location, store: place.store ?? 'local', kind: place.kind, state: place.state, version: place.version,
     project: place.project ?? null, purpose: place.purpose ?? null, owner: place.owner ?? null, owner_seen_at: place.owner_seen_at ?? null,
@@ -78,7 +78,10 @@ export function placeConsole({ places, patrol, trace, old, config, survey, follo
       changed: all.filter((place) => place.data.changed !== undefined).map(row),
       before: { places: all.filter((place) => place.transition).length, gb: round2(all.filter((place) => place.transition).reduce((sum, place) => sum + (place.bytes ?? 0), 0) / GB) },
       // What the operator let go is taken away one after the other, whoever looks on or not.
-      clearing: clearingNow(), requests: config?.waiting() ?? 0,
+      clearing: clearingNow(), requests: config?.waiting() ?? 0, releases: releases?.view() ?? [],
+      // What the user let go by name inside protected folders, as long as it is there and holds.
+      opened: policy.opened.filter((each) => Date.parse(each.until) > Date.now() && places.rules().opened.some((one) => one.key === locationKey(each.path).key) && (!/^[A-Za-z]:/.test(each.path) || existsSync(each.path)))
+        .map(({ path, until, by, said }) => ({ path, until, by, said })),
       refused: refusals(), rules: { record_only: policy.record_only, modes: policy.rules, all: Object.keys(RULES), choices: MODES },
       // Long, and nothing to edit by hand: how many there are.
       policy: { ...policy, imported: policy.imported.length, built_in: builtInProtected(homedir()).map((each) => ({ ...each, path: /^[A-Za-z]:/.test(each.path) ? each.path.replaceAll('/', '\\') : each.path })) }, defaults: { days: DEFAULT_POLICY.days, big: DEFAULT_POLICY.big, quiet_hours: DEFAULT_POLICY.quiet_hours, keep_records: DEFAULT_POLICY.keep_records, space: DEFAULT_POLICY.space, rules: DEFAULT_POLICY.rules }, rounds_at: patrol?.seen?.()?.at ?? null,
@@ -335,8 +338,13 @@ export function placeConsole({ places, patrol, trace, old, config, survey, follo
       await places.readPolicy();
       return config.view();
     }
+    // Lists of what may go although the keep list names it: looked through, decided as a whole or without some groups, begun and stopped.
+    if (what === 'GET /release') { await places.readPolicy(); return there(releases).one(text('id', 40)); }
+    if (what === 'GET /release/items') return there(releases).items(text('id', 40), { ...(query.run === undefined ? {} : { run: text('run', 20) }), ...(query.state === undefined ? {} : { state: text('state', 20) }), from: Math.max(0, Number(query.from) || 0) });
+    if (what === 'POST /release') return there(releases).decide(text('id', 40), text('act', 20), { except: body.except, reason: body.reason });
     // The keep list that was imported: looked through, and one entry of it let go.
     if (what === 'GET /kept') { await places.readPolicy(); return there(config).kept(query.find); }
+    if (what === 'POST /protect') { await there(config).protect({ protect: [text('path', 1000)], reason: 'protected again at the console' }, 'operator'); return view(); }
     if (what === 'POST /kept') { await there(config).release(text('path', 1000)); return view(); }
     // What the sessions' programs take of this computer.
     if (what === 'GET /programs') { await places.readPolicy(); return query.last === '1' ? there(programs).view() : there(programs).fresh(); }

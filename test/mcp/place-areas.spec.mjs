@@ -8,7 +8,7 @@ import { after, before, describe, it } from 'node:test';
 import { merged, operatorOnly, startConfig } from '../../src/mcp/place-config.mjs';
 import { recent, startFollow } from '../../src/mcp/place-follow.mjs';
 import { compiled, policyOf } from '../../src/mcp/place-policy.mjs';
-import { areaOf, effectsOf, judge } from '../../src/mcp/place-rules.mjs';
+import { areaOf, effectsOf, judge, protectionOf } from '../../src/mcp/place-rules.mjs';
 import { startSurvey } from '../../src/mcp/place-survey.mjs';
 
 const base = mkdtempSync(join(process.env.ACM_TEST_ROOT ?? tmpdir(), 'acm-areas-'));
@@ -131,6 +131,93 @@ describe('the settings and who changes them', () => {
     const asked = await config.use({ set: { rules: { root: 'record' } }, reason: 'I need it' }, claude);
     assert.equal((await config.settle(asked.request, 'grant', 'operator')).state, 'granted');
     assert.equal(places.policy().rules.root, 'record');
+  });
+  describe('folders the user lets go by name', () => {
+    const paper = join(base, 'paper', 'final');
+    const held = (more = {}) => ({ imported: [{ path: paper, level: 'final', note: 'ProjA final_workdir' }, { path: join(base, 'pilot'), level: 'keep', note: 'ProjA trial' }, { path: join(paper, 'figures'), level: 'final', note: 'ProjA figures' }, { path: 'b2:lab/40_RUNS/x', level: 'final', note: 'ProjA run' }], protected: [{ path: join(base, 'data'), level: 'keep', note: 'research data' }, { path: join(base, 'vault'), level: 'all', note: 'keys' }], ...more });
+    before(() => { for (const name of ['paper/final/old_1', 'paper/final/old_2', 'paper/final/figures/old', 'paper/final/.git/x', 'pilot', 'data/a', 'vault/a', 'plain']) mkdirSync(join(base, name), { recursive: true }); });
+    const guarded = (places, path) => protectionOf(low(path), places.rules())?.note;
+    it('inside a protected folder the word the user gave is enough, for three days; the rest stays protected', async () => {
+      const { config, places } = begin(held());
+      await code(config.use({ unprotect: [join(paper, 'old_1')] }, codex), 'INVALID_ARGUMENT');
+      const done = await config.use({ unprotect: [join(paper, 'old_1'), join(paper, 'old_2')], user_said: 'yes, the old versions may go' }, codex);
+      assert.deepEqual([done.state, done.paths.length, Math.round((Date.parse(done.until) - Date.now()) / 86_400_000)], ['open', 2, 3]);
+      assert.match(done.next, /place plan/);
+      assert.deepEqual([join(paper, 'old_1', 'a'), join(paper, 'old_2'), paper, join(paper, 'new'), join(paper, 'figures', 'old')].map((path) => guarded(places, path)), [undefined, undefined, 'ProjA final_workdir', 'ProjA final_workdir', 'ProjA figures']);
+      const [entry] = config.log();
+      assert.deepEqual([entry.by, entry.reason, entry.after.opened.map((each) => [each.by, each.said])[0]], ['build', 'yes, the old versions may go', ['build', 'yes, the old versions may go']]);
+      // One is protected again by anyone; taking the change back protects what it let go.
+      assert.deepEqual((await config.use({ protect: [join(paper, 'old_2')], reason: 'still cited' }, grok)).closed, [join(paper, 'old_2')]);
+      assert.deepEqual([guarded(places, join(paper, 'old_1')), guarded(places, join(paper, 'old_2'))], [undefined, 'ProjA final_workdir']);
+      await config.undo(entry.id);
+      assert.equal(guarded(places, join(paper, 'old_1')), 'ProjA final_workdir');
+      await code(config.undo(entry.id), 'CHANGED_SINCE');
+    });
+    it('lifts what protected it then, and nothing that is said of it later', async () => {
+      const { config, places } = begin(held());
+      await config.use({ unprotect: [join(paper, 'old_1')], user_said: 'yes' }, codex);
+      assert.equal(guarded(places, join(paper, 'old_1')), undefined);
+      await config.replace({ protected: [...places.policy().protected, { path: join(paper, 'old_1'), level: 'keep', note: 'cited after all' }] });
+      assert.equal(guarded(places, join(paper, 'old_1')), 'cited after all');
+      // Protected more by the same entry, it is another one.
+      await config.use({ unprotect: [join(base, 'pilot')], user_said: 'yes' }, codex);
+      await config.replace({ protected: [...places.policy().protected, { path: join(base, 'pilot'), level: 'final', note: 'submitted' }] });
+      assert.equal(guarded(places, join(base, 'pilot')), 'submitted');
+    });
+    it('taking back what protected it lets nothing go again, and a second yes is asked for like the first', async () => {
+      const { config, places } = begin(held());
+      await config.use({ unprotect: [join(paper, 'old_1')], user_said: 'yes' }, codex);
+      await config.use({ protect: [join(paper, 'old_1')], reason: 'wait' }, codex);
+      await code(config.undo(config.log()[0].id), 'CHANGED_SINCE');
+      assert.equal(guarded(places, join(paper, 'old_1')), 'ProjA final_workdir');
+      // What another yes let go since is not closed by taking the first back.
+      const [, first] = config.log();
+      await config.use({ unprotect: [join(paper, 'old_1')], user_said: 'yes, now' }, claude);
+      await code(config.undo(first.id), 'CHANGED_SINCE');
+      assert.equal(guarded(places, join(paper, 'old_1')), undefined);
+      const { request } = await config.use({ unprotect: join(base, 'data'), user_said: 'yes' }, claude);
+      await config.settle(request, 'grant', 'operator');
+      assert.deepEqual([(await config.use({ unprotect: join(base, 'data'), user_said: 'longer' }, claude)).state, places.policy().opened.find((each) => each.path === join(base, 'data')).said], ['asked', 'yes']);
+    });
+    it('an entry of no form, or for longer than the days there are, lets nothing go and breaks nothing', () => {
+      const entry = { path: join(paper, 'old_1'), by: 'x', said: 'x', over: [`final ${low(paper)}`] };
+      for (const until of ['2099-01-01', 2030, ['2099-01-01'], { toString: 0 }, 'soon', undefined]) assert.deepEqual(policyOf({ opened: [{ ...entry, until }, null, 'x'] }).opened, [], JSON.stringify(until));
+      const until = new Date(Date.now() + 60_000).toISOString();
+      assert.equal(protectionOf(low(join(paper, 'old_1')), compiled(policyOf(held({ opened: [{ ...entry, until }] })), { home: 'C:\\U', temp: 'C:\\T' })), undefined);
+      assert.equal(protectionOf(low(join(paper, 'old_1')), compiled(policyOf(held({ opened: [{ ...entry, until, over: undefined }] })), { home: 'C:\\U', temp: 'C:\\T' })).note, 'ProjA final_workdir');
+    });
+    it('is over by itself after that time', async () => {
+      const { places } = begin(held({ opened: [{ path: join(paper, 'old_1'), until: new Date(Date.now() - 1000).toISOString(), by: 'build', said: 'yes' }] }));
+      assert.equal(guarded(places, join(paper, 'old_1')), 'ProjA final_workdir');
+    });
+    it('the whole of a finished folder, what the operator protected, and the cloud wait for a click at the console', async () => {
+      const { config, places } = begin(held());
+      for (const path of [join(base, 'data'), 'b2:lab/40_RUNS/x/y']) {
+        const asked = await config.use({ unprotect: path, user_said: 'yes' }, claude);
+        assert.deepEqual([asked.state, asked.decides, /Tell the user/.test(asked.note)], ['asked', 'operator', true], JSON.stringify(asked));
+      }
+      assert.equal(guarded(places, join(base, 'data')), 'research data');
+      const { request } = await config.use({ unprotect: join(base, 'data'), user_said: 'yes' }, claude);
+      await config.settle(request, 'grant', 'operator');
+      assert.equal(guarded(places, join(base, 'data')), undefined);
+      // One entry of the imported list that is no finished work goes by the word.
+      assert.equal((await config.use({ unprotect: join(base, 'pilot'), user_said: 'yes' }, codex)).state, 'open');
+    });
+    it('keys, what AGORA protects by itself, a folder that holds something protected, and what is not protected at all are refused', async () => {
+      const { config } = begin(held());
+      for (const [path, why] of [[join(base, 'vault', 'a'), /not let go this way: keys/], [paper, /holds what is protected by itself/], [join(paper, '.git', 'x'), /history/], [join(base, 'plain'), /nothing protects/], [join(paper, 'none'), /not there/], ['relative', /full path/], [join(base, 'work'), /not there|work area/]]) {
+        await assert.rejects(config.use({ unprotect: [path], user_said: 'yes' }, claude), (error) => { assert.match(error.message, why, path); return true; });
+      }
+      await code(config.use({ set: { opened: [{ path: join(paper, 'old_1'), until: '2099-01-01' }] }, reason: 'x' }, claude), 'INVALID_ARGUMENT');
+      await code(config.use({ unprotect: Array.from({ length: 21 }, (_, at) => join(paper, String(at))), user_said: 'yes' }, claude), 'INVALID_ARGUMENT');
+    });
+    it('protecting more waits for nobody', async () => {
+      const { config, places } = begin(held());
+      assert.equal((await config.use({ protect: [join(base, 'plain')], level: 'final', reason: 'submitted' }, codex)).state, 'protected');
+      assert.deepEqual([guarded(places, join(base, 'plain')), (await config.use({ protect: [join(paper, 'old_1')], reason: 'x' }, codex)).state], ['submitted', 'unchanged']);
+      await code(config.use({ protect: [join(base, 'plain')] }, codex), 'INVALID_ARGUMENT');
+      await code(config.use({ protect: [join(base, 'plain')], level: 'all', reason: 'x' }, codex), 'INVALID_ARGUMENT');
+    });
   });
   it('a folder to write in cannot be slipped into one that is only read', () => {
     const before_ = policyOf({ areas: [{ path: 'G:\\data', mode: 'read' }] });

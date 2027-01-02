@@ -43,14 +43,14 @@ test('every outcome that leaves something has its Chinese', () => {
 });
 test('numbers and names come over', () => {
   for (const [text, zh] of [
-    ['14 file(s), 1.20 GB, are only here: out/a.nc, b.csv. Say where the same files are (copies), what makes them again (rebuild), keep them, or back them up', '有 14 个文件（1.20 GB）只在这里有：out/a.nc, b.csv'],
-    ['2 file(s), 3 MB, are only here, as far as is known: o.nc. Say where the same files are (copies), or ask the operator', '就目前所知，有 2 个文件（3 MB）只在这里有：o.nc'],
-    ['1 file(s), 0.10 GB, are only here: a.nc. plc_0123456789 took their place', '有 1 个文件（0.10 GB）只在这里有：a.nc；已被 plc_0123456789 取代'],
-    ['14 file(s), 1.2 GB, are only here', '有 14 个文件（1.2 GB）只在这里有'],
-    ['written 3.5 h ago, less than 24 h', '3.5 小时前还有写入，不足 24 小时'],
-    ['read or named by finished work: F:/p/make.py. Move the files there first', '最终成果里的脚本或报告还在引用它：F:/p/make.py'],
-    ['job(s) read or write it: reader (run-9)', '有作业在读写：reader (run-9)'],
-    ['the removal failed: 10 item(s) at this path still wait to be copied to Drive from here; 42 file(s) are there', '没有清成：里面还有 10 项在等着复制到 Drive，复制完才能清；那里还有 42 个文件'],
+    ['14 file(s), 1.20 GB, are only here: out/a.nc, b.csv. Say where the same files are (copies), what makes them again (rebuild), keep them, or back them up', '共 14 个文件（1.20 GB）仅存此份（out/a.nc, b.csv）'],
+    ['2 file(s), 3 MB, are only here, as far as is known: o.nc. Say where the same files are (copies), or ask the operator', '按当前记录，共 2 个文件（3 MB）仅存此份（o.nc）'],
+    ['1 file(s), 0.10 GB, are only here: a.nc. plc_0123456789 took their place', '共 1 个文件（0.10 GB）仅存此份（a.nc），已由 plc_0123456789 取代'],
+    ['14 file(s), 1.2 GB, are only here', '共 14 个文件（1.2 GB）仅存此份'],
+    ['written 3.5 h ago, less than 24 h', '3.5 小时前有写入，未满 24 小时静默期'],
+    ['read or named by finished work: F:/p/make.py. Move the files there first', '被最终成果的脚本或报告引用（F:/p/make.py）'],
+    ['job(s) read or write it: reader (run-9)', '正被作业 reader (run-9) 读写'],
+    ['the removal failed: 10 item(s) at this path still wait to be copied to Drive from here; 42 file(s) are there', '清理失败，尚有 10 项待同步至 Drive，完成后可清理，剩余 42 个文件'],
     ['something new', 'something new'],
   ]) assert.equal(placeReason(text, 'zh-CN'), zh);
 });

@@ -1,266 +1,297 @@
 # Working Folders and Cleanup
 
-AGORA keeps one register of every folder agents work in, on this computer and in the cloud: whose it is, what it is for, until when, and what may go. The rules are carried out by programs: a hook in each client, one MCP tool, and a round in the gateway every minute. Nothing is removed by the rounds or by the hook.
+AGORA maintains a unified register of local and cloud folders used by agent sessions, recording owner, purpose, retention period, and cleanup eligibility. Enforcement runs through three components: client pre-tool hooks, the `place` MCP tool, and a one-minute gateway scan. File deletion occurs exclusively through explicit cleanup commands after verification.
 
-- [What a session does](#what-a-session-does)
-- [Three gates](#three-gates)
+- [Session lifecycle](#session-lifecycle)
+- [Three enforcement gates](#three-enforcement-gates)
 - [Rules and modes](#rules-and-modes)
-- [What is protected](#what-is-protected)
-- [Removing: ten checks](#removing-ten-checks)
-- [Old conversations, caches and what is over](#old-conversations-caches-and-what-is-over)
-- [Who writes where](#who-writes-where)
+- [Protected paths](#protected-paths)
+- [Tracked scope](#tracked-scope)
+- [Settings authority and change log](#settings-authority-and-change-log)
+- [Ten-point cleanup verification](#ten-point-cleanup-verification)
+- [Old conversations, caches, and closed folders](#old-conversations-caches-and-closed-folders)
+- [Write activity](#write-activity)
+- [Background programs](#background-programs)
+- [Background task pacing](#background-task-pacing)
 - [Backups](#backups)
-- [The cloud](#the-cloud)
-- [What each client can be stopped from](#what-each-client-can-be-stopped-from)
-- [When something fails](#when-something-fails)
-- [Taking over what was there before](#taking-over-what-was-there-before)
-- [Files and settings](#files-and-settings)
+- [Cloud storage rules](#cloud-storage-rules)
+- [Client hook coverage](#client-hook-coverage)
+- [Failure behavior](#failure-behavior)
+- [Adopting pre-existing folders and keep lists](#adopting-pre-existing-folders-and-keep-lists)
+- [Files and environment variables](#files-and-environment-variables)
 
-## What a session does
+## Session lifecycle
 
-| Step | Call | What happens |
+| Stage | Call | Behavior |
 | --- | --- | --- |
-| Begin | `place open {project, task}` | A folder `<work root>\<project>\<task>\` with `code`, `tmp`, `out` and `PLACE.json`, and lines for PowerShell and Bash that send TEMP, caches and bytecode there. With `repo` and `branch`: a worktree in `code` |
-| Hand work on | `place child {place, name}` | A new folder below it for a sub-agent or worker; its id and path go into the task text |
-| Keep a copy | `place backup {path}` | Committed files: the commit id, no copy. Else one latest copy on B2, read back before the earlier one goes |
-| Better results | `place supersede {new, old, evidence}` | Once the new ones are accepted, with the evidence file named, the old ones are checked and cleared. The new results must be there and the evidence not older than they are. Old `final` and `support` results wait for the operator |
-| Finished results | `place open {location, kind: "final"}` | Read-only from then on, with a list of check values. `place revise {path, reason}` opens them for a new version, `{done: true}` closes them |
-| End | `place close {place, keep, copies, rebuild}` | Caches go at once; what can be made again goes; the rest comes back as a plan |
-| Clear | `place plan {path}`, then `place clean {plan}` | Ten checks for the plan, and the same ten again at the moment of removal |
+| Open | `place open {project, task}` | Creates `<work root>\<project>\<task>\` containing `code`, `tmp`, `out`, and `PLACE.json`, plus PowerShell and Bash snippets that redirect `TEMP`, caches, and bytecode into the folder. Passing `repo` and `branch` creates a Git worktree inside `code`. |
+| Delegate | `place child {place, name}` | Creates a nested subfolder for a sub-agent or worker and returns its ID and path for inclusion in the task prompt. |
+| Back up | `place backup {path}` | Records the Git commit hash for committed files. For uncommitted directories, uploads one latest snapshot to B2 and verifies checksums before removing the previous snapshot. |
+| Supersede | `place supersede {new, old, evidence}` | Verifies that new outputs exist and the named evidence file is at least as recent, then queues the replaced folder for verification and cleanup. Superseded `final` and `support` outputs wait for operator approval. |
+| Finalize | `place open {location, kind: "final"}` | Locks the folder as read-only with file checksums. `place revise {path, reason}` opens a declared revision window, and `{done: true}` reseals it. |
+| Close | `place close {place, keep, copies, rebuild}` | Clears caches and rebuildable files immediately, then returns a cleanup plan for remaining contents. |
+| Clean | `place plan {path}`, then `place clean {plan}` | Runs ten safety checks during plan creation and repeats all ten at execution time. |
 
-In `keep`, `copies` and `rebuild` a file is named below its folder (`out/fig.csv`) or in full. A name that is in none of the folders, or not there, is refused before anything is touched: passed over in silence, it would mean that what was to stay goes. What was said to stay holds for every later plan, also for one of a folder around it; `close` with `keep: []` takes it back; `copies: []` and `rebuild: []` do the same. What was said of files that are gone since counts no more.
+Paths in `keep`, `copies`, and `rebuild` accept either folder-relative paths (`out/fig.csv`) or full paths. Any nonexistent or out-of-folder path causes the call to fail immediately so declared retention entries remain unambiguous. Declared `keep` entries carry forward into subsequent plans, including plans targeting parent folders; passing `keep: []`, `copies: []`, or `rebuild: []` on `close` clears the corresponding list, and entries pointing to already deleted files drop automatically.
 
-The same from a shell: `node src\mcp\cli.mjs place <op> key=value …`.
+Command-line access follows the same operations: `node src\mcp\cli.mjs place <op> key=value ...`.
 
-Kinds: `final` and `support` stay. `work`, `worktree` and `task` are asked about after 14 days, `backup` and `env` after 30, `trial` after 7, `cache` after 3. Nothing goes because a date has come: the owner is asked, once.
+Default retention schedules vary by folder kind. `final` and `support` folders stay indefinitely. `work`, `worktree`, and `task` folders expire after 14 days, `backup` and `env` after 30 days, `trial` after 7 days, and `cache` after 3 days. Reaching an expiration date sends one review prompt to the folder owner while leaving files untouched.
 
-## Three gates
+## Three enforcement gates
 
-1. **Before the act.** The client's own hook (`PreToolUse` and its like) looks at each command line and each file write. It takes about 35 ms more than starting Node and reads only the local copy of the rules.
-2. **At the start of workers.** A sub-agent or a command-line worker that is not told its folder is noted, and, where the client lets the hook change the task, is given one.
-3. **The round, every minute, shallow.** It looks at the first level of the drives, projects and work roots, says whose a new thing is, and tells that window. What nobody answers for is listed at the console. It also finishes removals that were broken off, compares finished results with their list, and watches the free room.
+1. **Pre-tool hooks.** Client hooks (`PreToolUse` and equivalents) inspect shell commands and file-write calls against the local rules cache in roughly 35 ms beyond Node startup.
+2. **Worker launch checks.** Sub-agents and CLI workers launched without an assigned folder are logged; clients that allow task-prompt rewriting automatically inject an opened child folder.
+3. **One-minute shallow scans.** The gateway scans the top level of configured drives, projects, and work roots each minute to attribute new folders and notify their owning windows. Unclaimed entries surface in the console. Each round also resumes interrupted cleanups, verifies checksums on `final` folders, and checks free disk space.
 
 ## Rules and modes
 
-Each rule is `off`, `record`, `warn` or `deny`, set at **Folders → Rules**. The switch **Rules in force** makes all of them only record.
+Each rule runs in `off`, `record`, `warn`, or `deny` mode under **Folders > Rules**. Disabling **Rules active** switches every rule to record-only mode.
 
-| Rule | Starts as | What it is about |
+| Rule | Default mode | Scope |
 | --- | --- | --- |
-| `root` | deny | something new in the root of a drive, or in the [first level of the cloud](#the-cloud) |
-| `protected` | deny | removing or moving what is protected |
-| `project-root` | record | a temporary folder or a renamed copy in a project's root |
-| `bash-path` | record | `D:\x` without quotes in Bash, `D:name`, `> NUL` |
-| `launch` | record | `codex`, `agy`, `grok` started where no open place is |
-| `bulk-delete` | record | a recursive removal outside the caller's own places |
-| `final` | record | writing into finished results without declaring a new version |
-| `subagent` | record | a sub-agent that is not told its folder |
-| `area` | record | a new working folder outside the work roots |
-| `read-only` | deny | writing into a folder the operator named as [only read](#what-is-taken-in) |
-| `schedule` | record | a scheduled task nobody registered |
-| `cloud-path` | record | a bucket named twice, or something beside the folder that holds all |
-| `cloud-class` | warn | a folder in the cloud that is not in the operator's list of them (see [The cloud](#the-cloud)) |
+| `root` | deny | Creating entries at a drive root or at the [cloud top level](#cloud-storage-rules) |
+| `protected` | deny | Deleting or moving a protected path |
+| `project-root` | record | Temporary folders or renamed copies placed at a project root |
+| `bash-path` | record | Unquoted `D:\x`, `D:name`, or `> NUL` patterns in Bash |
+| `launch` | record | Launching `codex`, `agy`, or `grok` without an open working folder |
+| `bulk-delete` | record | Recursive deletion outside the caller's own registered folders |
+| `final` | record | Modifying a `final` folder without calling `place revise` |
+| `subagent` | record | Launching a sub-agent without an assigned folder |
+| `area` | record | Creating a working folder outside configured work areas |
+| `read-only` | deny | Writing inside a folder marked [Read-only](#tracked-scope) |
+| `schedule` | record | Unregistered scheduled tasks touching tracked directories |
+| `cloud-path` | record | Duplicate bucket names or sibling paths beside configured cloud top folders |
+| `cloud-class` | warn | Writing to a cloud folder absent from the configured allowlist (see [Cloud storage rules](#cloud-storage-rules)) |
 
-Every rule but `root`, `protected` and `read-only` applies to the registered projects only. A finding the command line leaves in doubt is recorded as unsure and never refused.
+All rules except `root`, `protected`, and `read-only` apply exclusively within registered projects. Commands whose target path cannot be parsed statically log as uncertain and proceed unimpeded.
 
-## What is protected
+## Protected paths
 
-| Level | Meaning |
+| Level | Protection scope |
 | --- | --- |
-| `all` | nothing in it is removed, moved or overwritten (keys, sign-ins, sealed data) |
-| `final` | nothing in it is removed or moved; writing over it comes under the rule `final` |
-| `keep` | nothing in it is removed or moved; editing is ordinary work |
-| `tree` | it is not removed or moved, and nothing in it is removed recursively |
+| `all` | Blocks edits, moves, and deletions (credentials, sign-in stores, sealed datasets) |
+| `final` | Blocks deletions and moves; overwrites fall under the `final` revision rule |
+| `keep` | Blocks deletions and moves; in-place edits remain permitted |
+| `tree` | Blocks whole-folder deletion, moves, and recursive deletion inside the tree |
 
-Registered places of the kind `final` count as level `final`, those of the kind `support` as `keep`, for everybody and also while a new version is declared: the old one is superseded, and the operator lets it go. Before a recursive removal the hook also looks four levels down (1,500 names, 60 ms) for sealed data and for repositories; what lies deeper is found by `place clean`, not by the hook.
+Registered `final` places inherit level `final`, and `support` places inherit level `keep` for all sessions, including during active revisions until the operator approves removal of the superseded version. Prior to recursive deletions, hooks scan up to four levels deep (1,500 entries, 60 ms budget) for sealed datasets and Git repositories; deeper nested entries are caught by `place clean`.
 
-The built-in list is in `src/mcp/place-policy.mjs`. The operator adds to it at the console; a session can add to it and take nothing away, and there is no call that deletes a Zenodo record or a GitHub branch.
+### Releasing and setting protection
 
-## What is taken in
+Keep lists protect entire directories across old and new versions. Sessions can release specific paths named by the user or append new protection rules:
 
-AGORA does not look through the whole computer. At **Folders** the operator names drives and folders, each for writing or only for reading. The work roots and the registered projects belong to them without being named.
+```
+place config {"unprotect": ["<path>\\final\\export_0718"], "user_said": "the old export may go"}
+place config {"protect": ["<path>\\final\\export_0801"], "reason": "submitted version", "level": "final"}
+```
 
-- **For writing**: a new folder there is no stray (rule `area`). The root of a drive stays clear all the same.
-- **Only for reading**: making, changing, moving and removing there is refused by the hooks (rule `read-only`), except in a place the session holds. The nearest folder that was named decides, so one for writing can lie in one for reading.
-
-Only these are counted: names, sizes and dates, never content, by `acm-core survey`, a process of its own with low priority, one folder at a time. They are counted again when something was written there and a day has passed, or after a week, or when the operator asks. Of every other drive only the free room is told. A folder the operator opens on the page shows its names at once, and sizes as they were counted last; **Count** looks at that one folder. Folders protected with level `all` are not entered.
-
-## Settings, and who changes them
-
-| Who | What |
+| Target path | Behavior of `unprotect` |
 | --- | --- |
-| The operator | everything, at the console |
-| Schedulers (`schedulers`, at first Claude; an application, or a window, which is known by its number from then on: another one of the same name is not meant) | what is a matter of weighing, at once: days, the size from which a list is written, free room, more projects, work roots and areas, more protection, rules between record and warn, limits for programs |
-| Everybody else | asks: `place config {set, reason}`. A scheduler or the operator decides, and whoever asked is told |
+| Local file or folder inside a protected tree, or an entire `keep` entry in the keep list | Releases immediately for 3 days across all sessions, recording the quoted user instruction in the change log |
+| Whole `final` or `tree` entry, custom operator-protected entry, or cloud path | Queues under **Folders > Settings requests** for operator approval |
+| Level `all`, built-in paths, Git data, project and work roots, registered `final` places, or folders holding separately protected descendants | Refused immediately with reason |
 
-Nobody but the operator takes a path out of the protected ones or lowers its level, touches `root`, `protected` and `read-only`, switches a rule off or all of them to record, opens a whole drive or something that is only read for writing (as an area, a work root or a project), puts weaker protection inside stronger, goes below 24 quiet hours, decides who clears old conversations, or has programs closed by themselves. Asked for by a session, this waits at the console.
+Each temporary release binds strictly to the protection entries active at approval time and the existing file or folder instance. Newly added rules, elevated protection levels, or recreated paths under the same name inherit full protection automatically, and renewing a release requires a fresh call. For the requesting session, a release also resolves ownership for an unregistered folder. `place plan` and `place clean` still enforce all remaining verification checks, so sole-copy files require `place backup` or console approval. **Folders > Released folders** lists active releases alongside their quoted rationale, and **Protect** revokes a release immediately. Calling `protect` takes effect immediately from any session.
 
-Before a change is made, and again before a request is granted, it is checked: the folder is there, the value is within its bounds, and the settings are those of now. Every change and request is written to `<data-dir>\places\config-log.jsonl` with who, when, why, before and after, and can be taken back at the console as long as nothing has changed it since.
+Built-in rules live in `src\mcp\place-policy.mjs`. Operators extend the list in the console; sessions may append paths while permanent removal from the list remains operator-only. Remote Zenodo records and GitHub branches have no delete path.
 
-`place config {}` shows the settings, `{show: ["days"]}` some of them, `{grant: "req_…"}`, `{refuse, reason}` and `{withdraw}` settle a request. Lists take one entry at a time: `{set: {areas: [{path, mode}]}}` adds or changes it, `{path, remove: true}` takes it out.
+## Tracked scope
 
-## Removing: ten checks
+AGORA scopes disk inspection strictly to operator-selected drives and folders under **Folders > Tracked scope**, with configured work areas and projects included automatically.
 
-| | Check | Who can let it pass |
+- **Read & write**: New folders inside the area satisfy the `area` rule, while drive-root restrictions remain active.
+- **Read-only**: Hooks block writes, moves, and deletions under the `read-only` rule except inside a working folder registered to the active session. The nearest configured ancestor determines the effective mode, allowing a writable subfolder inside a read-only tree.
+
+`acm-core survey` measures only names, byte sizes, and timestamps at low process priority, one folder at a time. Directories re-scan one day after new writes, weekly when idle, or on manual **Scan** requests. Drives outside tracked scope report free space only. Opening a folder in the console displays directory names immediately alongside the latest recorded sizes; paths protected at level `all` stay closed to browsing.
+
+## Settings authority and change log
+
+| Role | Permitted changes |
+| --- | --- |
+| Operator | Full configuration access in the console |
+| Schedulers (`schedulers`, initially Claude; bound by application or pinned window ID) | Immediate edits to retention days, manifest thresholds, low-space alerts, additional projects/work areas/scope entries, additional protected paths, `record`/`warn` rule toggles, and program load thresholds |
+| All other sessions | Submit proposals via `place config {set, reason}`; a scheduler or operator approves or rejects, and the caller receives the decision |
+
+Operator-only controls cover removing or weakening protected paths, modifying `root`/`protected`/`read-only`, disabling rules or toggling record-only mode, granting write access to an entire drive or read-only folder, lowering the quiet window below 24 hours, changing old-item cleanup authority, and enabling automatic process termination. Session requests for these fields route directly to the console **Settings requests** queue.
+
+Every change validates path existence, numeric bounds, and current state before taking effect. All edits and requests append to `<data-dir>\places\config-log.jsonl` with actor, timestamp, rationale, previous value, and new value, supporting one-click revert in the console when no subsequent edit touches the same field.
+
+Inspect settings with `place config {}` or `{show: ["days"]}`, and resolve requests with `{grant: "req_..."}`, `{refuse, reason}`, or `{withdraw}`. List updates operate per item: `{set: {areas: [{path, mode}]}}` adds or updates an entry, and `{path, remove: true}` deletes it.
+
+## Ten-point cleanup verification
+
+| # | Verification check | Override authority |
 | --- | --- | --- |
-| 1 | whose it is, and that it is over | operator |
-| 2 | nothing protected in, at or above it; the path leads through no link | nobody |
-| 3 | no other's place, no finished results in it, no lock file (an empty one counts), no worktree hanging on it | nobody |
-| 4 | no process, no job, nothing written in the last 24 hours | nobody |
-| 5 | no script or report of finished work reads or names it | nobody |
-| 6 | git: all commits on a branch or remote, nothing uncommitted | nobody |
-| 7 | each file can be made again, or lies elsewhere with the same check value, in a file of its own and not the same one by another way | operator |
-| 8 | it is not the copy for whose sake another one went | nobody |
-| 9 | links are undone, never entered; hard links counted apart | – |
-| 10 | nothing changed since the plan | a new plan |
+| 1 | Folder ownership verified and lifecycle closed | Operator |
+| 2 | Path and ancestors free of protected rules; path resolves directly without symlinks | None |
+| 3 | Free of other sessions' places, `final` results, lock files (including zero-byte locks), and dependent worktrees | None |
+| 4 | Free of active processes, active jobs, and writes within the past 24 hours | None |
+| 5 | Unreferenced by scripts or reports belonging to finished work | None |
+| 6 | Git commits pushed to a branch or remote with zero uncommitted changes | None |
+| 7 | Every file is rebuildable or duplicated elsewhere with matching checksum in a distinct file | Operator |
+| 8 | Folder is distinct from backup copies relied on by another cleanup | None |
+| 9 | Symlinks unlink without descending; hard links count separately | — |
+| 10 | Directory contents unchanged since plan creation | Generate new plan |
 
-`clean` takes the number of a plan, never a path or a pattern. From 1 GB or 5,000 files on, a written list (CSV, and one page to read) belongs to the plan. What only the operator may decide waits at the console: no answer is no consent. The folder is first renamed beside itself and then removed, so a removal that is broken off is finished later and never half done under the old name. Before it goes on after a break it compares what is there with what was written down; anything new stays and is told. The copies that stand in for what goes are reserved first: from then on they cannot be removed themselves.
+`place clean` accepts only a plan ID. Folders reaching 1 GB or 5,000 files generate a CSV manifest and human-readable summary alongside the plan. Operator-gated plans wait in the console **Pending approval** list until explicitly approved. Local removals first rename the folder beside its original path before deleting, ensuring interrupted cleanups resume cleanly without leaving half-deleted trees under the active path. Resumed cleanups re-verify contents against the recorded list and retain newly added files. Backup copies verified by check 7 are locked against deletion before removal begins.
 
-For check 5 the folders that scripts, tables and reports of the projects name are collected beforehand by a program of its own: the first time takes some minutes, later ones read only what changed. Content that many worktrees of a repository share is read once. Folders named temporary (`tmp`, `temp`, `pytest-of-…`) are left out unless something finished lies in one. Nothing is removed, and the plan says why, as long as the list is not there, is older than 15 minutes, was made of other projects than there are now, or a file of finished work or the scheduled tasks could not be read. What it cannot see: a path that a program puts together from parts.
+Check 5 relies on a background reference index built from project scripts, tables, and reports. Initial indexing takes several minutes; subsequent updates scan only changed files and deduplicate shared worktree contents. Temporary directories (`tmp`, `temp`, `pytest-of-...`) skip scanning unless they hold `final` outputs. Cleanup defers whenever the reference index is absent, older than 15 minutes, mismatched with current project settings, or blocked by unreadable finished-work files or scheduled-task definitions. Dynamically assembled string paths in scripts fall outside static reference indexing.
 
-At the console the operator agrees to the list that was on the screen. When it has changed since, nothing goes and the new list is shown. The removal goes on in the background: up to four folders of the bucket and three of Drive side by side, for most of their time goes by waiting for an answer, and those of this computer or of the supercomputer one after the other. Two of which one lies in the other never go at the same time. The page shows which are being removed, how far it is, and why one stayed. What is said of a folder last is what counts, also while it is being looked at: until its first file goes, **Keep** holds it, and so does a path that is protected again; both are asked once more right before that.
+Console approvals apply strictly to the previewed snapshot; any subsequent change aborts removal and refreshes the list. Approved cleanups run in the background (up to four concurrent B2 folders, three concurrent Drive folders, and sequential execution for local and supercomputer targets), preventing simultaneous operations on nested paths. Progress and per-folder hold reasons render live in the console. Clicking **Keep** or adding a protection rule stops an item right up until its first file is unlinked.
 
-A session that orders a large removal is answered after a minute and a half at the latest: the work goes on, and the same call says how far it is and in the end how it went, however often it is asked and also after a restart. That call never begins a second removal, for what lies there by then is not what was ordered away; a plan is carried out once, and a direct order for the bucket needs the same window's look at that folder of that bucket first (the call without `yes`), uses it up, and removes only the files that were seen then. While something is being removed from the bucket, no other bucket or key can be set. An empty folder of Drive counts as there; it is *gone* only when Drive says that there is no such folder, and after a removal Drive is asked.
+Large session-initiated removals return within 90 seconds while continuing in the background; repeating the same call polls progress and final status across restarts without launching duplicate runs. Each plan executes once. Direct B2 removals require a prior preview call (without `yes`) from the same window and delete exclusively the previewed file set while blocking bucket or key switches until complete. Empty Drive folders remain active until Drive confirms absence on post-removal verification.
 
-## Old conversations, caches and what is over
+## Old conversations, caches, and closed folders
 
-Twice a day, and when the operator asks, a program of its own lists what Claude, Codex, Antigravity and Grok keep of earlier conversations, the caches of some programs, and, from the register, folders that are closed and runs that ended, here and in the cloud. Nothing of it goes before the operator said so: for each order, for all orders of a session, or once for a group that AGORA clears by itself.
+Twice daily and on manual **Rescan**, a dedicated worker inventories old conversation logs from Claude, Codex, Antigravity, and Grok alongside program caches, replaced editor extensions, closed local folders, and finished cloud runs. Every deletion requires prior operator authorization, either per request, by granting AI authority for a group, or by enabling daily automatic cleanup.
 
-| Group | What it is | Old after | Who may order it at first |
+| Group | Contents | Default retention | Default authority |
 | --- | --- | --- | --- |
-| `claude-tasks`, `codex-tasks`, `agy-tasks`, `grok-tasks` | what sub-agents and command-line workers left | 30 days | operator |
-| `claude-talks`, `codex-talks`, `agy-talks`, `grok-talks` | the operator's own conversations | 90 days | operator |
-| `caches`, `extensions` | caches; versions of an editor's extensions it no longer uses | 0, 7 days | operator |
-| `logs` | what Claude, Codex, Grok, Antigravity, Cockpit Tools and npm wrote down about themselves, and crash dumps; one item for a day | 14 days | operator |
-| `folders` | places on this computer that are closed | 14 days | operator |
-| `cloud-runs`, `cloud-folders` | folders of runs that ended; places on B2 and Drive that are closed | 7, 14 days | operator |
+| `claude-tasks`, `codex-tasks`, `agy-tasks`, `grok-tasks` | Sub-agent and CLI worker transcripts | 30 days | Operator |
+| `claude-talks`, `codex-talks`, `agy-talks`, `grok-talks` | Personal operator conversations | 90 days | Operator |
+| `caches`, `extensions` | Program caches and superseded editor extensions | 0, 7 days | Operator |
+| `logs` | Daily grouped logs and crash dumps from Claude, Codex, Grok, Antigravity, Cockpit Tools, and npm | 14 days | Operator |
+| `folders` | Closed local working folders | 14 days | Operator |
+| `cloud-runs`, `cloud-folders` | Completed cloud run folders; closed B2 and Drive places | 7, 14 days | Operator |
 
-For each group the operator sets the days and who decides (`by`): `operator`, `ai` or `auto`. Where AI decides, a session clears what is old with `place old {group, clean: true}`; elsewhere the same call puts it before the operator. The operator's own conversations go by name only (`ids`) when a session orders it.
+Each group exposes configurable retention days and cleanup authority (`operator`, `ai`, or `auto`). Under `ai`, sessions clear expired entries via `place old {group, clean: true}`; under `operator`, the same call queues an approval card in the console. Session-initiated cleanup of personal conversations (`*-talks`) requires explicit item IDs (`ids`).
 
-`auto`: AGORA clears the group once a day, by the same checks as an order, and leaves the same table. Whatever number of days is set, what was used within 3 days (tasks, logs), 14 days (the operator's own conversations) or 7 days (the rest) stays. It waits until it is known what finished work names, and while the computer is full. Only the operator turns it on.
+Enabling `auto` schedules one daily cleanup pass using the full verification pipeline and CSV audit log. Hard safety floors preserve items used within 3 days (tasks and logs), 14 days (personal conversations), or 7 days (all other groups) regardless of configured retention days. Daily passes defer until reference indexing finishes and host load drops below high-load thresholds. Only the operator can enable `auto`.
 
-Of logs only files that are known as such by folder and name go (`x.log`, and what a program put aside: `x.log.1`, `x.log.2026-12-01`, `x.log.1.gz`), and of those only the ones that were in the list, unchanged, each looked at once more: one written in since stays, and so does one that came in later with an old date, one below a link, and one a program has open. The notes of a shell Claude goes on using are no logs and are not listed.
+Log cleanup matches explicit log directories and filenames (`x.log`, rotated `x.log.1`, dated `x.log.2026-12-01`, `x.log.1.gz`), re-checking every listed file right before removal to retain newly modified files, symlinked paths, and open file handles. Active shell logs used by Claude stay excluded from the inventory.
 
-Tasks are told from conversations by what each program writes itself (Codex's thread index, Claude's `entrypoint` and `subagents`, Antigravity's nesting depth and parent, Grok's `session_kind`). In Antigravity's command line a conversation counts as a task only when it was asked once, in the call that began it; one that was written to again or typed by hand is the operator's own. A record of Claude without a mark counts as a conversation; of the others, one that cannot be told is counted and never offered.
+Task vs. personal conversation classification relies on native client metadata (Codex thread index, Claude `entrypoint` and `subagents`, Antigravity nesting depth and parent ID, Grok `session_kind`). Antigravity CLI sessions classify as tasks only when executed as single-turn non-interactive invocations. Unmarked Claude records default to personal conversations; ambiguous records in other clients count in totals and stay excluded from cleanup offers.
 
-Only files the programs wrote for themselves go, each known by its name: of Claude the record, its title and the texts of tool results, of Antigravity the records. Pictures, documents, reports and everything else beside them stay, and so do the sub-agents of a conversation, which are items of their own.
+Cleanup removes only application-owned transcript files (Claude records, titles, and tool-result text; Antigravity session records), preserving companion images, documents, reports, and independently tracked sub-agent sessions.
 
-Right before it goes each one is looked at again. It stays when it is not where such a thing lies, a link is on the way, its files or their times changed since the list, it or one of its sub-agents was used again, a program has it open, the operator set it to stay, it or the conversation it belongs to is pinned, or a script or report of finished work names it. The programs' own lists and the marks to keep are read anew for each one, also when an order is carried on; a list that cannot be read keeps it. What belongs to a conversation used within the last day stays with it. A mark at the console also holds for the folder around it, by every way of removing. It is first renamed beside itself, which Windows refuses while a file in it is open, and then removed; an order that was broken off is carried on, each item looked at again; only what had been looked at where it was set aside is finished without that, each file of it known by its size, time and number on the disk; the rest is put back first. One that is a day old begins nothing more.
+Right before deleting an entry, AGORA re-validates expected parent path, absence of symlinks, unchanged file metadata, inactivity across the session and its sub-agents, zero open handles, absence of console **Keep** or pin flags, and zero references from finished work. Unreadable client indices or reference files halt removal for safety. Console **Keep** markers propagate to enclosing directories across all cleanup paths. Staging renames each target beside itself (`*.acm-clean-<order>`) so Windows rejects open files automatically; interrupted orders resume on restart by re-verifying staged items and restoring any unverified entries first without overwriting new files. Orders older than 24 hours stop starting new work.
 
-An order may wait for its turn, or for the next start of AGORA. When it begins it is asked about anew: whether it is still for the one who gave it to decide, old enough by the days and the clock as they are now, and, after ten minutes, named by no finished work. While that is not known the order waits. What was written up to the moment it might first have begun is read for that. A name that is in more files than can be told apart counts as named, a script with very many names may mean all that lies in the folders it names, and a file of finished work that could not be read keeps everything. Folders and runs go through the [ten checks](#removing-ten-checks) instead, the inner ones first; one that holds the only copy of something is put before the operator by itself, whoever gave the order. A run's folder goes whole: what is registered in it is not offered beside it.
+Queued orders re-check authority, retention age, and finished-work references upon launch. Folders and cloud runs run through the [ten-point cleanup verification](#ten-point-cleanup-verification) inside-out; folders containing sole-copy files route individually to operator approval. Run folders clean as a single unit. Every cleanup writes an itemized audit table to `<data-dir>\places\old\<order>.csv`. Source applications may keep stale empty titles in their own history lists after deletion.
 
-What is deleted is put aside first under another name (`*.acm-clean-<order>`) and looked at there. When that is broken off, what had not been looked at goes back at the next start, and never over something that took its name meanwhile. As long as anything lies aside the order is kept and taken up again: after an hour, then after twice as long each time, up to a day.
+## Write activity
 
-Every order leaves a table with what went, what stayed and why: `<data-dir>\places\old\<order>.csv`. A program's own list may go on showing the title of a conversation that is gone.
+Client hooks log one compact record per write, create, move, delete, or build event (client, window, directory, operation counts, and tool name, excluding prompts and full command strings). The gateway aggregates records daily by directory and joins them with the folder register, active processes, cloud jobs, and scheduled tasks under **Folders > Write activity**, paired with **Disk usage** and **Pending review**. Sessions query write provenance via `place where {path}` (owner, writers, active processes), `place where` (caller's own writes), and `place list {todo: true}` (leftover folders). Writing into another window's directory triggers a one-time advisory notice without blocking execution. Write records retain for 365 days and export to CSV.
 
-## Who writes where
+Expanding any directory reveals recent file edits, disk size, recent writers, and active processes. Enabling **Track growth** samples directory size every 10 minutes (up to 20 tracked folders; inactive folders detach after 14 days) to plot growth trends.
 
-The hook leaves one line for each call that writes, makes, moves, removes or builds something: client, window, folder, counts and the name of the tool, never a prompt or a whole command. The gateway adds them up by day and folder and joins them with the register, the running programs, the jobs and the scheduled tasks. The console shows it under **Who writes where**, with what each drive holds and what is left to tidy; a session asks with `place where {path}` (whose it is, who writes there, what runs there) or `place where` (what it wrote itself), and `place list {todo: true}` gives what is left over. A session that writes into another window's folder is told so once. Nothing of this holds anybody up. The record is kept 365 days and can be exported as a table.
+## Background programs
 
-One folder can be looked at more closely: the files that changed last, its size, who else writes there, which programs work in it. A folder that is followed is measured every ten minutes (20 at most; one nobody writes in for two weeks is let go), so that its growth can be drawn.
+`acm-core programs` samples CPU, GPU, and memory every minute and attributes processes to owning sessions via process-tree lineage and session environment markers, recording only executable and script names.
 
-## Programs in the background
-
-Once a minute `acm-core programs` measures what runs: processor, graphics card, memory, and which program of the sessions it belongs to, by what started it and by the mark a conversation leaves on all it starts. Of a command line it tells the program's and the script's name, nothing more.
-
-| State | When | What happens by itself |
+| State | Trigger condition | Automatic action |
 | --- | --- | --- |
-| heavy | 40 % of the processor or 60 % of the graphics card for 10 minutes, a quarter of that on a computer that is full, or 30 % of the memory | it gives way to others (lower priority), and its window is told once that the cloud is the place for it |
-| steady | it has kept most of a processor core busy for 3 hours without a pause of a minute and a half | its window is asked once whether it is still wanted or runs in a circle; what it read and wrote meanwhile is said |
-| left behind | its conversation is over, and it has used neither processor nor disk for 2 hours | it is ended, under all of the conditions below; otherwise it is shown |
-| idle | the same, and its conversation is still there | its window is told once, where it holds 500 MB of memory or 300 MB of the graphics card |
+| High load | 40% CPU or 60% GPU for 10 minutes (one-fourth threshold under host saturation), or 30% memory | Lowers process priority and sends one cloud-offload notice to the owning window |
+| Sustained full core | Near-full single CPU core for 3 hours with no 90-second pause | Prompts the owning window once with cumulative I/O stats to verify progress |
+| Stalled | Owning conversation ended with zero CPU and disk activity for 2 hours | Auto-terminates when all strict criteria below hold; otherwise flags in console |
+| Long idle | Owning conversation remains open with zero activity for 2 hours | Sends one advisory notice when holding at least 500 MB RAM or 300 MB VRAM |
 
-**On a busy computer the sessions' programs give way at once.** From 15 % below the line of the full processor on, whatever the sessions started and takes half a core or more goes behind what the operator works with (lower priority), and all of it together is kept to a part of the processors: 85 % as it is set at first, 25 to 100 on the page. The rest stays free for the desktop, so that a build with as many compilers as there are processors does not bring the computer to a stop. What such a program starts from then on does the same by itself. While the computer is busy this is looked at every 15 seconds and not only once a minute. It goes only as far as **lower its priority** is chosen for what takes too much; left out are programs with a window, helpers of an application, what was said to be left alone, AGORA itself, and a program that chose its processors. None gets more than it had, one that was lower already stays so, and nothing is said of it: on a computer that is free it costs them nothing. It is written to the log as `gave way`. Conversations that AGORA starts itself run with the lower priority from the beginning.
+**Immediate priority yield under load.** Once host CPU reaches within 15 percentage points of the high-load threshold, session-launched processes using at least half a core drop to lower priority and share a configurable CPU affinity cap (default 85%, range 25%–100%). Remaining capacity stays reserved for desktop interactivity so parallel builds keep the host responsive. Child processes inherit the lowered priority, and checks tighten to every 15 seconds while load stays high. Yielding activates when **High-load action** is set to **Lower priority**, excluding windowed apps, application helpers, exempted programs, AGORA processes, and processes with custom CPU affinity. Yield events record as `gave way`, and AGORA-launched sessions start at lowered priority automatically.
 
-One that was left behind is ended only when it is the remains of a script (a shell, Python, Node and the like, no other program), nothing can call it, it has no window, waits for no timer, holds at least 500 MB of memory or 300 MB of the graphics card, its conversation was not heard of for the same two hours, and a new look right before says the same of it. What holds less is no burden and may be a script that sleeps until tomorrow: it is listed, and ended by hand. What belongs to another conversation below it stays. Hours in which nobody looked, as when the computer slept, do not count, and nothing is done until the operator's settings were read.
+Automatic termination targets strictly orphaned script processes (shells, Python, Node, and similar interpreters) with zero listening sockets, zero visible windows, zero active timers, at least 500 MB RAM or 300 MB VRAM, two hours of conversation silence, and confirmation on a fresh check right before termination. Smaller processes stay listed for manual review. Sub-processes belonging to another active conversation remain untouched. System sleep intervals exclude from idle timers, and automation waits until operator settings load.
 
-The limits and what happens by itself are set on the page **Running**. Only the operator turns on that programs are ended; it is on at first for those left behind, and **Only tell** switches it off. What was told to be kept is left alone from then on, also after it was started anew in the same folder. Helpers an application runs itself, Windows, the applications and AGORA are never ended. Programs no session started are shown, and at the operator's order asked to close, as by their own cross.
+Thresholds and actions live under **Running > Background programs > Thresholds & actions**. Automatic termination defaults on for stalled script orphans and switches off under **Notify only**; enabling automatic termination remains operator-only. Exempting a program persists across restarts in the same directory. System services, AI client apps, and AGORA processes remain excluded from termination; external apps surface for polite close requests (**Request close**).
 
-A session sees and ends its own: `place programs {}`, `{end: id}`, `{keep: id}`; a scheduler those of all sessions. Whose it is goes by the numbers of session and window, not by names; what somebody else said to keep is not ended by a session. `running_load` says what the computer has left, in `cores_free` how many processors: whoever starts a build or tests takes no more than that. Every act is written to `<data-dir>\places\programs-log.jsonl`.
+Sessions inspect and manage their own processes via `place programs {}`, `{end: id}`, and `{keep: id}`; schedulers manage across sessions. Ownership binds to session and window IDs, and another session's exemption blocks termination. `running_load` reports available `cores_free` for parallel build sizing. All program actions log to `<data-dir>\places\programs-log.jsonl`.
 
-## When AGORA does its own heavy work
+## Background task pacing
 
-Counting folders, listing old conversations, reading what finished work names, checking results, clearing: all of it weighs on the computer the sessions work on. So it is done one piece at a time, and the sessions and the operator come first ([pace.mjs](../src/mcp/pace.mjs)).
+Directory scans, expired-item inventories, reference indexing, output verification, and cleanups share CPU and memory with interactive work. AGORA serializes these internal jobs through [pace.mjs](../src/mcp/pace.mjs), prioritizing operator actions and active sessions.
 
-Every ten seconds it is looked how busy the processor is (the mean of half a minute) and how much memory is free. The computer counts as full from 85 % of the processor on, or with less than 8 GB free (never more than 15 % of what is built in); both are set on the page **Running**. What programs may still ask for counts as well as what is free: with less than 12, 8 or 4 % of it left memory is short, full, or at its limit, for from there on programs fail, whatever is free. Fuller counts at once, emptier after half a minute.
+Every 10 seconds, AGORA evaluates 30-second mean CPU and free memory. The host enters high load above 85% CPU or below 8 GB free RAM (capped at 15% of installed RAM), configurable under **Running > Background programs**. Commit-limit headroom also applies: falling below 12%, 8%, or 4% remaining commit capacity marks memory short, full, or at limit. Load escalation applies immediately; recovery requires 30 seconds of sustained headroom.
 
-| Kind | What | On a full computer | At its limit | Waits at most |
+| Priority class | Tasks | Under high load | At memory limit | Maximum deferral |
 | --- | --- | --- | --- | --- |
-| asked | somebody waits for it: a count, a list, a removal; two at a time | goes on | waits | 1 minute, 5 when memory is short |
-| turn | a conversation started for an urgent message | goes on | waits | 2 minutes, 15 when memory is short |
-| due | what was broken off, results that are checked | waits | waits | 30 minutes, 2 hours |
-| upkeep | sizes, surveys, lists, names, automatic clearing | waits | waits | 6 hours, 24 hours |
+| `asked` | Interactive requests (scans, listings, cleanups; up to 2 concurrent) | Runs | Waits | 1 min (5 min when memory short) |
+| `turn` | Urgent-message conversation wakes | Runs | Waits | 2 min (15 min when memory short) |
+| `due` | Interrupted cleanup resumes and result checks | Waits | Waits | 30 min (2 h when memory short) |
+| `upkeep` | Routine sizing, surveys, inventories, reference scans, daily auto-cleanup | Waits | Waits | 6 h (24 h when memory short) |
 
-Among those that wait the one that waits longest goes first; it is kept and begins by itself as soon as there is a place, so what comes back every minute puts nothing off for ever. What was put off goes at once when somebody asks for it, and nothing is left out of a check because it came later. The page **Running** shows what AGORA takes itself and what waits, and `running_load` tells a session when the computer is full.
+Deferred tasks run FIFO by longest wait as soon as capacity clears, preventing recurring one-minute jobs from starving older work. Interactive requests promote matching deferred tasks immediately, and deferrals preserve every verification step. The **Running** page displays AGORA's own CPU/RAM overhead and deferred queue, while `running_load` exposes host load state to sessions.
 
-What it keeps small besides: one process looks over the programs and stays; who runs what is looked at once for all who ask; a folder that did not change is measured more and more rarely, down to once a day; the list of names is made anew when a removal needs it, otherwise twice a day, in pieces and with a limit of memory; the service's log is begun anew at a start once it is over 4 MB, and the records of the hooks at 2 MB.
+Additional footprint controls keep overhead low: a single persistent worker handles program sampling, process lists share across concurrent callers, unchanged directory scans back off up to once daily, reference indexing runs in memory-bounded chunks on demand or twice daily, service logs rotate on startup past 4 MB, and hook logs rotate past 2 MB.
 
 ## Backups
 
-One object, one copy. The new one is written, read back with check values, compared in size with the last (less than half is refused without `accept_smaller`), and only then the earlier one goes, unless it was said to stay (`place keep`, up to ten years: the date is when it is asked about again, nothing goes by itself then). What was looked at is sent, by name: a file that comes into the folder meanwhile is not. When any step fails the new copy is taken away and the earlier one stays. Files with keys or sign-ins in them are not sent; they are named by path alone. In files of settings (`.env`, `config.toml`, `settings.json`, `mcp.json` and the like) the name in front of a value tells a key, whatever its shape.
+Backups follow a single-latest-copy model. AGORA uploads the new snapshot, verifies checksums, compares total size against the prior snapshot (rejecting >50% shrinkage unless `accept_smaller` is set), and deletes the older copy only after verification succeeds—unless pinned with `place keep` (up to 10 years, prompting for review on expiry). Uploads snapshot the exact previewed file list, excluding files added mid-transfer. Any failure removes the partial upload and keeps the prior copy intact. Files containing credentials skip upload and record path-only placeholders; inside config files (`.env`, `config.toml`, `settings.json`, `mcp.json`), key-like field names trigger credential detection regardless of value format.
 
-From 1 GB or 5,000 files on the first call sends nothing: it says how much would go, where to, the largest files, what it replaces, and how many archives are in it, which nobody looks into. `yes: true` sends it. A word an operation does not know is refused, not passed over, and nothing is done. What is left on B2 of uploads that broke off is cleared after a failure at once, and once a day below `90_ARCHIVE/backup`, each by its number: versions that came out whole are not touched.
+Backups reaching 1 GB or 5,000 files preview size, destination, largest files, replaced copy, and opaque archive count on the first call, requiring `yes: true` to execute. Unknown parameters return an error immediately without performing work. Aborted B2 multipart uploads purge immediately after failure and daily under `90_ARCHIVE/backup` by upload ID while leaving completed snapshots intact.
 
-## The cloud
+## Cloud storage rules
 
-Runs of `compute_exec` carry `purpose`, `keep` (`final`, `support`, `trial`), `supersedes` and `clean_when_done`. Without `keep` a run is a trial of seven days. Its work folder goes at the end when that was said at its start and its results are confirmed by check values, not by size alone. Drive is asked who can open a folder before anything is sent there: one that anyone with the link can open is refused unless the call says `public: true`. On Drive a removal goes to the trash (30 days); on B2 and on the supercomputer it is final, and the plan says so. The first level of the cloud is the operator's, like the root of a drive: the bucket, Drive, any configured top folder in both (`cloud_tops`), and the home folders on the supercomputer. A call of `compute_exec`, `b2_call`, `hpc_call` or `colab_call` that would make something new there is refused and told where to go; what exists is written into as before. Looked at are the paths the call names and the commands and programs written into it. When the cloud does not say within 15 seconds what is there, the call goes on. The jobs of a list are looked at one by one: one that is refused does not hold up the others.
+`compute_exec` runs accept `purpose`, `keep` (`final`, `support`, `trial`), `supersedes`, and `clean_when_done`. Runs without `keep` default to 7-day trials. Automatic work-folder cleanup at run completion runs only when requested at launch and after checksum verification of outputs. Before uploading to Drive, AGORA inspects folder permissions and blocks public link-shared folders unless `public: true` is passed. Drive deletions move to Trash (30-day recovery); B2 and supercomputer deletions are permanent and flagged as such in plans. Cloud top levels mirror drive roots: the bucket root, Drive root, configured `cloud_tops`, and supercomputer home directories. Calls to `compute_exec`, `b2_call`, `hpc_call`, or `colab_call` that would create top-level entries fail with guidance to the proper subfolder while writes to existing folders proceed. Inspection covers explicit arguments and inline commands; if cloud listing times out after 15 seconds, the call continues. Batch job lists validate independently so one rejected job leaves valid siblings unaffected.
 
-A removal asked for directly (`b2_call remove`, `compute_exec clean`, `hpc_call files` with `delete` or `move`) asks the register first. What is registered goes by `place plan` and `clean` (`BY_PLACE`); what the operator set to stay, what is kept, protected or finished, and the copy for whose sake another one went, does not go this way at all (`STAYS`). Anything else goes as before. When the register does not answer nothing is removed. The same is asked when the operator deletes or moves files of the supercomputer on its page; a path there counts by what it is behind a link as well. An account of the supercomputer is a way in and no other place: a copy is the same copy by whichever account it is named. Not seen are script files, paths put together from variables, and programs that reach the cloud without AGORA; `rclone` on this computer is recorded under `cloud-path`.
+Direct cloud deletions (`b2_call remove`, `compute_exec clean`, `hpc_call files` delete/move) query the folder register first. Registered places route through `place plan` and `place clean` (`BY_PLACE`); kept, protected, `final`, or backup-basis targets block immediately (`STAYS`). Unregistered targets proceed normally, and register unavailability halts deletion. Console supercomputer deletes and moves run the same checks across resolved symlinks, treating multiple cluster accounts as views of the same underlying storage. External script files, variable-constructed paths, and non-AGORA clients fall outside call inspection, while host `rclone` commands log under `cloud-path`.
 
-From the bucket it is gone for good, so every removal there, by a session or at the page **B2**, is compared with the same path on Drive first. The preview says how many files Drive does not hold the same (`only_copy`; without a check value on both sides a file counts as not the same), and they go only when that number is given with the yes. The list is asked of B2 itself, a second or two for some thousand files; what cannot be told for certain that way is asked of `rclone`. A check value the sender only claimed (`unverified:`) is none. Right before it goes the folder is read once more, and stays when one file is another by now, or when another bucket was set meanwhile. What in it still waits to be copied to Drive is told by where it lies, not by its name, and holds it. The files then go sixteen at a time. What cannot be listed whole is not removed, nor what holds sealed data further down. While Drive cannot be read only the operator can let it go, at that page. As long as such a removal is under way nothing else is removed for the sake of that copy.
+Because B2 deletions are permanent, every bucket removal (session or **B2** console page) compares target files against the matching Google Drive path first. The preview reports the count of B2-only files (`only_copy`, counting mismatched or unverified checksums as distinct), and execution requires echoing that exact count alongside confirmation. Listing queries B2 directly in 1–2 seconds for thousands of files and falls back to `rclone` when needed, ignoring sender-supplied `unverified:` hashes. Pre-removal re-reads abort on any file change or bucket switch. Active Drive transfer queues match by storage location and hold pending folders automatically. Confirmed files delete 16 in parallel. Incomplete listings and nested sealed datasets block removal; during Drive outages, only console operator actions can proceed. Active B2 removals lock that path from serving as a backup copy for parallel cleanups.
 
-Folders in the bucket that grow by more than 50 GB, or that appear with more than 1 GB, and have no owner are told.
+Unowned bucket folders growing past 50 GB or appearing above 1 GB are reported and registered automatically with a provisional kind: `work` under raw and staged trees (`10_RAW`, `20_STAGED`), allowing verified subfolders to clear once Drive holds matching copies, and `support` elsewhere. Claiming the folder sets its final kind once via `place claim {place, kind}` (`work`, `trial`, `cache`, or `support`), while whole-folder removal remains operator-approved. Empty verified run outputs do not hold a folder open. B2's removal log (`<data-dir>\b2\removed.json`, retaining the last 2,000 entries) records `same_on: "drive"` when Drive confirmed matching files at the same path, `only_copy` for unverified or B2-only counts, and the `plan` ID for plan-based cleanups.
 
-**Which folders there are.** The setting `cloud_classes` names a list of the folders below the one that holds all, two levels deep: a CSV file with the columns `path`, `stores` (`drive`, `b2` or both) and `status`; only `active` ones are written into. It is a `.csv` file of this computer of at most 1 MB, and none that is protected. `b2_call`, `hpc_call`, `compute_exec`, `colab_call` and `rclone` in a shell are held against it before they send, in each store they really send to. What is not in it is told with the nearest right place and goes on (`path_note` in the answer); set to refuse, the rule `cloud-class` sends nothing. What lies there from before stays readable. A new kind of data is a new line in the list; AGORA knows no names of its own, reads the file again when it changed, and keeps the last good one when it cannot be read. Without a list nothing is checked.
+**Cloud folder allowlist (`cloud_classes`).** Operators can point `cloud_classes` to a local unprotected `.csv` file (up to 1 MB) with columns `path`, `stores` (`drive`, `b2`, or both), and `status` (`active` entries allow writes) defining valid first- and second-level cloud folders. `b2_call`, `hpc_call`, `compute_exec`, `colab_call`, and host `rclone` commands check each destination store against the list. Unlisted targets receive the nearest valid path in `path_note` under `warn` mode, or block under `deny` mode. Existing data remains readable. AGORA reloads the file on change, retains the last valid table if a read fails, and skips allowlist checks when unset.
 
-## What each client can be stopped from
+## Client hook coverage
 
-Measured with a harmless probe in a live session unless noted.
+Verified with live non-destructive probes unless noted.
 
-| Client | Shell | File writes | Sub-agents | Not covered |
+| Client | Shell | File writes | Sub-agents | Limitations |
 | --- | --- | --- | --- | --- |
-| Claude desktop | refused, also in bypass mode and inside sub-agents | refused | refused, or given a folder | what a script does inside itself |
-| Codex (`codex exec` and the desktop app) | refused, also with full access | refused (`apply_patch`) | the task text is sealed: the folder is added at its start, not refused | calls made by sub-agents: not verified; code run in its own JavaScript tool (`node_repl`). New or updated hooks require one-time operator approval in Codex **Settings > Hooks**. A worker under another account folder (`CODEX_HOME`) has the hooks of that folder: none, where nobody set them up |
-| Grok Build | refused | refused | refused | as above, scripts |
-| Antigravity | refused | refused | refused | as above, scripts |
-| Scheduled tasks, double-clicked scripts, the operator's own windows | – | – | – | no hook: the round finds what they leave |
+| Claude Desktop | Blocked (including bypass mode and sub-agents) | Blocked | Blocked or assigned a folder | Internal actions inside executed scripts |
+| Codex (`codex exec` and Desktop) | Blocked (including full access) | Blocked (`apply_patch`) | Prompt immutable; prepends folder context | Sub-agent tool calls unverified; built-in `node_repl` JS tool uncovered. New or updated hooks require one-time approval in Codex **Settings > Hooks**. Alternate `CODEX_HOME` profiles use that folder's own hooks. |
+| Grok Build | Blocked | Blocked | Blocked | Internal actions inside executed scripts |
+| Antigravity | Blocked | Blocked | Blocked | Internal actions inside executed scripts |
+| Scheduled tasks, manual scripts, interactive shells | — | — | — | Covered by one-minute shallow scans |
 
-The hook reads the text of a command: shells, `find`, `git`, `rclone`, archives, and short Python or Node programs written into it. It does not read script files, and a path it cannot tell is recorded, not refused. Of the environment it reads only the variables that name folders.
+Hooks parse shell command text including `find`, `git`, `rclone`, archive tools, and inline Python/Node snippets, reading folder-related environment variables only. External script files remain unparsed, and ambiguous paths log without blocking. Every client allows a call to proceed if its hook errors or times out, which the one-minute scan catches.
 
-Every client lets a call through when its hook fails or takes too long. That is why there is a round.
+## Failure behavior
 
-## When something fails
+- **Service stopped or rules cache older than 200 seconds**: `root` and `protected` continue blocking from the local rules cache; remaining rules log and pass.
+- **Missing or corrupt local rules cache**: Built-in `root` and `protected` rules enforce directly.
+- **Hook runtime failure**: Tool call proceeds without interruption.
+- **Unreadable process list, Git status, Drive, or B2 state**: Affected verification check fails and deletion halts.
 
-- Service not running, rules older than 200 seconds: `root` and `protected` go on refusing from the local copy; all else passes and is logged.
-- No local copy, or a damaged one: the built-in rules for `root` and `protected`.
-- The hook itself fails: the call passes.
-- The list of processes, git, Drive or B2 cannot be read: the check counts as not passed, and nothing is removed.
+## Adopting pre-existing folders and keep lists
 
-## Taking over what was there before
-
-On its first round the service registers the first level of drive roots, worktrees, `_coordination` and the bucket as *from before*. Only the operator lets those go. To take over a keep list or a ledger of worktrees:
+On its first scan, the service registers existing top-level drive roots, worktrees, `_coordination`, and bucket directories as *Pre-existing*, requiring operator approval before removal. Import existing keep lists or worktree ledgers via CLI:
 
 ```powershell
-node scripts\place-import.mjs --keep <KEEP_LIST.csv>                                  # shows what would be protected
+node scripts\place-import.mjs --keep <KEEP_LIST.csv>                                  # preview protected paths
 node scripts\place-import.mjs --keep <KEEP_LIST.csv> --yes
 node scripts\place-import.mjs --ledger <worktrees.csv> --owner <window> --under <folder> --yes
 ```
 
-The keep list is long, so the page looks through it: **Settings → Protection → Keep list**. There the operator lifts a single path, for one that was moved away, say. It is written down and can be taken back under **Changes**. No session can ask for it.
+Browse and filter large keep lists under **Folders > Settings > Protection > Keep list**. Releasing an individual path records an undoable entry under **Changes** and remains operator-only.
 
-## Files and settings
+### Release lists
 
-| What | Where |
+Keep lists often protect entire cloud directories containing intermediate artifacts alongside deliverables. To clear a bounded subset, a session submits a CSV manifest for single-step operator approval:
+
+```
+place config {"release": "<path>\\list.csv", "reason": "checkpoints of finished runs"}
+```
+
+Required columns are `store` (`b2` or `drive`), `path`, `bytes`, and `files`. Folder entries end with `/` and specify their file count in `files`; single-file entries leave `files` blank. Optional columns `paper`, `kind`, `what`, `stays_elsewhere`, `evidence`, and `rebuild` populate the operator review view, while rows carrying a value in `wait_for` are deferred automatically. Each CSV accepts up to 10,000 rows.
+
+1. **Validation on submission.** Every path must sit at least two levels below a cloud top folder. Rows targeting sealed datasets, operator-kept items, custom or built-in protected paths, registered/kept/`final` places, active folders owned by other windows, or files referenced by finished work are excluded with reasons. Excluding any child row excludes its enclosing folder row as well. Tables and notes located in the same `_coordination` directory as the CSV count as sorting notes.
+2. **Operator review.** **Folders > Release lists** groups eligible items by paper, kind, and run. The operator approves the list in full, excludes selected groups, or rejects it. Approvals stay valid for 14 days while keeping all protection rules intact and all unlisted paths protected.
+3. **Verified background removal.** Either the submitting window (`place clean {"release": "rel_..."}`) or the operator starts execution. Each item re-verifies immediately prior to deletion, retaining items whose type, size, or file count changed, items modified after list creation, paths touched by active jobs, and Drive paths with duplicate sibling names. B2 deletions remove all object versions permanently; Drive deletions move items to Trash for 30 days.
+4. **Audit log and recovery.** `<data-dir>\places\releases\<id>.csv` logs per-item outcomes and hold reasons. Execution can stop at any point, pauses after three consecutive errors, and resumes automatically after a service restart.
+
+## Files and environment variables
+
+| Purpose | Path or variable |
 | --- | --- |
-| Register and its history | `<data-dir>\acm.db` |
-| The copy the hooks read | `<data-dir>\places\rules.json` |
-| What hooks noted: rule, act, path, window; never a prompt or a whole command | `<data-dir>\logs\places.jsonl` |
-| Plans and lists | `<data-dir>\places\plans` |
-| Who wrote where, a file a day | `<data-dir>\places\ledger` |
-| The list of old conversations, what is set to stay, the orders and their tables | `<data-dir>\places\old` |
-| How full the named folders are; the folders that are followed | `<data-dir>\places\survey`, `follow.json` |
-| Requests to change settings, and every change | `<data-dir>\places\config.json`, `config-log.jsonl` |
-| Programs: since when they do nothing, what is kept, what was done | `<data-dir>\places\programs.json`, `programs-log.jsonl` |
-| What the projects' scripts and reports name (check 5), and what was read for it | `<data-dir>\places\refs.json`, `refs.json.seen` |
-| `ACM_PLACES=off` | leaves the rounds out |
-| `ACM_PROGRAMS=off` | leaves the watch over programs out |
-| `ACM_PLACES_INTERVAL_MS` | time between rounds, 60,000 by default |
+| Folder register and audit history | `<data-dir>\acm.db` |
+| Local rules snapshot read by hooks | `<data-dir>\places\rules.json` |
+| Hook audit log (rule, action, path, window) | `<data-dir>\logs\places.jsonl` |
+| Cleanup plans and CSV manifests | `<data-dir>\places\plans` |
+| Daily folder write ledgers | `<data-dir>\places\ledger` |
+| Expired-item inventories, keep flags, and cleanup CSVs | `<data-dir>\places\old` |
+| Release lists, items, and outcomes | `<data-dir>\places\releases` |
+| Tracked-scope sizes and growth history | `<data-dir>\places\survey`, `follow.json` |
+| Pending settings requests and change log | `<data-dir>\places\config.json`, `config-log.jsonl` |
+| Background program state, exemptions, and action log | `<data-dir>\places\programs.json`, `programs-log.jsonl` |
+| Finished-work reference index (check 5) | `<data-dir>\places\refs.json`, `refs.json.seen` |
+| `ACM_PLACES=off` | Disables one-minute folder scans |
+| `ACM_PROGRAMS=off` | Disables background program monitoring |
+| `ACM_PLACES_INTERVAL_MS` | Scan interval in milliseconds (default `60000`) |

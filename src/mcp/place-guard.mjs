@@ -69,11 +69,21 @@ export function diskOf() {
   };
 }
 
+/** Which file or folder stands at a path, whatever it is called: undefined when none does. */
+export function fileAt(path) {
+  try { const { dev, ino } = statSync(path, { bigint: true }); return `${dev}:${ino}`; } catch { return undefined; }
+}
+/** Of what was let go by name what is still the same: something new under the old name was not meant. */
+export const stillOpen = (opened = []) => opened.filter((each) => each.file === undefined || [undefined, each.file].includes(fileAt(each.key)));
+
 /** The rules as the gateway left them: {at, policy, places, off}; with built-in ones when they cannot be read. */
 export function rulesOf(dataDir, { home = homedir(), temp = tmpdir() } = {}) {
   try {
     const kept = JSON.parse(readFileSync(join(dataDir, 'places', 'rules.json'), 'utf8'));
-    if (Array.isArray(kept.policy?.protected) && kept.policy.protected.length > 0 && Array.isArray(kept.places)) return kept;
+    if (Array.isArray(kept.policy?.protected) && kept.policy.protected.length > 0 && Array.isArray(kept.places)) {
+      if (kept.policy.opened?.length > 0) kept.policy.opened = stillOpen(kept.policy.opened);
+      return kept;
+    }
   } catch { /* none yet, or damaged */ }
   return { at: 0, policy: compiled(policyOf(null), { home, temp }), places: [], built_in: true };
 }

@@ -11,7 +11,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
-import { archiveScript, copyScript, fetchScript, parseTarget, remoteOf, startExec } from '../../src/mcp/exec.mjs';
+import { archiveScript, copyScript, fetchScript, listing, parseTarget, remoteOf, startExec } from '../../src/mcp/exec.mjs';
 import { judgeSums } from '../../src/mcp/b2.mjs';
 import { TOOLS } from '../../src/mcp/tools.mjs';
 
@@ -263,6 +263,23 @@ test('targets and Drive folders are read as written', () => {
   assert.equal(remoteOf('gdrive:work', 'a/b'), 'gdrive:work/a/b');
 });
 
+test('a listing of Drive is read as it comes, however long, and one that is not whole is none', async () => {
+  const says = (program, timeout = 20_000) => listing(process.execPath, ['-e', program], { windowsHide: true }, timeout);
+  const line = (name) => `{"Path":"${name}","Name":"x","Size":5,"ModTime":"2027-01-01T00:00:00Z","Hashes":{"sha1":"${'a'.repeat(40)}"},"ID":"${'i'.repeat(200)}"}`;
+  // More than 16 MB of it: that was the most a listing could hold.
+  const many = await says(`process.stdout.write('[\\n'); let out = []; for (let at = 0; at < 60000; at += 1) out.push(${JSON.stringify(line('NAME'))}.replace('NAME', 'é/' + at)); process.stdout.write(out.join(',\\n') + '\\n]\\n');`);
+  assert.deepEqual([many.entries?.length, many.entries?.[59999]], [60000, { Path: 'é/59999', Size: 5, ModTime: '2027-01-01T00:00:00Z', Hashes: { sha1: 'a'.repeat(40) } }], many.why);
+  assert.deepEqual([(await says("console.log('[]')")).entries, (await says("console.log('[\\n]')")).entries, (await says(`console.log('[' + ${JSON.stringify(line('b'))} + ']')`)).entries.length], [[], [], 1]);
+  const cut = await says(`console.log('[\\n' + ${JSON.stringify(line('b'))} + ',')`);
+  assert.deepEqual([cut.entries, /cut short/.test(cut.why)], [undefined, true], 'what it leaves out would count as not there');
+  assert.match((await says("console.log('[\\n{\"Path\":')")).why, /could not be read/);
+  // Nothing at all, an entry outside a list, two lists one after the other: of a file that is gone by the second the first would still speak.
+  for (const odd of ["''", JSON.stringify(line('b')), `'[' + ${JSON.stringify(line('b'))} + ']\\n[]'`, `'[\\n' + ${JSON.stringify(line('b'))} + '\\n[\\n]'`]) assert.equal((await says(`console.log(${odd})`)).entries, undefined, odd);
+  const refused = await says(`console.log('[\\n' + ${JSON.stringify(line('b'))} + '\\n]'); console.error('rate limit'); process.exitCode = 5`);
+  assert.deepEqual([refused.entries, refused.code, refused.why], [undefined, 5, 'rate limit']);
+  assert.match((await says('setTimeout(() => {}, 60000)', 300)).why, /no whole answer/);
+  assert.match((await listing(join(here, 'no-such-program'), [], {}, 5000)).why, /ENOENT/);
+});
 test('compute_exec is one gateway tool whose description stays short', () => {
   const tool = TOOLS.find((entry) => entry.name === 'compute_exec');
   assert.ok(tool);

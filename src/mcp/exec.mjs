@@ -20,7 +20,7 @@
 //      folder is. It removes nothing by itself: a session decides that with op clean, which shows
 //      what would be lost, checks Drive anew, takes only what is at least clean_over_gb and
 //      records it (kind remove).
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -55,6 +55,43 @@ const GOOGLE = 'https://www.googleapis.com';
 // The script may hold a key lent to the run: it is handed to the shell in its environment (which only the
 // process's own user reads) and taken out of it at once, never as an argument, which every user of a machine can list.
 export const CLI_UNREACHED = 255;
+/**
+ * What `rclone lsjson` says of a folder, read as it comes: {entries}, or {code, why} when that is no whole list. It writes
+ * an entry a line, and of each only what is used here is kept: the names of some hundred thousand files would else be one
+ * text of 60 MB. One that was cut short is no list: what it leaves out would count as not there.
+ */
+export function listing(exe, args, options, timeout) {
+  return new Promise((done) => {
+    const entries = [];
+    let rest = '';
+    // Before the list, in it, after it: what is not one whole list says nothing.
+    let part = 'before';
+    let fault;
+    let why = '';
+    const add = ({ Path, Size, ModTime, Hashes }) => entries.push({ Path, Size, ModTime, Hashes });
+    const take = (line) => {
+      const text = line.trim();
+      if (text === '' || fault !== undefined) return;
+      try {
+        if (part === 'before' && text === '[') part = 'in';
+        else if (part === 'before' && text.startsWith('[')) { JSON.parse(text).forEach(add); part = 'after'; } else if (part === 'in' && text === ']') part = 'after';
+        else if (part === 'in') add(JSON.parse(text.replace(/,$/, '')));
+        else throw new Error(part === 'before' ? 'it does not begin with a list' : 'something comes after the list');
+      } catch (error) { fault = `its answer could not be read: ${error.message}`; }
+    };
+    const child = spawn(exe, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    const late = setTimeout(() => { fault = `no whole answer within ${Math.round(timeout / 60_000)} minutes`; child.kill(); }, timeout);
+    child.stdout.setEncoding('utf8').on('data', (more) => { const lines = (rest + more).split('\n'); rest = lines.pop(); lines.forEach(take); }).on('error', (error) => { fault = error.message; child.kill(); });
+    child.stderr.setEncoding('utf8').on('data', (more) => { why = (why + more).slice(-2000); }).on('error', () => undefined);
+    child.on('error', (error) => { clearTimeout(late); done({ why: error.message }); });
+    child.on('close', (code) => {
+      clearTimeout(late);
+      take(rest);
+      if (code === 0 && fault === undefined && part === 'after') done({ entries });
+      else done({ code, why: fault ?? (why.trim() || (code === 0 ? 'its answer was cut short' : `rclone ended with ${code}`)) });
+    });
+  });
+}
 /** What a listing with sharing says of the folders of one name: true when any of them is open to more than named people, undefined when there is none. */
 export function openToAnyone(listed, name) {
   const found = JSON.parse(listed).filter((one) => one?.IsDir === true && one.Name === name);
@@ -547,32 +584,27 @@ export function startExec({
   const putOnDrive = putFile ?? rcloneCopy;
   // What Drive itself holds under a folder of MyDrive, read from this computer: each file with
   // size, time and sha256, and the text of RECEIPT.json if there is one.
-  const NO_FOLDER = Symbol('no folder');
-  async function rcloneList(path, hash = 'sha256') {
+  async function rcloneList(path, hash = 'sha256', timeout = 5 * 60_000) {
     const state = (await setup?.state?.()) ?? {};
     if (!driveUsable(state.drive)) return undefined;
     const exe = state.tools?.rclone?.path ?? env.ACM_RCLONE ?? 'rclone';
     const proxy = proxyFor(GOOGLE, env);
     const remote = remoteOf(`${state.drive.remote ?? 'gdrive'}:`, path);
-    const run = (args) => new Promise((done) => {
-      execFile(exe, [...args, '--config', join(dataDir, 'thunder', 'rclone.conf'), '--retries', '3'], {
-        timeout: 5 * 60_000,
-        windowsHide: true,
-        maxBuffer: 16 * 1024 * 1024,
-        env: { ...env, ...(proxy ? { HTTPS_PROXY: proxy.href, HTTP_PROXY: proxy.href, NO_PROXY: 'localhost,127.0.0.1,::1' } : {}) },
-      // 3 is rclone's word for a folder that is not there; anything else says nothing of it.
-      }, (error, stdout) => done(error?.code === 3 ? NO_FOLDER : error ? undefined : String(stdout)));
-    });
-    const listed = await run(['lsjson', '-R', '--files-only', '--hash', '--hash-type', hash, remote]);
-    if (listed === undefined) return undefined;
-    if (listed === NO_FOLDER) return { entries: [], gone: true };
-    let entries;
-    try {
-      entries = JSON.parse(listed || '[]');
-    } catch {
+    const given = (args) => [exe, [...args, '--config', join(dataDir, 'thunder', 'rclone.conf'), '--retries', '3'], {
+      windowsHide: true,
+      env: { ...env, ...(proxy ? { HTTPS_PROXY: proxy.href, HTTP_PROXY: proxy.href, NO_PROXY: 'localhost,127.0.0.1,::1' } : {}) },
+    }];
+    const { entries, code, why } = await listing(...given(['lsjson', '-R', '--files-only', '--no-mimetype', '--hash', '--hash-type', hash, remote]), timeout);
+    // 3 is rclone's word for a folder that is not there; anything else says nothing of it.
+    if (code === 3) return { entries: [], gone: true };
+    if (entries === undefined) {
+      say(`[WARN] Drive: ${short(path, 160)} could not be listed: ${short(clean(why), 200)}`);
       return undefined;
     }
-    const receipt = entries.some((file) => file.Path === 'RECEIPT.json') ? await run(['cat', `${remote}/RECEIPT.json`]) : undefined;
+    const receipt = entries.some((file) => file.Path === 'RECEIPT.json') ? await new Promise((done) => {
+      const [program, args, options] = given(['cat', `${remote}/RECEIPT.json`]);
+      execFile(program, args, { ...options, timeout: 5 * 60_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => done(error ? undefined : String(stdout)));
+    }) : undefined;
     return { entries, ...(typeof receipt === 'string' && receipt !== '' ? { receipt } : {}) };
   }
   const askDrive = listFiles ?? rcloneList;
@@ -1462,7 +1494,7 @@ echo "$E" > "$A/b2-end.exit"
   async function driveMatchesB2(entry) {
     const on = await b2.list(entry.results, { recursive: true, max: 2_000_000 }).catch(() => undefined);
     if (on === undefined) return { ok: false, why: 'B2 could not be read now' };
-    const drive = await listOnDrive(entry.results, 'sha1').catch(() => undefined);
+    const drive = await listOnDrive(entry.results, 'sha1', 30 * 60_000).catch(() => undefined);
     if (drive === undefined) return { ok: false, why: 'Drive could not be read from its side' };
     const seen = new Map(drive.entries.map((file) => [file.Path, file]));
     const files = on.items.filter((one) => !one.dir);
@@ -2285,7 +2317,8 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
     },
     drive: {
       /** {entries, gone?}: every file below a folder; `gone`: there is no such folder, which an empty one is not. Undefined: it could not be read. */
-      list: (path, hash) => askDrive(path, hash),
+      // Before something is removed the whole of it is compared, however much that is: a folder may hold some hundred thousand files.
+      list: (path, hash) => askDrive(path, hash, 30 * 60_000),
       /** The names directly in a folder of Drive. */
       names: async (path) => {
         const done = await onDriveSide((remote) => ['lsf', `${remote}${path}`, '--max-depth', '1'], 30_000);
@@ -2299,6 +2332,26 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
         const done = await onDriveSide((remote) => { sure(); return [empty ? 'rmdirs' : 'purge', `${remote}${path}`, '--drive-use-trash=true']; }, 60 * 60_000);
         if (done === undefined) throw new ExecRefusal('SETUP_INCOMPLETE', 'Drive is not set up at the console', {}, 409);
         if (done.code !== 0) throw new ExecRefusal('DRIVE_FAILED', short(clean(done.stderr), 200), {}, 502);
+      },
+      /** What lies directly in a folder: [{name, dir, bytes, at, id, made: when it came to Drive}]; none when the folder is not there. Undefined: it could not be read. */
+      inside: async (path) => {
+        const done = await onDriveSide((remote) => ['lsjson', '--no-mimetype', '-M', `${remote}${path}`], 10 * 60_000);
+        if (done?.code === 3) return [];
+        if (done === undefined || done.code !== 0) return undefined;
+        try { return JSON.parse(done.stdout).map((each) => ({ name: each.Name, dir: each.IsDir === true, bytes: each.Size, at: each.ModTime, ...(each.ID === undefined ? {} : { id: each.ID }), ...(each.Metadata?.btime === undefined ? {} : { made: each.Metadata.btime }) })); } catch { return undefined; }
+      },
+      /** Single files of one folder, by their names, into Drive's trash. `sure`: as with trash. */
+      trashFiles: async (path, names, { sure = () => undefined } = {}) => {
+        // An empty list of names would be no list: then everything there would be meant.
+        if (names.length === 0 || names.some((name) => name === '' || /[\/\r\n]/.test(name))) throw new ExecRefusal('INVALID_ARGUMENT', 'names are those of files in one folder', {}, 400);
+        mkdirSync(join(dataDir, 'exec'), { recursive: true });
+        const list = join(dataDir, 'exec', `trash-${randomBytes(6).toString('hex')}.txt`);
+        writeFileSync(list, `${names.join('\n')}\n`);
+        try {
+          const done = await onDriveSide((remote) => { sure(); return ['delete', `${remote}${path}`, '--files-from-raw', list, '--max-delete', String(names.length), '--drive-use-trash=true']; }, 60 * 60_000);
+          if (done === undefined) throw new ExecRefusal('SETUP_INCOMPLETE', 'Drive is not set up at the console', {}, 409);
+          if (done.code !== 0) throw new ExecRefusal('DRIVE_FAILED', short(clean(done.stderr), 200), {}, 502);
+        } finally { rmSync(list, { force: true }); }
       },
       /**
        * Whether anyone with the link can open a folder: true, false, or undefined when it is not there.

@@ -91,13 +91,16 @@ const b2 = {
     const id = `k${bucket.asked.length + 1}-${Date.now()}`;
     bucket.asked.push(asked);
     bucket.lent.push(id);
-    return { id, lines: [`[${name}]`, 'type = alias', `remote = ${root}/b2store`, ''] };
+    // As at B2: a key that only reads shows the one folder it was lent for, or the one file, and nothing of any other name.
+    if (asked.readOnly === true) wsl(`S='${root}/b2store/labdata/${asked.prefix}'; D='${root}/keys/${id}/labdata/${asked.prefix}'; mkdir -p "$(dirname "$D")"; ${asked.file === true ? '[ -f "$S" ] && ln "$S" "$D"' : '[ -d "$S" ] && cp -al "$S" "$D"'}; true`);
+    return { id, lines: [`[${name}]`, 'type = alias', `remote = ${root}/${asked.readOnly === true ? `keys/${id}` : 'b2store'}`, ''] };
   },
   giveBack: async (id) => {
     bucket.lent = bucket.lent.filter((one) => one !== id);
     return true;
   },
   lentNow: () => bucket.now ?? [],
+  shape: async (path) => ({ f: 'file', d: 'folder' }[wsl(`P='${root}/b2store/labdata/${path}'; if [ -f "$P" ]; then echo f; elif [ -d "$P" ]; then echo d; fi`).trim()]),
   list: async (path) => {
     const out = wsl(`cd '${root}/b2store/labdata/${path}' 2>/dev/null && find . -type f -printf '%s %P\\n' | while read -r S P; do printf '%s %s %s\\n' "$S" "$(sha1sum "$P" | cut -c1-40)" "$P"; done || true`);
     const items = out.split('\n').filter(Boolean).map((line) => { const [size, sha1, ...rest] = line.split(' '); return { path: rest.join(' '), dir: false, size: Number(size), sha1 }; });
@@ -163,7 +166,7 @@ before(async () => {
   execFileSync('ssh-keygen', ['-q', '-s', join(base, 'keys', 'ca'), '-I', 'test', '-n', 'tester', '-V', '+2d', `${key}.pub`]);
   // Drive is a folder: the stand-in server calls it by its path there.
   writeFileSync(join(base, 'rclone'), `#!/bin/bash
-[ "$1" != copy ] || { echo "$*" >> ${root}/copies; sed -i '/^\\[gdrive\\]/,/^\\[/ s#^remote = .*#remote = ${toWsl(driveDir)}#' "$5"; cp "$5" ${root}/seen.conf; stat -c '%a %n' "\${5%/*}"/* > ${root}/seen.modes; }
+case "$1" in copy|copyto) ;; *) false ;; esac && { echo "$*" >> ${root}/copies; sed -i '/^\\[gdrive\\]/,/^\\[/ s#^remote = .*#remote = ${toWsl(driveDir)}#' "$5"; cp "$5" ${root}/seen.conf; stat -c '%a %n' "\${5%/*}"/* > ${root}/seen.modes; }
 [ ! -e ${root}/slow ] || export RCLONE_BWLIMIT=1M
 [ ! -e ${root}/google ] || . ${root}/google
 # Drive at its daily limit: it refuses every upload.
@@ -172,9 +175,9 @@ exec ${root}/rclone "$@"
 `);
   // The cluster's own rclone and curl: the platform's proxy lets nothing but text out.
   writeFileSync(join(base, 'rclone-there'), `#!/bin/bash
-[ "$1" = copy ] || exit 3
 # The bucket is not Google: the proxy lets that through as it is.
-case "$2 $3" in *B2STORE:*) exec ${root}/rclone "$@" ;; esac
+case "$1 $2 $3" in copy\\ *B2STORE:*|copyto\\ *B2STORE:*) exec ${root}/rclone "$@" ;; esac
+[ "$1" = copy ] || exit 3
 A=\${2/#gdrive:/${toWsl(driveDir)}/}; B=\${3/#gdrive:/${toWsl(driveDir)}/}
 echo "$2 $3" >> ${root}/direct
 if [ "$A" = "$2" ] && find "$A" -name '*.bin' | grep -q .; then printf '2026/12/20 10:00:00 ERROR : x.bin: Failed to copy: googleapi: got HTTP response code 403 with body: <!doctype html>\\n</html>\\n' >&2; exit 1; fi
@@ -577,6 +580,37 @@ test('between the supercomputer and the bucket, asked for by name: what was kept
     assert.equal(kept2.state, 'failed', JSON.stringify(kept2));
     assert.equal(wsl(`cat '${back2.there}/in.csv'`), 'mine\n');
     assert.equal(wsl(`ls ${root}/home/tester/agora/.rclone/ 2>/dev/null | grep -c agora-secret || true`).trim(), '0', 'no key stays on the data node');
+    // One file, either way: into the folder that was named, or to the very path where that has its name.
+    for (const [way, through] of [['on', /straight from B2/], ['off', /^vps/]]) {
+      env.ACM_HPC_B2_DIRECT = way;
+      const lone = await copied(ok(await drive({ action: 'copy', direction: 'from_b2', path: `data/one-${way}`, b2: 'inputs/set-a/in.csv', yes: true })));
+      assert.deepEqual([lone.state, lone.there.endsWith(`/data/one-${way}/in.csv`)], ['done', true], JSON.stringify(lone));
+      assert.match(lone.through, through);
+      assert.equal(wsl(`cat '${lone.there}'`), '7,8\n');
+      assert.deepEqual([bucket.asked.at(-1).prefix, bucket.asked.at(-1).file, bucket.asked.at(-1).readOnly], ['inputs/set-a/in.csv', true, true]);
+      const exact = await copied(ok(await drive({ action: 'copy', direction: 'from_b2', path: `data/two-${way}/in.csv`, b2: 'inputs/set-a/in.csv', yes: true })));
+      assert.deepEqual([exact.state, exact.there.endsWith(`/data/two-${way}/in.csv`), wsl(`cat '${exact.there}'`)], ['done', true, '7,8\n'], JSON.stringify(exact));
+      // With other content there it stays as it is, and the copy says so.
+      wsl(`echo mine > '${exact.there}'`);
+      const other = await copied(ok(await drive({ action: 'copy', direction: 'from_b2', path: `data/two-${way}/in.csv`, b2: 'inputs/set-a/in.csv', yes: true })));
+      assert.deepEqual([other.state, wsl(`cat '${exact.there}'`)], ['failed', 'mine\n'], JSON.stringify(other));
+      // A name B2 does not have is said at once; what is gone by the time it is copied ends as failed, and not as done.
+      assert.equal((await drive({ action: 'copy', direction: 'from_b2', path: 'data/none', b2: 'inputs/set-b', yes: true })).error.code, 'NOT_ON_B2');
+      const { shape } = b2;
+      b2.shape = async () => 'folder';
+      // B2 gives an empty list where the store on this disk would say that the folder is not there.
+      wsl(`mkdir -p '${root}/b2store/labdata/inputs/set-b'`);
+      try {
+        const empty = await copied(ok(await drive({ action: 'copy', direction: 'from_b2', path: `data/none-${way}`, b2: 'inputs/set-b', yes: true })));
+        assert.deepEqual([empty.state, /nothing came/.test(empty.error)], ['failed', true], JSON.stringify(empty));
+      } finally { b2.shape = shape; wsl(`rmdir '${root}/b2store/labdata/inputs/set-b'`); }
+    }
+    // To Drive as well: the file, and no folder of its name.
+    const up1 = hpc.promote({ path: 'inputs/set-a/in.csv', owner: { session_id: 'ses_a', window: 'w-a', conversation_id: 'cnv_1' }, by: 'w-a' });
+    const end1 = await until(() => told.find((one) => one.body.includes(`copy ${up1.copy} `)), 'the one file', 240);
+    assert.ok(end1.body.includes(`copy ${up1.copy} done`), end1.body);
+    assert.equal(readFileSync(join(driveDir, 'inputs', 'set-a', 'in.csv'), 'utf8'), '7,8\n');
+    assert.equal(bucket.lent.length, 0);
     // Without the bucket nothing starts.
     bucket.on = false;
     assert.equal((await drive({ action: 'copy', direction: 'to_b2', path: dir, b2: 'runs/x', yes: true })).error.code, 'B2_NOT_SET_UP');

@@ -104,11 +104,13 @@ export function cloudKey(key) {
   const at = /(?:^|[/:])(\d\d_[a-z_]+\/.+)$/.exec(key.toLowerCase());
   return at === null ? undefined : `cloud/${at[1]}`;
 }
+/** How much of a name running text gives: "40_RUNS/my run/x" is collected as "40_RUNS/my". */
+export const spoken = (key) => { const at = [...key].findIndex((each) => END.test(each)); return (at < 0 ? key : [...key].slice(0, at).join('')).replace(/[.:/]+$/, ''); };
 /** Whether a collected name may mean `key` or something in it. In doubt: yes. */
 export const means = (each, key) => {
   if (each.endsWith('/*')) { const cut = each.slice(0, -2); return within(cut, key) || within(key, cut); }
-  // "F:/My data/x" reads as "f:/my" in running text.
-  return within(each, key) || (key.startsWith(each) && END.test(key.slice(each.length)));
+  // "F:/My data/x" reads as "f:/my" in running text, and "F:/runs/(v2)/x" as "f:/runs".
+  return within(each, key) || (key.startsWith(each) && (END.test(key.slice(each.length)) || each === spoken(key)));
 };
 
 const CHINESE = new TextDecoder('gb18030');

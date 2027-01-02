@@ -33,6 +33,7 @@ import { sumOf } from './place-disk.mjs';
 import { placeConsole } from './place-console.mjs';
 import { startLedger } from './place-ledger.mjs';
 import { startConfig } from './place-config.mjs';
+import { startReleases } from './place-release.mjs';
 import { runCore, startSurvey } from './place-survey.mjs';
 import { startFollow } from './place-follow.mjs';
 import { startPrograms, watchPrograms } from './programs.mjs';
@@ -98,6 +99,7 @@ let places;
 // What the sessions' programs take of this computer.
 let programs;
 let patrol;
+let releases;
 let cloudPlaces;
 let placesForConsole;
 let old;
@@ -740,6 +742,8 @@ async function stop(exitCode) {
   // Before the control service goes: turns started from here are reported as cut short.
   await stopDispatch();
   await patrol?.stop();
+  // What was asked of a store already is written down; the rest goes on after the next start.
+  await Promise.race([releases?.stop(), new Promise((done) => { setTimeout(done, 10_000).unref(); })]);
   programs?.stop();
   pace.stop();
   stopDiscovery();
@@ -909,6 +913,7 @@ try {
     trace: () => trace,
     old: () => old,
     config: () => config,
+    releases: () => releases,
     programs: () => programs,
     pace,
     tell: async (owner, text, about) => (await patrol?.tell(owner, text, about)) ?? false,
@@ -928,17 +933,19 @@ try {
   // The demo shows drives and programs of its own instead of this computer's.
   const run = process.env.ACM_DEMO_TOOLS === undefined ? runCore(options.coreExe) : runCore(process.execPath, [process.env.ACM_DEMO_TOOLS]);
   const config = startConfig({ dataDir: options.dataDir, places, tell: byWindow });
+  releases = startReleases({ dataDir: options.dataDir, places, cloud: cloudPlaces, b2, exec: () => exec, tell: byWindow, say: (line) => console.log(line) });
   const survey = startSurvey({ dataDir: options.dataDir, run, places, pace, trace: () => trace, say: (line) => console.log(line) });
   const follow = startFollow({ dataDir: options.dataDir, run, places, pace, survey, trace: () => trace, programs: () => programs, say: (line) => console.log(line) });
   programs = startPrograms({ dataDir: options.dataDir, run, ...(process.env.ACM_DEMO_TOOLS === undefined ? { watch: watchPrograms(options.coreExe) } : {}), pace, places, trace: () => trace, tell: byWindow, spare: () => [process.pid, core?.pid], intervalMs: Number(process.env.ACM_PROGRAMS_INTERVAL_MS ?? 60_000), say: (line) => console.log(line) });
   await places.readPolicy().catch(() => undefined);
+  releases.resume();
   // The rounds look at this computer's drives: not in tests, unless they ask for it.
   if (process.env.ACM_PLACES === 'on' || (process.env.ACM_PLACES !== 'off' && process.env.ACM_DISCOVER !== 'off')) {
     patrol = startPatrol({ places, trace, old, survey, follow, pace, dataDir: options.dataDir, coreUrl, adminToken, cloud: () => cloudPlaces, intervalMs: Number(process.env.ACM_PLACES_INTERVAL_MS ?? 60_000), say: (line) => console.log(line) });
     patrol.start();
     if (process.env.ACM_PROGRAMS !== 'off') programs.start();
   }
-  placesForConsole = placeConsole({ places, patrol, trace, old, config, survey, follow, programs, cloud: () => cloudPlaces, jobs: () => exec?.folders?.() ?? [], dataDir: options.dataDir });
+  placesForConsole = placeConsole({ places, patrol, trace, old, config, survey, follow, programs, releases, cloud: () => cloudPlaces, jobs: () => exec?.folders?.() ?? [], dataDir: options.dataDir });
   // Every place data is kept, in one view: for the Storage page and for b2_call stores.
   storage = startStorage({ b2, hpc: () => hpc, driveSetUp: async () => driveUsable((await thunderSetupLayer.state()).drive) });
   b2.storesWith(() => storage.brief());

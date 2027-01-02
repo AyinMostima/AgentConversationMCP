@@ -1,0 +1,186 @@
+/* ---- release lists: what a window asks to let go, approved as a whole -------------------- */
+/* Colours, radii and motion are those of the neighbouring cards (styles.css); nothing new is named here
+   but --rel-raise, the card's own colour kept for what is raised inside an open list. */
+
+.rel-lists { --rel-raise: var(--card); display: grid; gap: 2px; margin: 0; padding: 0 10px 10px; list-style: none; }
+.rel-list { position: relative; min-width: 0; border-radius: 13px; transition: background-color 200ms var(--ease); }
+.rel-list + .rel-list::before { content: ""; position: absolute; top: -1px; left: 12px; right: 12px; height: 1px; background: var(--rule-subtle); }
+.rel-list.is-open { background: var(--surface-2); --card: var(--surface-2); }
+.rel-list.is-open::before, .rel-list.is-open + .rel-list::before { display: none; }
+
+/* The head: who asks, when, why, how much. */
+.rel-head { display: flex; align-items: flex-start; gap: 10px; padding: 12px 8px 12px 12px; border-radius: 13px; cursor: pointer; }
+.rel-list:not(.is-open) > .rel-head:hover { background: var(--hover); }
+.rel-head-main { flex: 1; min-width: 0; display: grid; gap: 5px; }
+.rel-head-who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; font-size: 13px; }
+.rel-head-who b { font-weight: 600; }
+.rel-head-who time, .rel-over-state { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.rel-head-who .status { margin-left: auto; }
+.rel-over-state { margin-left: auto; }
+.rel-list.is-over > .rel-head { padding-top: 8px; padding-bottom: 8px; align-items: center; }
+.rel-reason { overflow: hidden; color: var(--text-2); font-size: 12.5px; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
+.rel-list.is-open .rel-reason { white-space: normal; overflow-wrap: anywhere; }
+.rel-reason.is-line { flex: 1 1 120px; min-width: 0; color: var(--muted); font-size: 12px; }
+.rel-reason.is-whole { margin: 0; white-space: normal; overflow-wrap: anywhere; }
+.rel-total { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; color: var(--text-2); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.rel-total strong { color: var(--ink); font-size: 20px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.2; }
+.rel-key { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.rel-key::before { content: ""; width: 8px; height: 8px; border-radius: 3px; }
+.rel-key.is-b2::before, .rel-bar .is-b2 { background: var(--ink); }
+.rel-key.is-drive::before, .rel-bar .is-drive { background: var(--disabled); }
+
+.rel-body { display: grid; gap: 10px; min-width: 0; padding: 0 12px 12px; }
+.rel-body > .rel-wait { padding: 4px 0 2px; font-size: 12.5px; }
+.rel-answer { margin: 0; padding-left: 11px; border-left: 2px solid var(--rule); color: var(--text-2); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.rel-outcome { display: flex; align-items: baseline; gap: 7px; margin: 0; font-size: 13px; font-weight: 500; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.rel-outcome .icon { flex: none; color: var(--canonical); transform: translateY(2px); }
+
+/* What the operator reads first: three short facts. */
+.rel-facts { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; color: var(--text-2); font-size: 12.5px; line-height: 1.5; }
+.rel-facts li, .rel-note { display: flex; align-items: baseline; gap: 7px; }
+.rel-facts .icon, .rel-note .icon, .rel-error .icon { flex: none; color: var(--muted); transform: translateY(2px); }
+.rel-facts li:first-child:not(.is-warn) .icon { color: var(--canonical); }
+.rel-facts .is-warn, .rel-note.is-warn { color: var(--stale); }
+.rel-facts .is-warn .icon, .rel-note.is-warn .icon { color: currentColor; }
+.rel-note { margin: 0; font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.rel-note.is-warn { padding: 8px 11px; border-radius: 10px; background: color-mix(in srgb, var(--stale) 10%, transparent); }
+.rel-note b { margin-right: 8px; font-weight: 600; }
+.rel-note small { display: block; margin-top: 2px; color: var(--muted); font-size: 11.5px; }
+.rel-error { display: flex; align-items: baseline; gap: 7px; margin: 0; padding: 8px 11px; border-radius: 10px; background: color-mix(in srgb, var(--invalid) 10%, transparent); color: var(--invalid); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; animation: reveal 240ms var(--spring) both; }
+.rel-error .icon { color: currentColor; }
+
+/* Groups, and the runs in them. */
+.rel-groups-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 2px; padding: 0 2px; }
+.rel-groups-head h3 { margin: 0; color: var(--muted); font-size: 12px; font-weight: 500; }
+.rel-groups-head > span { display: flex; gap: 14px; }
+.rel-groups-head .link { min-height: 24px; }
+.rel-groups-head .link:disabled { color: var(--disabled); cursor: default; text-decoration: none; }
+.rel-groups, .rel-runs, .rel-items ul, .rel-whys ul { display: grid; margin: 0; padding: 0; list-style: none; }
+.rel-groups { margin: 0 -6px; }
+.rel-group, .rel-run { position: relative; min-width: 0; border-radius: 11px; transition: background-color 200ms var(--ease); }
+.rel-group + .rel-group::before, .rel-run + .rel-run::before { content: ""; position: absolute; top: 0; left: 44px; right: 10px; height: 1px; background: var(--rule-subtle); }
+.rel-group.is-open { background: var(--rel-raise); --card: var(--rel-raise); box-shadow: var(--shadow-sheet); }
+.rel-group.is-open::before, .rel-group.is-open + .rel-group::before { display: none; }
+.rel-line { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto 28px; align-items: center; gap: 3px 8px; min-height: 48px; padding: 7px 6px 7px 8px; border-radius: 11px; cursor: pointer; }
+.rel-group:not(.is-open) > .rel-line:hover, .rel-run:not(.is-open) > .rel-line:hover { background: var(--hover); }
+.rel-line:active .rel-name { opacity: 0.72; }
+.rel-line.no-pick { grid-template-columns: minmax(0, 1fr) auto 28px; padding-left: 12px; }
+.rel-line.no-pick .rel-bar { grid-column: 1 / 3; }
+.rel-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rel-kind { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.rel-pick { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; min-height: 28px; }
+.rel-pick .place-check { margin: 0; }
+.rel-name { min-width: 0; display: grid; gap: 2px; transition: opacity 160ms var(--ease); }
+.rel-name b { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; font-weight: 500; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rel-name small { color: var(--muted); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.rel-size { font-size: 13px; font-weight: 500; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rel-tag { flex: none; padding: 1px 7px; border-radius: 6px; background: var(--fill); color: var(--text-2); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; line-height: 1.5; white-space: nowrap; }
+.rel-tag.is-kept { background: color-mix(in srgb, var(--canonical) 14%, transparent); color: var(--canonical); letter-spacing: 0; }
+.rel-bar { grid-column: 2 / 4; display: flex; gap: 1px; height: 4px; margin-top: 2px; border-radius: 9999px; background: var(--fill); overflow: hidden; }
+.rel-bar i { flex: none; min-width: 0; height: 100%; transition: width 600ms var(--spring), opacity 200ms var(--ease); }
+.rel-group.is-out > .rel-line .rel-name, .rel-group.is-out > .rel-line .rel-size, .rel-run.is-out > .rel-line .rel-name, .rel-run.is-out > .rel-line .rel-size { opacity: 0.5; }
+.rel-group.is-out .rel-bar i { opacity: 0.35; }
+.rel-group-more { display: grid; gap: 6px; padding: 0 6px 6px 8px; }
+.rel-group-more > .rel-note { margin: 0 2px 0 36px; }
+.rel-group-more .scroll-area { max-height: clamp(260px, 50vh, 480px); }
+.rel-run.is-open { background: var(--surface-2); --card: var(--surface-2); }
+.rel-run.is-open::before, .rel-run.is-open + .rel-run::before { display: none; }
+.rel-run > .rel-line { min-height: 44px; }
+
+/* A path: cut in the middle, its end always readable. */
+.rel-path { display: flex; min-width: 0; font: 400 12px/1.5 var(--mono); white-space: nowrap; }
+.rel-path > span { overflow: hidden; text-overflow: ellipsis; }
+.rel-path > span:first-child:not(:last-child) { flex: 0 1000 auto; min-width: 2ch; }
+.rel-path > span:last-child { flex: 0 1 auto; min-width: 0; }
+.rel-path > span:first-child:not(:last-child) + span { flex: 0 0 auto; max-width: 80%; }
+.rel-name .rel-title > .rel-path { color: var(--ink); }
+
+/* A run opened: four short lines, then its items in a bounded area. */
+.rel-run-more { display: grid; gap: 8px; padding: 0 10px 10px 44px; }
+.rel-said { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; font-size: 12.5px; line-height: 1.5; }
+.rel-said dt { color: var(--muted); }
+.rel-said dd { margin: 0; color: var(--text-2); overflow-wrap: anywhere; }
+.rel-said dd small { margin-left: 8px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.rel-items { min-width: 0; border-radius: 9px; background: var(--rel-raise); --card: var(--rel-raise); box-shadow: inset 0 0 0 0.5px var(--rule); overflow: hidden; }
+.rel-group.is-open .rel-items { --card: var(--rel-raise); }
+.rel-items .scroll-area { max-height: clamp(180px, 34vh, 300px); }
+.rel-item { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding: 4px 6px 4px 10px; font-size: 12px; }
+.rel-item + .rel-item { border-top: 1px solid var(--rule-subtle); }
+.rel-item .rel-path { flex: 1; }
+.rel-store { flex: none; width: 34px; color: var(--muted); font-size: 11px; font-weight: 500; }
+.rel-item-size { flex: none; min-width: 58px; color: var(--text-2); text-align: right; font-variant-numeric: tabular-nums; }
+.rel-item-files { flex: none; color: var(--muted); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.rel-item-state { flex: none; max-width: 46%; overflow: hidden; color: var(--muted); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+.rel-item.is-stays .rel-item-state { color: var(--stale); }
+.rel-item.is-removed .rel-item-state { color: var(--canonical); }
+.rel-item:is(.is-removed, .is-gone, .is-kept) .rel-path { opacity: 0.55; }
+.rel-items-more { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; margin: 0; padding: 4px 6px 4px 10px; border-top: 1px solid var(--rule-subtle); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+/* What is off the list, and what stayed. */
+.rel-whys { min-width: 0; }
+.rel-whys-head { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; margin-left: -6px; padding: 0 8px 0 6px; border: 0; border-radius: 8px; background: none; color: var(--text-2); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; transition: background-color 160ms var(--ease), transform 160ms var(--ease); }
+.rel-whys-head:hover { background: var(--hover); color: var(--ink); }
+.rel-whys-head:active { transform: scale(0.97); }
+.rel-whys-head .icon { color: var(--muted); transform: rotate(-90deg); transition: transform 300ms var(--spring); }
+.rel-whys.is-open .rel-whys-head .icon { transform: none; }
+.rel-whys-hint { margin: 2px 0 6px; color: var(--muted); font-size: 12px; line-height: 1.45; }
+.rel-whys ul { gap: 8px; padding-bottom: 2px; }
+.rel-whys li { display: grid; gap: 1px; min-width: 0; padding-left: 11px; border-left: 2px solid var(--rule); }
+.rel-why-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; font-size: 12.5px; }
+.rel-why-head b { font-weight: 500; }
+.rel-why-head small, .rel-why-fact { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.rel-why-fact { line-height: 1.45; overflow-wrap: anywhere; }
+.rel-whys .rel-path { color: var(--text-2); }
+
+/* Approved, clearing: where it stands, and the next step. */
+.rel-status { display: grid; gap: 8px; min-width: 0; padding: 11px 12px; border-radius: 11px; background: var(--rel-raise); box-shadow: var(--shadow-sheet); }
+.rel-status-text { margin: 0; color: var(--text-2); font-size: 12.5px; line-height: 1.5; }
+.rel-status > .rel-acts { justify-self: end; }
+.rel-progress .old-progress.is-slim { margin: 0; padding: 0; background: none; animation: none; }
+.rel-acts { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 8px; }
+.rel-acts .btn { min-width: 64px; }
+.rel-ask { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; min-width: 0; animation: reveal 220ms var(--spring) both; }
+.rel-ask > p { flex: 1 1 240px; min-width: 0; margin: 0; font-size: 12.5px; line-height: 1.5; }
+.rel-ask > p b { margin-right: 10px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.rel-ask > input { flex: 1 1 200px; min-width: 0; min-height: 30px; font-size: 12.5px; }
+.rel-ask > .rel-acts { margin-left: auto; }
+.rel-ask.is-slide > .rel-acts { flex: 1 1 280px; }
+.rel-ask.is-slide .slide { min-width: 180px; }
+
+/* The answer to a waiting list stays in sight while the groups above it are looked through. */
+.rel-foot { position: sticky; bottom: 0; z-index: 4; display: grid; gap: 8px; margin: 2px -12px -12px; padding: 10px 12px 12px; border-radius: 0 0 13px 13px; background: var(--surface-2); box-shadow: 0 -1px 0 var(--rule); }
+.rel-foot.is-asking { box-shadow: 0 -1px 0 var(--rule-strong); }
+.rel-picked { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.rel-earlier { display: block; }
+
+@media (max-width: 900px) {
+  .rel-lists { padding: 0 6px 8px; }
+}
+@media (max-width: 640px) {
+  .rel-head { padding-left: 10px; }
+  .rel-body { padding: 0 10px 10px; }
+  .rel-foot { margin: 2px -10px -10px; padding: 10px; }
+  .rel-head-who .status, .rel-over-state { margin-left: 0; }
+  .rel-name b { white-space: normal; }
+  .rel-kind { overflow-wrap: anywhere; }
+  .rel-run-more { padding-left: 12px; }
+  .rel-group + .rel-group::before, .rel-run + .rel-run::before { left: 10px; }
+  .rel-said { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .rel-said dd + dt { margin-top: 5px; }
+  .rel-item { flex-wrap: wrap; }
+  .rel-item .rel-path { flex-basis: calc(100% - 44px); }
+  .rel-item-state { max-width: none; margin-left: 42px; }
+  .rel-item-size { margin-left: auto; }
+  .rel-acts .btn { min-height: 32px; }
+}
+
+/* Without check boxes (a list that is decided) what opens under a line starts where its name does. */
+.rel-run > .rel-line.no-pick + .place-fold .rel-run-more { padding-left: 12px; }
+.rel-group > .rel-line.no-pick + .place-fold > div > .rel-group-more > .rel-note { margin-left: 4px; }
+
+/* ---- folders let go by name inside protected ones ---- */
+.opened { display: flex; align-items: center; gap: 12px; padding: 11px 8px 11px 12px; }
+.opened-main { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.opened-main > b { overflow: hidden; font-size: 12.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.opened-main > small { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.opened > .btn { flex: none; }

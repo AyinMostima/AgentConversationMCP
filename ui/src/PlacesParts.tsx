@@ -85,7 +85,7 @@ function WhoLine({ one, hours, mcpUrl }: { one: PlaceWriter; hours: number; mcpU
 const JOB_TONE: Record<string, string> = { running: 'ok', done: 'muted', failed: 'danger', lost: 'warn' };
 type Tab = 'who' | 'running' | 'jobs' | 'tasks';
 
-/** Who writes where: windows and their workers, programs at work now, jobs in the cloud, and what is scheduled. */
+/** Write activity across active sessions, worker processes, cloud jobs, and scheduled tasks. */
 export function Activity({ mcpUrl }: { mcpUrl: string }) {
   const { api } = useConsole();
   const { t } = useI18n();

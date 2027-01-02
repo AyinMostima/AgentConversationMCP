@@ -6,7 +6,8 @@ import { Dialog, useConsole } from './App';
 import { isOld, useCached } from './cached';
 import { CloudFolds, CloudProvider, CloudSpark, CloudTile, type CloudFold } from './CloudParts';
 import { OldOnes } from './PlacesOld';
-import { Requests } from './PlacesConfig';
+import { Opened, Requests } from './PlacesConfig';
+import { Releases } from './PlacesRelease';
 import { FollowContext, useFollowed } from './PlacesFollow';
 import { Check, Fold, FoldArrow, FoldCard, Progress, ScrollArea, SlideDialog, gbText, tail, useFolded } from './PlacesKit';
 import { Activity, PlaceSettings, Room, Todo, type SetTab } from './PlacesParts';
@@ -409,6 +410,8 @@ export function PlacesView() {
             </CloudProvider>
             <FollowContext.Provider value={following}>
               <Requests state={state} mcpUrl={mcpUrl!} onState={() => read.refresh()} />
+              <Opened state={state} mcpUrl={mcpUrl!} onState={() => read.refresh()} />
+              <Releases state={state} mcpUrl={mcpUrl!} onState={() => read.refresh()} />
               {(state.asking.length > 0 || (state.clearing != null && !state.clearing.over)) && <Asking state={state} mcpUrl={mcpUrl!} onState={() => read.refresh()} />}
               <Scope state={state} mcpUrl={mcpUrl!} onState={read.put} />
               <Activity mcpUrl={mcpUrl!} />

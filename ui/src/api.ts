@@ -802,6 +802,28 @@ export interface OldState {
   at: string | null; looking: boolean; clearing: { run: string; groups: string[]; done: number; of: number; gb: number } | null;
   groups: OldGroup[]; runs: { run: string; at: string; by: string; groups: string[]; removed: number; gb: number; stays: Record<string, number> }[];
 }
+export interface Counted { items: number; bytes: number }
+/** A list of protected data one window asks to let go, decided as a whole. */
+export interface ReleaseBrief {
+  id: string; at: string; by: string; reason: string; file: string;
+  /** waiting: for the operator. approved: may be cleared until `until`. clearing: under way. */
+  state: 'waiting' | 'approved' | 'clearing' | 'done' | 'refused' | 'withdrawn' | 'expired';
+  until?: string; decided_at?: string; ended_at?: string; answer?: string; /** Why it stopped by itself; it can go on. */ halt?: string; halt_code?: string; /** The operator ended it, and not the window it is from. */ stopped?: boolean;
+  /** All that may go by it, and of that what the keep list protects. */
+  asked: Counted; guarded: Counted; b2: Counted; drive: Counted;
+  refused: Counted; left_out: Counted; removed: Counted; gone: Counted; stays: Counted; waiting: Counted;
+  /** What is still to go, by store. */
+  due: { b2: Counted; drive: Counted };
+}
+export interface ReleaseSaid { text: string; /** Other texts among its items. */ more?: number }
+export interface ReleaseRun extends Counted {
+  id: string; path: string; b2: Counted; drive: Counted; /** Items that go from Drive and the bucket both. */ both: number; /** Items with no word on where else it is or how it is made again. */ unsaid: number; done: number; left_out: boolean;
+  what?: ReleaseSaid; stays?: ReleaseSaid; evidence?: ReleaseSaid; rebuild?: ReleaseSaid;
+}
+export interface ReleaseGroup extends Counted { id: string; paper: string | null; kind: string | null; b2: Counted; drive: Counted; both: number; /** Items with no word on where else it is or how it is made again. */ unsaid: number; left_out: boolean; runs: ReleaseRun[] }
+export interface ReleaseWhy extends Counted { code: string; why: string | null; first: string[] }
+export interface ReleaseList extends ReleaseBrief { groups: ReleaseGroup[]; /** What was no part of it from the start, and what stayed when it was cleared. */ refusals: ReleaseWhy[]; stayed: ReleaseWhy[] }
+export interface ReleaseItem { path: string; bytes: number; /** Of a folder (its path ends in a slash): how many files it holds. */ files?: number; state: 'ready' | 'kept' | 'removed' | 'gone' | 'stays' | 'refused'; code?: string; why?: string; guard?: string }
 export interface PlacesState {
   projects: { project: string; places: number; open: number; over: number; due: number; asking: number; unclaimed: number; gb: number }[];
   asking: PlaceRow[]; unclaimed: PlaceRow[]; due: PlaceRow[]; changed: PlaceRow[];
@@ -825,6 +847,10 @@ export interface PlacesState {
   clearing?: PlaceClearing | null;
   /** Requests to change settings that wait. */
   requests?: number;
+  /** Folders inside protected ones that the user let go by name, for some days. */
+  opened?: { path: string; until: string; by: string; said: string }[];
+  /** Lists of protected data to let go: those that wait, run, or ended in the last two weeks. */
+  releases?: ReleaseBrief[];
 }
 /** Every place data is kept, but the bucket's own panel. */
 export interface StorageState {
@@ -1566,9 +1592,15 @@ export interface Api {
   placesFollow(mcpUrl: string, path: string, on: boolean): Promise<Followed>;
   placesConfig(mcpUrl: string): Promise<PlaceConfig>;
   /** The imported keep list: at most 50 entries whose path holds `find`. */
+  placesProtect(mcpUrl: string, path: string): Promise<PlacesState>;
   placesKept(mcpUrl: string, find: string): Promise<{ all: number; found: number; items: { path: string; level?: string; note?: string }[] }>;
   /** One entry of it protects no longer. */
   placesRelease(mcpUrl: string, path: string): Promise<PlacesState>;
+  placesReleaseGet(mcpUrl: string, id: string): Promise<ReleaseList>;
+  /** Items of one run (`run`), or those refused or that stayed (`state`), 200 at a time. */
+  placesReleaseItems(mcpUrl: string, id: string, which: { run?: string; state?: 'refused' | 'stays'; from?: number }): Promise<{ items: ReleaseItem[]; all: number }>;
+  /** `except`: groups and runs (g2, g1.3) that stay protected. */
+  placesReleaseDecide(mcpUrl: string, body: { id: string; act: 'grant' | 'refuse' | 'start' | 'stop'; except?: string[]; reason?: string }): Promise<ReleaseList>;
   placesConfigDecide(mcpUrl: string, body: { act: 'grant' | 'refuse' | 'undo'; id: string; reason?: string }): Promise<PlaceConfig>;
   programs(mcpUrl: string, last?: boolean): Promise<Programs>;
   programsAct(mcpUrl: string, body: { act: 'end' | 'ease' | 'keep' | 'unkeep' | 'close'; ids: string[] }): Promise<Programs>;
@@ -1825,8 +1857,12 @@ export function createApi(token: string): Api {
     placesFollowed: (mcpUrl) => thunderRequest<Followed>(mcpUrl, 'GET', '/connectors/places/follow'),
     placesFollow: (mcpUrl, path, on) => thunderRequest<Followed>(mcpUrl, 'POST', '/connectors/places/follow', { path, on }),
     placesConfig: (mcpUrl) => thunderRequest<PlaceConfig>(mcpUrl, 'GET', '/connectors/places/config'),
+    placesProtect: (mcpUrl, path) => thunderRequest<PlacesState>(mcpUrl, 'POST', '/connectors/places/protect', { path }),
     placesKept: (mcpUrl, find) => thunderRequest(mcpUrl, 'GET', `/connectors/places/kept?find=${encodeURIComponent(find)}`),
     placesRelease: (mcpUrl, path) => thunderRequest<PlacesState>(mcpUrl, 'POST', '/connectors/places/kept', { path }),
+    placesReleaseGet: (mcpUrl, id) => thunderRequest(mcpUrl, 'GET', `/connectors/places/release?id=${encodeURIComponent(id)}`),
+    placesReleaseItems: (mcpUrl, id, { run, state, from }) => thunderRequest(mcpUrl, 'GET', `/connectors/places/release/items?${new URLSearchParams({ id, ...(run ? { run } : {}), ...(state ? { state } : {}), ...(from ? { from: String(from) } : {}) })}`),
+    placesReleaseDecide: (mcpUrl, body) => thunderRequest(mcpUrl, 'POST', '/connectors/places/release', body),
     placesConfigDecide: (mcpUrl, body) => thunderRequest<PlaceConfig>(mcpUrl, 'POST', '/connectors/places/config', body),
     programs: (mcpUrl, last = false) => thunderRequest<Programs>(mcpUrl, 'GET', `/connectors/places/programs${last ? '?last=1' : ''}`),
     programsAct: (mcpUrl, body) => thunderRequest<Programs>(mcpUrl, 'POST', '/connectors/places/programs', body),

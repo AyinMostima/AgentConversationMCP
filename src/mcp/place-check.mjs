@@ -94,9 +94,15 @@ export async function examine(target, deps) {
   // 2. Protected: at it, above it, below it.
   const held = protectedBy(key, place, policy, deps.marked);
   check(2, held === undefined, held ?? 'nothing protected');
+  const guard = held === undefined || (deps.marked?.(key) ?? []).length > 0 ? undefined : protectionOf(key, policy);
+  if (guard !== undefined && guard.level !== 'all' && guard.fixed !== true) checks.at(-1).way = true;
 
   // 1. Whose, and over.
-  check(1, ...standing(place, deps.caller === 'operator' || (place !== undefined && deps.answers(place))));
+  const mine = deps.caller === 'operator' || (place !== undefined && deps.answers(place));
+  const whose = standing(place, mine);
+  // Let go by name by the user, in the window that asks: that it is from before, or nobody's, is settled then.
+  const settled = !whose[0] && whose[2] === 'operator' && (place === undefined || mine) && !FINISHED.includes(place?.kind) && deps.letGo?.(key) === true;
+  check(1, ...(settled ? [true, 'the user let it go by name'] : whose));
 
   const kind = await kindOf(root);
   if (kind === undefined) {

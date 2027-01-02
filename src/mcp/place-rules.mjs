@@ -547,10 +547,19 @@ export function answersFor(place, caller, places) {
 /** What protects a key: {key, level, note} or undefined. `above`: it is below what would go. */
 /** What is protected below a folder: removing it would take that along. */
 export const protectedIn = (key, policy) => policy.protected.filter((each) => each.key !== key && within(each.key.replace(/\/[^/]*[*?].*$/, ''), key));
+/** What the user let go by name that a key lies in, the nearest, as long as that holds: {key, until, by}. */
+export const openedAt = (key, policy) => (policy.opened ?? []).filter((each) => each.until > Date.now() && within(key, each.key)).sort((left, right) => right.key.length - left.key.length)[0];
+const guarding = (key, policy) => policy.protected.filter((each) => (each.level !== 'itself' || each.key === key) && touches(each.key, key) && each.key.split('/').length <= key.split('/').length);
+// An entry by its level and its key: raised or made anew it is another one, and protects again.
+const entryOf = (guard) => `${guard.level} ${guard.key}`;
+/** The entries over a key that a word of the user lifts: not keys, what AGORA protects by itself, or registered results. */
+export const liftable = (key, policy) => guarding(key, policy).filter((each) => each.level !== 'all' && each.fixed !== true && each.place === undefined).map(entryOf);
+const lifted = (guard, key, policy) => policy.opened?.length > 0 && guard.level !== 'all' && guard.fixed !== true && guard.place === undefined
+  && policy.opened.some((each) => each.until > Date.now() && within(key, each.key) && each.over?.includes(entryOf(guard)));
 export function protectionOf(key, policy) {
   const names = key.toLowerCase().split('/');
   if (names.some((name) => name.includes(SEALED_NAME))) return { key, level: 'all', note: 'sealed data' };
-  return policy.protected.filter((each) => (each.level !== 'itself' || each.key === key) && touches(each.key, key) && each.key.split('/').length <= names.length).sort((left, right) => right.key.length - left.key.length)[0];
+  return guarding(key, policy).sort((left, right) => right.key.length - left.key.length).find((each) => !lifted(each, key, policy));
 }
 
 const FINISHED_KINDS = ['final', 'support'];
@@ -560,7 +569,7 @@ const PINNED = /^(cargo|poetry|uv|yarn|gemfile|pipfile|composer|flake|mix|pdm|co
 // Beside finished results less goes by itself: what Word, LaTeX and Python leave there and make again.
 const PASSING_FINAL = /^~\$|(^|[_.-])(pid|process_id)(\.\w{1,4})?$|\.(tmp|pid|aux|fls|fdb_latexmk|synctex|synctex\.gz)$/i;
 /** The finished and supporting results of the register, as something protected: no one's own session removes them. */
-const registered = (places, tops = []) => places.filter((place) => ['final', 'support'].includes(place.kind) && place.state !== 'removed').flatMap((place) => {
+export const registered = (places, tops = []) => places.filter((place) => ['final', 'support'].includes(place.kind) && place.state !== 'removed').flatMap((place) => {
   if (!place.transition) return [asProtected(place)];
   // From before: nobody said what it is. The standard's own folders (10_RAW ... 90_ARCHIVE) do not go as a whole; what is in them is their owners'.
   return tops.includes(parentOf(place.key)) && /^\d\d_/.test(nameOf(place.key)) ? [{ key: place.key, level: 'itself', note: 'one of the standard’s folders' }] : [];
@@ -627,6 +636,7 @@ function revising(key, ctx) {
 const HOW_TO_OPEN = 'Register a folder first: acm tool place {op:"open", args:{project, task}} (or: node src/mcp/cli.mjs place open …) and work in the one it returns. Folders in a drive’s root are made by the operator only.';
 const HOW_TO_REVISE = 'Try things out on a copy. For a new version its owner says so first: place {op:"revise", args:{path: the folder, reason}}.';
 const HOW_TO_REPLACE = 'No session removes finished results. Put the new version in and say so: place {op:"supersede", args:{new, old, evidence}}; the operator lets the old one go.';
+const HOW_TO_OPEN_UP = 'It is on the list of what stays. Leave it, or ask the user in this conversation: with their yes, place {op:"config", args:{unprotect:[the folders], user_said:"their words"}}.';
 const HOW_TO_CLASS = 'The same path on Drive and B2. A new kind is a new line in the list (place config: cloud_classes), before its folder is made.';
 const HOW_TO_CLEAN = 'Use acm tool place: close it, then {op:"plan"} and {op:"clean"}. What is not yours goes to its owner or the operator.';
 
@@ -703,7 +713,7 @@ export function judge(effects, ctx) {
     const guarded = protectedBy(effect, guards) ?? (behind === undefined || behind === key ? undefined : protectedBy({ ...effect, key: behind }, guards));
     if (guarded !== undefined) {
       // Removing it is refused at once; writing over it is the rule for finished results.
-      say(guarded.revise ? 'final' : 'protected', key, guarded.reason, guarded.revise ? HOW_TO_REVISE : guarded.place !== undefined ? HOW_TO_REPLACE : 'It is on the list of what stays, whoever asks: leave it, or ask the operator, who alone changes that list at the console.', guarded.sure);
+      say(guarded.revise ? 'final' : 'protected', key, guarded.reason, guarded.revise ? HOW_TO_REVISE : guarded.place !== undefined ? HOW_TO_REPLACE : guarded.level === 'all' ? 'Leave it: this is the operator’s alone.' : HOW_TO_OPEN_UP, guarded.sure);
     }
     // ---- what the operator named as only read; the nearest folder they named decides
     // Where it really lies counts as well, and for what goes as a whole what lies in it.

@@ -30,6 +30,10 @@ export const RULES = {
 };
 export const ALWAYS = ['root', 'protected'];
 
+/** For how long something is let go by name: then it is protected again by itself. */
+export const OPEN_MS = 3 * 86_400_000;
+const plain = (value, most) => (typeof value === 'string' ? value.slice(0, most) : '');
+
 /** Old conversations, caches and folders that are over, as orders name them (old.mjs). `days`: how long unused, to begin with. */
 export const GROUPS = {
   'claude-tasks': { client: 'claude', kind: 'tasks', days: 30 }, 'codex-tasks': { client: 'codex', kind: 'tasks', days: 30 },
@@ -55,6 +59,9 @@ export const DEFAULT_POLICY = {
   protected: [],
   // The same, taken over from a keep list (scripts/place-import.mjs): finished deliverables.
   imported: [],
+  // What lies in protected folders and the user let go by name, for some days: {path, until, by, said,
+  // over: the entries it lifts, `level key`, file: which file or folder stood there}.
+  opened: [],
   // From this size on a backup, a processing or a removal needs a written list.
   big: { bytes: 1024 ** 3, files: 5000 },
   // Days until a place is asked about, by kind. None for what stays.
@@ -99,7 +106,8 @@ export const DEFAULT_POLICY = {
  *   tree   it is not removed or moved, and nothing in it is removed recursively
  */
 export function builtInProtected(home) {
-  const own = (path, level, note) => ({ path: `${home}/${path}`, level, note });
+  // `fixed`: no word in a conversation opens it.
+  const own = (path, level, note) => ({ path: `${home}/${path}`, level, note, fixed: true });
   return [
     own('.ssh', 'all', 'keys'),
     own('.aws', 'all', 'keys'),
@@ -132,7 +140,7 @@ export function builtInProtected(home) {
     ...['Claude', 'Codex', 'Antigravity', 'Cursor'].map((name) => own(`AppData/Roaming/${name}`, 'tree', 'desktop client sign-in and settings')),
     ...['Claude_*', 'OpenAI.*'].map((name) => own(`AppData/Local/Packages/${name}`, 'tree', 'desktop client sign-in and settings')),
     ...['Colab Notebooks', 'Google AI Studio', 'Computers', '\u8ba1\u7b97\u673a']
-      .map((name) => ({ path: `drive:${name}`, level: 'all', note: 'operator Drive folder' })),
+      .map((name) => ({ path: `drive:${name}`, level: 'all', note: 'operator Drive folder', fixed: true })),
   ];
 }
 /** Any folder or file with this in its name, in every store. */
@@ -159,6 +167,8 @@ export function policyOf(stored) {
     projects: (Array.isArray(given.projects) ? given.projects.filter((each) => typeof each?.name === 'string' && typeof each?.path === 'string') : DEFAULT_POLICY.projects).map(({ name, path }) => ({ name, path })),
     protected: guarded(given.protected),
     imported: guarded(given.imported),
+    opened: (Array.isArray(given.opened) ? given.opened : []).filter((each) => typeof each?.path === 'string' && typeof each.until === 'string' && Date.parse(each.until) <= Date.now() + OPEN_MS + 3_600_000).slice(-200)
+      .map((each) => ({ path: each.path, until: each.until, by: plain(each.by, 48), said: plain(each.said, 300), ...(Array.isArray(each.over) ? { over: each.over.filter((one) => typeof one === 'string').slice(0, 20) } : {}), ...(typeof each.file === 'string' ? { file: each.file } : {}) })),
     big: { bytes: whole(given.big?.bytes, 1024 ** 2, 1024 ** 5, DEFAULT_POLICY.big.bytes), files: whole(given.big?.files, 100, 1e7, DEFAULT_POLICY.big.files) },
     days,
     quiet_hours: whole(given.quiet_hours, 1, 24 * 30, DEFAULT_POLICY.quiet_hours),
@@ -194,7 +204,7 @@ export function policyOf(stored) {
 export function compiled(policy, { home, temp, sessionTemp = [] }) {
   const key = (path) => locationKey(path, { home }).key;
   const listed = [...builtInProtected(home.replaceAll('\\', '/')), ...policy.protected, ...(policy.imported ?? [])]
-    .map((each) => ({ key: key(each.path), level: each.level, ...(each.note === undefined ? {} : { note: each.note }) }))
+    .map((each) => ({ key: key(each.path), level: each.level, ...(each.note === undefined ? {} : { note: each.note }), ...(each.fixed === true ? { fixed: true } : {}) }))
     .filter((each) => each.key !== undefined);
   return {
     record_only: policy.record_only,
@@ -204,6 +214,7 @@ export function compiled(policy, { home, temp, sessionTemp = [] }) {
     projects: policy.projects.map((each) => ({ name: each.name, key: key(each.path) })).filter((each) => each.key !== undefined),
     areas: policy.areas.map((each) => ({ key: key(each.path), mode: each.mode })).filter((each) => each.key !== undefined),
     protected: listed,
+    opened: (policy.opened ?? []).map((each) => ({ key: key(each.path), until: Date.parse(each.until), by: each.by, over: each.over ?? [], ...(each.file === undefined ? {} : { file: each.file }) })).filter((each) => each.key !== undefined),
     cloud_tops: policy.cloud_tops.map(key).filter(Boolean),
     home: key(home),
     temp: [temp, ...sessionTemp].filter(Boolean).map(key).filter(Boolean),

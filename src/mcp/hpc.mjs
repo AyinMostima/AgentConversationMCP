@@ -1567,7 +1567,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
    * for this copy (one folder, no delete; to bring data, read only), taken back at its end. The
    * copy goes on when this service stops, and is followed again afterwards with the key it has.
    */
-  async function b2There(cluster, direction, there, at, { id, by, on, wanted = () => true }, again = true) {
+  async function b2There(cluster, direction, there, at, { id, by, on, file = false, wanted = () => true }, again = true) {
     const purpose = `hpc-direct-${id}`;
     const home = driveHome(await homeOf(cluster));
     const work = `${home.work}/${id}`;
@@ -1583,12 +1583,12 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       if (/COPY=UNKNOWN/.test(told)) {
         if (!wanted()) return { code: 1, detail: 'stopped' };
         if (!/RCLONE=\//.test((await runDrive(cluster, `install ${q(home.bin)}`, { timeoutMs: 8 * 60_000 })).stdout)) await sendRclone(cluster, home.bin);
-        lent = await b2.lend({ purpose, by, hours: 72, prefix: at, name: 'B2STORE', readOnly: direction === 'from_b2', renew: true, owner: 'hpc' });
+        lent = await b2.lend({ purpose, by, hours: 72, prefix: at, name: 'B2STORE', readOnly: direction === 'from_b2', renew: true, owner: 'hpc', ...(file ? { file } : {}) });
         const remote = `B2STORE:${b2.bucket()}/${at}`;
         const ends = direction === 'to_b2' ? [there, remote] : [remote, there];
         const secret = `${work}.agora-secret`;
         // Brought data never changes a file that is there already with other content: the copy then ends with an error.
-        const started = await runDrive(cluster, `b2copy ${[...ends, secret, work, ...(direction === 'from_b2' ? ['keep'] : [])].map(q).join(' ')}`, { before: placeConf(lent.lines.join('\n'), secret), bin: home.bin, data: 'only' });
+        const started = await runDrive(cluster, `b2copy ${[...ends, secret, work, ...(direction === 'from_b2' ? [file ? 'one' : 'keep'] : [])].map(q).join(' ')}`, { before: placeConf(lent.lines.join('\n'), secret), bin: home.bin, data: 'only' });
         if (started.code === 46 || started.code === 44) {
           if (started.code === 46) {
             of(cluster).b2_reach = { ok: false, how: 'none', at: iso() };
@@ -1608,7 +1608,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     // Still running there: the key stays with it, and goes when the copy is followed to its end.
     if (!first.goes_on) await back();
     // The node ended it, not the copy itself: begun once more, and what is there already is skipped.
-    if (first.lost && again && wanted()) return b2There(cluster, direction, there, at, { id, by, on, wanted }, false);
+    if (first.lost && again && wanted()) return b2There(cluster, direction, there, at, { id, by, on, file, wanted }, false);
     return { ...first, through: direction === 'from_b2' ? 'the data node, straight from B2' : 'the data node, straight to B2' };
   }
   /** The same copy, made on the cluster's data node: it goes on when this service or computer stops. */
@@ -1681,6 +1681,14 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       return { ...(await relay(cluster, direction, there, drive, { on: options.on, adopt })), through: 'this computer' };
     }
   }
+  /** Whether what the bucket has at a path is one file; throws when there is nothing, which a copy would call done. */
+  async function oneFile(path) {
+    const at = storePath(path);
+    const shape = await b2.shape(at);
+    if (shape === undefined) throw new Refusal('NOT_ON_B2', `B2 holds nothing at ${at}`, {}, 404);
+    if (shape === 'both') throw new Refusal('INVALID_ARGUMENT', `B2 has a file and a folder of the name ${at}: copy the folder around it`, {}, 409);
+    return shape === 'file';
+  }
   const hide = (entry, name, value) => Object.defineProperty(entry, name, { value, enumerable: false, configurable: true });
   /**
    * What Backblaze B2 holds, to Drive as well (important data is kept in both): through the
@@ -1696,8 +1704,9 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       options.adopt?.(child);
     };
     try {
+      const file = await oneFile(entry.from_b2);
       return await uploadRelay.promote({ id: entry.id, from: `${b2.bucket()}/${entry.from_b2}`, to: entry.drive, on: options.on, adopt, wanted: options.wanted, lend: async () => {
-        lent = await b2.lend({ purpose: `to-drive-${entry.id}`, by: entry.by, hours: 24, prefix: entry.from_b2, name: 'B2STORE', readOnly: true, owner: 'hpc' });
+        lent = await b2.lend({ purpose: `to-drive-${entry.id}`, by: entry.by, hours: 24, prefix: entry.from_b2, name: 'B2STORE', readOnly: true, owner: 'hpc', ...(file ? { file } : {}) });
         return lent.lines;
       } });
     } finally {
@@ -1735,7 +1744,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     const options = { id: entry.id, served: entry.served, on: (line) => { entry.progress = line; }, wanted: () => entry.state === 'running', adopt: (child) => hide(entry, 'child', child) };
     const made = entry.from_b2 !== undefined ? fromB2(entry, options)
       : entry.direction === 'to_b2' ? storeTo(entry.cluster, entry.there, entry.b2, { ...options, by: entry.by })
-        : entry.direction === 'from_b2' ? bringFrom(entry.cluster, entry.b2, entry.there, { ...options, by: entry.by })
+        : entry.direction === 'from_b2' ? bringFrom(entry.cluster, entry.b2, entry.there, { ...options, by: entry.by, file: entry.file === true })
           : moveData(entry.cluster, entry.direction, entry.there, entry.drive, options);
     void made
       .catch((error) => ({ code: 1, detail: short(error.message, 240) }))
@@ -1914,6 +1923,10 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
   const kept = read(heldFile, []);
   // Parking cut short by a restart: its files may be there in part; said, not resumed.
   for (const one of kept) if (one.state === 'parking') Object.assign(one, { state: 'interrupted', note: 'the service restarted while the files were put there: what is there is not checked; park again', updated_at: iso() });
+  // The sum of an empty list of files, which is made only when the whole folder could be read.
+  const NO_FILES = createHash('sha256').update('').digest('hex');
+  /** Results of a run that were counted, and there were none: nothing of it waits for anything. */
+  const empty = (one) => one.kind === 'results' && one.state === 'kept' && one.files === 0 && one.bytes === 0 && one.manifest === NO_FILES;
   function noteHeld(id, fields) {
     const one = kept.find((item) => item.id === id);
     if (one) Object.assign(one, fields, { updated_at: iso() });
@@ -2105,7 +2118,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     });
     return { parking: id, to: `${place}:${at}` };
   }
-  function startTransfer({ cluster, direction, there, drive, owner, by, bucketPath }) {
+  function startTransfer({ cluster, direction, there, drive, owner, by, bucketPath, file = false }) {
     if (direction === 'to_drive' && capHolds()) {
       const same = [...transfers.values()].find((one) => one.state === 'waiting' && one.direction === 'to_drive' && one.cluster === cluster && one.there === there && one.drive === drive);
       return same ?? queueResend({ cluster, there, drive, owner, by, detail: notTried(), untried: true }).entry;
@@ -2117,7 +2130,7 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     if (running.filter((one) => platform(one.cluster) === platform(cluster)).length >= 4) throw new Refusal('BUSY', `four copies are running on ${platform(cluster)} already: wait for one to end (hpc_call drive status)`, {}, 409);
     if (bucketPath === undefined && running.filter((one) => one.b2 === undefined).length >= 3) throw new Refusal('BUSY', 'three copies to or from Drive are running already: wait for one to end (hpc_call drive status)', {}, 409);
     const id = `cp_${randomBytes(4).toString('hex')}`;
-    const entry = { id, cluster, direction, there, ...(bucketPath !== undefined ? { b2: bucketPath, served: true } : { drive }), by, state: 'running', started_at: iso(), progress: '', ...(direction === 'to_drive' ? { served: uploadRelay.on() } : {}) };
+    const entry = { id, cluster, direction, there, ...(bucketPath !== undefined ? { b2: bucketPath, served: true, ...(file ? { file } : {}) } : { drive }), by, state: 'running', started_at: iso(), progress: '', ...(direction === 'to_drive' ? { served: uploadRelay.on() } : {}) };
     hide(entry, 'owner', owner);
     transfers.set(id, entry);
     for (const old of [...transfers.values()].filter((one) => !['running', 'waiting'].includes(one.state) && !one.stopping).slice(0, -10)) transfers.delete(old.id);
@@ -2300,20 +2313,26 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
    * server as a stream; with a key lent for this copy that may only read that folder, taken back
    * after it. Resolves with { code, detail, through }.
    */
-  async function bringFrom(cluster, path, there, { id, by, on, adopt, wanted }) {
+  async function bringFrom(cluster, path, there, { id, by, on, adopt, wanted, file = false }) {
     const way = await b2Way(cluster);
     const at = storePath(path);
     let lent;
+    /** A copy that found nothing ends without an error: what is there says whether it was one. */
+    const arrived = async (done) => {
+      if (done.code !== 0 || done.goes_on) return done;
+      const seen = await sh(cluster, `P=${q(there)}; if ${file ? '[ -f "$P" ]' : '[ -d "$P" ] && [ -n "$(find "$P" -type f -print -quit)" ]'}; then echo ARRIVED=YES; else echo ARRIVED=NO; fi`, { data: true, retry: true });
+      return /ARRIVED=NO/.test(seen.stdout) ? { ...done, code: 1, detail: `nothing came: B2 gave no file of ${at}` } : done;
+    };
     try {
       if (way === 'direct') {
-        const own = await b2There(cluster, 'from_b2', there, at, { id, by, on, wanted });
-        if (!own.unreached) return own;
+        const own = await b2There(cluster, 'from_b2', there, at, { id, by, on, wanted, file });
+        if (!own.unreached) return await arrived(own);
         b2Served(cluster);
       }
-      return await uploadRelay.bring({ id, place: cluster, there, to: `${b2.bucket()}/${at}`, on, adopt, wanted, lend: async () => {
-        lent = await b2.lend({ purpose: `hpc-in-${id}`, by, hours: 24, prefix: at, name: 'B2STORE', readOnly: true, renew: true, owner: 'hpc' });
+      return await arrived(await uploadRelay.bring({ id, place: cluster, there, to: `${b2.bucket()}/${at}`, on, adopt, wanted, lend: async () => {
+        lent = await b2.lend({ purpose: `hpc-in-${id}`, by, hours: 24, prefix: at, name: 'B2STORE', readOnly: true, renew: true, owner: 'hpc', ...(file ? { file } : {}) });
         return lent.lines;
-      } });
+      } }));
     } finally {
       await backAll(lent, `hpc-in-${id}`, id);
     }
@@ -2570,8 +2589,12 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
         const way = await b2Way(cluster);
         const bucketPath = storePath(args.b2 ?? args.drive);
         if (bucketPath === '') throw new Refusal('INVALID_ARGUMENT', 'b2 is a folder in the bucket (as below MyDrive), never all of it');
-        if (args.yes !== true) return { preview: { cluster, action, direction: args.direction, path: there, b2: `${b2.bucket()}/${bucketPath}`, note: `${way === 'direct' ? 'goes straight between the data node and B2 (the operator\'s server is not used)' : `passes the operator's server ${uploadRelay.host()} as a stream (the data node does not reach B2)`}, with a key lent for this copy alone${down ? ' that may only read; a file that is there already with other content is not changed (the copy then ends with an error)' : '; every file is then checked by SHA-1 (by size and time where B2 keeps none), and what was kept here alone is recorded as sent'}; nothing passes the operator's computer` } };
-        const entry = startTransfer({ cluster, direction: args.direction, there, bucketPath, owner: operator ? undefined : who, by: operator ? 'operator' : who.window ?? who.label });
+        // One file goes into the folder that was given, or to the very path where that has its name already.
+        const file = down && await oneFile(bucketPath);
+        const name = bucketPath.split('/').at(-1);
+        const end = !file || there.split('/').at(-1) === name ? there : `${there}/${name}`;
+        if (args.yes !== true) return { preview: { cluster, action, direction: args.direction, path: end, b2: `${b2.bucket()}/${bucketPath}`, note: `${way === 'direct' ? 'goes straight between the data node and B2 (the operator\'s server is not used)' : `passes the operator's server ${uploadRelay.host()} as a stream (the data node does not reach B2)`}, with a key lent for this copy alone${down ? ' that may only read; a file that is there already with other content is not changed (the copy then ends with an error)' : '; every file is then checked by SHA-1 (by size and time where B2 keeps none), and what was kept here alone is recorded as sent'}; nothing passes the operator's computer` } };
+        const entry = startTransfer({ cluster, direction: args.direction, there: end, bucketPath, file, owner: operator ? undefined : who, by: operator ? 'operator' : who.window ?? who.label });
         remember(`drive copy ${cluster} ${args.direction}`, entry.by);
         return { ...entry, note: 'AGORA writes to you when it ends' };
       }
@@ -3420,9 +3443,9 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     waitsIn: (path) => {
       const plain = (at) => String(at ?? '').replaceAll('\\', '/').replace(/^\/?MyDrive\//, '').replace(/^\/+|\/+$/g, '');
       const here = plain(path);
-      return kept.filter((one) => !['sent', 'removed'].includes(one.state) && one.kind !== 'from_b2' && [one.for_drive, one.b2].map(plain).some((at) => at !== '' && (within(at, here) || within(here, at))));
+      return kept.filter((one) => !['sent', 'removed'].includes(one.state) && one.kind !== 'from_b2' && !empty(one) && [one.for_drive, one.b2].map(plain).some((at) => at !== '' && (within(at, here) || within(here, at))));
     },
-    whereHeld: (path) => kept.filter((one) => one.state !== 'sent' && String(one.for_drive ?? '').includes(path)).slice(-10).map(({ session_id, ...one }) => one),
+    whereHeld: (path) => kept.filter((one) => one.state !== 'sent' && !empty(one) && String(one.for_drive ?? '').includes(path)).slice(-10).map(({ session_id, ...one }) => one),
     // What compute_exec needs of a cluster.
     exec: {
       clusters: Object.keys(CLUSTERS),
@@ -3735,7 +3758,7 @@ fi`,
             const seen = await sh(cluster, `cd ${q(from)} 2>/dev/null && find . -type f -printf '%s\\n' | awk '{ n += 1; b += $1 } END { print "KEPT " n + 0 " " b + 0 }' && ${MANIFEST}`, { data: true, retry: true }).catch((error) => ({ stdout: '', why: short(error.message, 120) }));
             const [, files, bytes] = /KEPT (\d+) (\d+)/.exec(seen.stdout) ?? [];
             if (files === undefined) {
-              noteHeld(`run_${runId}`, { kind: 'results', state: 'kept', source: `results of run ${runId}`, held_at: `${cluster}:${from}`, for_drive: `MyDrive/${drive}`, by: 'agora', session_id: copyOwner?.session_id, note: 'kept on the supercomputer, not on B2 or Drive (not counted: the node did not answer); when it is important: hpc_call drive copy sends it to Drive' });
+              noteHeld(`run_${runId}`, { kind: 'results', state: 'kept', source: `results of run ${runId}`, held_at: `${cluster}:${from}`, for_drive: `MyDrive/${drive}`, files: undefined, bytes: undefined, manifest: undefined, by: 'agora', session_id: copyOwner?.session_id, note: 'kept on the supercomputer, not on B2 or Drive (not counted: the node did not answer); when it is important: hpc_call drive copy sends it to Drive' });
               return { at: `${cluster}:${from}`, why: `not counted: ${seen.why ?? 'the node did not answer'}` };
             }
             const manifest = /MANIFEST ([0-9a-f]{64})/.exec(seen.stdout)?.[1];

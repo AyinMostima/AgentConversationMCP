@@ -2508,7 +2508,7 @@ line.viz-baseline { stroke: var(--viz-axis); stroke-width: 1; }
   .old-line.has-ask > .old-refuse { grid-row: 2; grid-column: 2 / -1; justify-self: start; margin: 0 0 0 -8px; }
 }
 
-/* Who writes where, what takes the room, what is left to tidy. */
+/* Write activity, disk usage, and pending review lists. */
 .who-tabs { padding: 0 22px 8px; overflow-x: auto; scrollbar-width: none; }
 .who-line .avatar { flex: none; }
 .who-line > .icon { flex: none; margin: 0 6.5px; color: var(--muted); }

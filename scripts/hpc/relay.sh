@@ -229,7 +229,8 @@ promote)
   [ -z "${5:-}" ] || alone "$5"
   tunnel
   watch
-  rclone copy "B2STORE:$(plain "$1")" "gdrive:$(plain "$2")" --config "$D/rclone.conf" \
+  # One file gets the very name of TO; of a folder copyto does what copy does.
+  rclone copyto "B2STORE:$(plain "$1")" "gdrive:$(plain "$2")" --config "$D/rclone.conf" \
     --transfers "$3" --checkers "$3" --retries 5 --low-level-retries 20 --drive-chunk-size "${4}M" --drive-stop-on-upload-limit --fast-list \
     --stats 15s --stats-one-line --stats-log-level NOTICE </dev/null 3<&- &
   P=$!
@@ -264,7 +265,7 @@ bring)
   [ -z "${4:-}" ] || alone "$4"
   watch
   login
-  rclone copy "B2STORE:$(plain "$1")" "HPCSFTP:$(plain "$2")" --config "$D/rclone.conf" --immutable \
+  rclone copyto "B2STORE:$(plain "$1")" "HPCSFTP:$(plain "$2")" --config "$D/rclone.conf" --immutable \
     --transfers "$3" --checkers "$3" --retries 5 --low-level-retries 20 --fast-list \
     --stats 15s --stats-one-line --stats-log-level NOTICE </dev/null 3<&- &
   P=$!

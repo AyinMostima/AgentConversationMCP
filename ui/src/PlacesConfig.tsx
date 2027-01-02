@@ -5,6 +5,7 @@ import { ApiError, type ConfigChange, type PlaceConfig, type PlacesState } from 
 import { useConsole } from './App';
 import { ActionButton, Icon, Pill, formatFullTime, formatTime } from './format';
 import { useI18n, type Messages } from './i18n';
+import { placeReason } from './placeReasons';
 import { FoldCard, ScrollArea, bytesText } from './PlacesKit';
 
 /** What a setting is called on this page. */
@@ -120,7 +121,7 @@ export function Requests({ state, mcpUrl, onState }: { state: PlacesState; mcpUr
             </div>
             <ul className="req-changes">{one.changes.map((change) => <ChangeLine key={change.name} change={change} />)}</ul>
             {one.reason !== null && one.reason !== '' && <p className="req-reason">{one.reason}</p>}
-            {one.checks.length > 0 && <ul className="req-checks">{one.checks.map((check) => <li key={check.note} className={check.ok ? 'is-ok' : 'is-not'}><Icon name={check.ok ? 'check' : 'alert'} size={13} />{check.note}</li>)}</ul>}
+            {one.checks.length > 0 && <ul className="req-checks">{one.checks.map((check) => <li key={check.note} className={check.ok ? 'is-ok' : 'is-not'}><Icon name={check.ok ? 'check' : 'alert'} size={13} />{placeReason(check.note, t.dateLocale)}</li>)}</ul>}
             <div className="req-acts">
               {refusing === one.id ? (
                 <>
@@ -135,6 +136,32 @@ export function Requests({ state, mcpUrl, onState }: { state: PlacesState; mcpUr
                 </>
               )}
             </div>
+          </li>
+        ))}
+      </ul></ScrollArea>
+    </FoldCard>
+  );
+}
+
+/** Folders inside protected ones that the user let go by name: by whom, on which words, until when, and the way back. */
+export function Opened({ state, mcpUrl, onState }: { state: PlacesState; mcpUrl: string; onState: () => Promise<unknown> }) {
+  const { api, run } = useConsole();
+  const { t } = useI18n();
+  const s = t.folders;
+  const rows = state.opened ?? [];
+  if (rows.length === 0) return null;
+  const close = async (path: string) => { if (await run(() => api.placesProtect(mcpUrl, path), s.protectedAgain) !== undefined) await onState(); };
+  return (
+    <FoldCard id="opened" name={s.opened} pill={<Pill tone="muted">{rows.length}</Pill>}>
+      <ScrollArea label={s.opened}><ul className="place-rows opened-rows">
+        {rows.map((one) => (
+          <li key={one.path} className="place-row opened">
+            <div className="opened-main">
+              <b className="mono" title={one.path}>{one.path}</b>
+              <small title={formatFullTime(one.until, t.dateLocale)}>{s.openedBy(one.by === 'operator' ? s.you : one.by, formatTime(one.until, t.dateLocale))}</small>
+              {one.said !== '' && <p className="req-reason">{one.said}</p>}
+            </div>
+            <ActionButton className="btn btn-sm" label={`${s.protectAgain} ${one.path}`} onAction={() => close(one.path)}>{s.protectAgain}</ActionButton>
           </li>
         ))}
       </ul></ScrollArea>
@@ -163,6 +190,7 @@ export function KeepList({ count, mcpUrl, onState }: { count: number; mcpUrl: st
   return (
     <details className="set-built set-kept" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>{s.keptPaths(count)}</summary>
+      <p className="set-hint">{s.keptHint}</p>
       <label className="search-field"><Icon name="search" size={13} /><input type="search" value={find} placeholder={s.keptFind} aria-label={s.keptFind} spellCheck={false} onChange={(event) => setFind(event.target.value)} /></label>
       {list === null ? <p className="cloud-fold-empty">{t.folders.loading}</p> : list === 'failed' ? <p className="cloud-fold-empty">{s.readFailed}</p> : list.found === 0 ? <p className="cloud-fold-empty">{s.keptNone}</p> : (
         <>

@@ -373,6 +373,75 @@ test('what goes is what was looked at: another bucket that was set meanwhile, or
   }
 });
 
+test('single files of a list go with their old versions, each asked about right before; names that only begin alike stay', async () => {
+  const dataDir = fresh();
+  const fake = fakeB2();
+  const at = 1_767_225_600_000;
+  const version = (fileName, fileId, action = 'upload', contentLength = 5) => ({ fileName, fileId, action, contentLength, uploadTimestamp: at });
+  // Newest first within a name, as the real one lists them.
+  let held = [version('runs/a/m.pt', 'm3'), version('runs/a/m.pt', 'm2', 'hide', 0), version('runs/a/m.pt', 'm1'), version('runs/a/m.pt.json', 'j1'), version('runs/a/grown.pt', 'g1', 'upload', 9), version('runs/a/hidden', 'h2', 'hide', 0), version('runs/a/hidden', 'h1'), version('runs/a/dir/x', 'x1'), version('runs/a/stuck', 's1'), version('runs/lent/y', 'y1'), version('runs/a/set', 'v1')];
+  const gone = [];
+  let busy = 'm1';
+  const call = async (url, given) => {
+    const name = new URL(url).pathname.split('/').pop();
+    const asked = given.body ? JSON.parse(given.body) : {};
+    if (name === 'b2_list_file_versions') {
+      const all = held.filter((each) => each.fileName.startsWith(asked.prefix)).sort((left, right) => (left.fileName < right.fileName ? -1 : left.fileName > right.fileName ? 1 : 0));
+      const from = asked.startFileId === undefined ? all.findIndex((each) => each.fileName >= asked.startFileName) : all.findIndex((each) => each.fileId === asked.startFileId);
+      const next = from === -1 ? undefined : all[from + 2];
+      return { status: 200, text: JSON.stringify({ files: from === -1 ? [] : all.slice(from, from + 2), nextFileName: next?.fileName ?? null, nextFileId: next?.fileId ?? null }) };
+    }
+    if (name === 'b2_delete_file_version') {
+      // Busy the first time: what is asked before is asked again when it is sent again.
+      if (asked.fileId === busy) { busy = undefined; return { status: 429, text: JSON.stringify({ code: 'too_many_requests' }) }; }
+      if (asked.fileId === 's1') return { status: 400, text: JSON.stringify({ code: 'file_not_present', message: 'no such version' }) };
+      assert.ok(held.some((each) => each.fileId === asked.fileId && each.fileName === asked.fileName));
+      held = held.filter((each) => each.fileId !== asked.fileId); gone.push(asked.fileId);
+      return { status: 200, text: '{}' };
+    }
+    return fake.call(url, given);
+  };
+  const said = [];
+  const b2 = startB2({ dataDir, env, call, say: (line) => said.push(line) });
+  await b2.save({ key_id: KEY_ID, key: KEY, bucket: 'labdata' });
+  await b2.lend({ purpose: 'x', hours: 1, prefix: 'runs/lent' });
+  const looked = [];
+  const told = [];
+  const sure = [];
+  const ends = await b2.removeFiles(['runs/a/m.pt', 'runs/a/grown.pt', 'runs/a/hidden', 'runs/a/dir', 'runs/a/stuck', 'runs/lent/y', 'runs/a/set', 'runs/x'], {
+    by: 'w-a', note: 'list rel_1',
+    fits: (path, is) => { looked.push([path, is.bytes, is.at]); return is.bytes === 5 ? undefined : { code: 'size', why: 'another size' }; },
+    sure: async (path) => { sure.push(path); if (path === 'runs/a/set') throw Object.assign(new Error('it was set to stay'), { stays: { code: 'marked', why: 'set to stay' } }); },
+    ended: (end) => told.push(end.path),
+  });
+  assert.deepEqual(told.toSorted(), ends.map((each) => each.path).toSorted(), 'each is said as it ends');
+  assert.deepEqual(Object.fromEntries(ends.map((each) => [each.path, each.removed === true ? 'removed' : each.code])), { 'runs/a/m.pt': 'removed', 'runs/a/grown.pt': 'size', 'runs/a/hidden': 'no_file', 'runs/a/dir': 'no_file', 'runs/a/stuck': 'failed', 'runs/lent/y': 'busy', 'runs/a/set': 'marked', 'runs/x': 'shallow' });
+  assert.deepEqual(gone, ['m1', 'm2', 'm3'], 'the newest goes last');
+  assert.equal(sure.filter((path) => path === 'runs/a/m.pt').length, 2, 'asked each time the first is sent, and not in the middle of a file');
+  assert.deepEqual(held.map((each) => each.fileId).sort(), ['g1', 'h1', 'h2', 'j1', 's1', 'v1', 'x1', 'y1']);
+  assert.deepEqual(looked.find(([path]) => path === 'runs/a/m.pt'), ['runs/a/m.pt', 5, new Date(at).toISOString()]);
+  assert.equal(said.filter((line) => /w-a removed 1 file\(s\) in runs\/a \(5 bytes\), list rel_1/.test(line)).length, 1, said.join('\n'));
+  assert.deepEqual(JSON.parse(readFileSync(join(dataDir, 'b2', 'removed.json'), 'utf8')).map(({ path, files, bytes, some }) => ({ path, files, bytes, some })), [{ path: 'runs/a', files: 1, bytes: 5, some: true }]);
+  // One that is told to stop while B2 is busy is not sent again.
+  held.push(version('runs/b/1', 'b1'), version('runs/b/2', 'b2'), version('runs/b/3', 'b3'));
+  busy = 'b1';
+  let stop = false;
+  const [stopped] = await b2.removeFiles(['runs/b/1'], { fits: () => undefined, sure: () => { if (stop) throw Object.assign(new Error('stopped'), { stays: { code: 'later', why: 'stopped' } }); stop = true; } });
+  assert.deepEqual([stopped.code, gone.length], ['later', 3]);
+  // Where an end cannot be written down no other file is begun, and the error is given when those under way are over.
+  const under = [];
+  await assert.rejects(b2.removeFiles(['runs/b/1', 'runs/b/2', 'runs/b/3'], { fits: () => undefined, sure: async (path) => { if (path !== 'runs/b/1') await new Promise((go) => { setTimeout(go, 60); }); under.push(path); }, ended: ({ removed }) => { if (removed) throw new Error('the disk is full'); } }), /the disk is full/);
+  assert.deepEqual([gone.slice(3), under.length], [['b1'], 3]);
+  // What the bucket has at a path, and a key for one file, which only reads.
+  fake.files.list = () => [{ fileName: 'runs/a/x.csv' }, { fileName: 'runs/a/x.csv.bak' }, { fileName: 'runs/a/d/1' }, { fileName: 'runs/a/two' }, { fileName: 'runs/a/two/1' }];
+  assert.deepEqual(await Promise.all(['runs/a/x.csv', 'runs/a/d', 'runs/a/two', 'runs/a/x', 'runs/a/none'].map((path) => b2.shape(path))), ['file', 'folder', 'both', undefined, undefined]);
+  await b2.lend({ purpose: 'one', prefix: 'runs/a/x.csv', file: true, readOnly: true });
+  await b2.lend({ purpose: 'all', prefix: 'runs/a/x.csv', readOnly: true });
+  assert.deepEqual([...fake.keys.values()].slice(-2).map((each) => each.namePrefix), ['runs/a/x.csv', 'runs/a/x.csv/']);
+  await assert.rejects(b2.lend({ purpose: 'one', prefix: 'runs/a/x.csv', file: true }), /may only read/);
+  assert.deepEqual([b2.removedSince('runs/a/m.pt', '2000-01-01')], [undefined], 'what went by a list does not count');
+});
+
 test('a removal that takes long says how far it is, and ordered again is the same one', async () => {
   const dataDir = fresh();
   const stand = join(dataDir, 'stand.cjs');
@@ -551,7 +620,7 @@ process.exit(9);
     assert.equal(asked.at(-1).changes, true);
     assert.equal(existsSync(join(bucket, '_agora_test/old')), false);
     const written = JSON.parse(readFileSync(join(dataDir, 'b2', 'removed.json'), 'utf8'));
-    assert.deepEqual(written.map((one) => [one.path, one.by, one.files, one.bytes, one.note]), [['_agora_test/old', 'w-a', 3, 7, 'left by a test']]);
+    assert.deepEqual(written.map((one) => [one.path, one.by, one.files, one.bytes, one.note, one.same_on]), [['_agora_test/old', 'w-a', 3, 7, 'left by a test', 'drive']], 'with what proved that it may go');
     // A removal that leaves files behind says so, and is written down as it went.
     put('_agora_test/stuck/stays', 's');
     const stuck = await order({ path: '_agora_test/stuck', yes: true, files: 1 });

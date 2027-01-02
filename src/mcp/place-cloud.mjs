@@ -80,7 +80,7 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
         if (!place.key.startsWith(`b2:${bucketOf()}/`)) return { fault: `only the bucket ${bucketOf()} can be read from here` };
         const listed = await b2.list(b2Path(place.key), { recursive: true, only_files: true, max: 2_000_000 }).catch((error) => { if (/not found/i.test(error.message)) return { items: [] }; throw error; });
         if (listed.more > 0) return { fault: 'it holds more files than can be listed here' };
-        const files = listed.items.filter((each) => !each.dir).map((each) => ({ path: each.path, bytes: each.size, sha1: each.sha1, at: Number.isFinite(Date.parse(each.at)) ? iso(Date.parse(each.at)) : each.at }));
+        const files = listed.items.filter((each) => !each.dir).map((each) => ({ path: each.path, bytes: each.size, sha1: each.sha1, at: Number.isFinite(Date.parse(each.at)) ? iso(Date.parse(each.at)) : each.at, ...(each.sent === undefined ? {} : { sent: each.sent }) }));
         return { files, ...(files.length === 0 ? { missing: true } : {}) };
       }
       if (place.key.startsWith('drive:')) {
@@ -148,6 +148,18 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
   /** Where AGORA keeps the code it sends to runtimes, on Drive: `name` below the standard's coordination folder. */
   const codeFolder = () => { const top = places().rules().cloud_tops?.find((each) => each.startsWith('drive:')); return top === undefined ? undefined : `${top.slice('drive:'.length)}/70_COORDINATION/agora_code`; };
   const topName = () => { const start = `b2:${bucketOf()}/`; const top = places().rules().cloud_tops?.find((each) => each.startsWith(start)); return top === undefined ? '' : `${top.slice(start.length)}/`; };
+  /**
+   * What a folder is taken for that grew and that nobody is registered for. By the standard's names: what was fetched from
+   * elsewhere and its prepared form is no finished work. Anything else may be, and stays until somebody says what it is.
+   */
+  const guessed = (path) => {
+    const start = `b2:${bucketOf()}/`;
+    const tops = (places().rules().cloud_tops ?? []).filter((each) => each.startsWith(start)).map((each) => `${each.slice(start.length)}/`);
+    const top = tops.length === 0 ? '' : tops.filter((each) => path.startsWith(each)).sort((left, right) => right.length - left.length)[0];
+    return top !== undefined && /^\d+_(raw|staged)(\/|$)/i.test(path.slice(top.length)) ? 'work' : 'support';
+  };
+  /** Whether what it is was only guessed, by AGORA: nobody said so. */
+  const onlyGuessed = (place) => place.data?.found === 'upload' && place.data.said === undefined;
   /** Whether a folder lies low enough to be one piece of work: two levels below the top. What lies beside the top in the bucket is a stray of its own. */
   const low = (store, parts, key, tops) => {
     const own = tops.filter((each) => each.startsWith(store === 'b2' ? `b2:${parts[0]}/` : 'drive:'));
@@ -155,6 +167,12 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
     if (top !== undefined) return key.slice(top.length + 1).split('/').filter(Boolean).length >= 2;
     const inBucket = store === 'b2' ? parts.length - 1 : 0;
     return own.length > 0 ? inBucket >= 1 : store === 'b2' && inBucket >= 2;
+  };
+  /** Whether something lies low enough to go by itself: by the lowest top around it, and never a top or a folder around one. */
+  const goes = (key) => {
+    const tops = places().policy().cloud_tops.map((each) => locationKey(each).key).filter(Boolean).sort((left, right) => right.length - left.length);
+    const [store, ...rest] = key.split(':');
+    return !tops.some((each) => within(each, key)) && low(store, rest.join(':').split('/').filter(Boolean), key, tops);
   };
   /** What the list of cloud folders says to one destination: {fault, act}, written down; undefined when nothing. */
   function against_({ store, path }, tool, who = {}) {
@@ -313,7 +331,9 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
     // 1. Whose, and over.
     check(1, ...standing(place, place !== undefined && answers(place)));
     // 3 and 4. Others' places in it, jobs and lent keys.
-    const inside = list.filter((each) => each.key !== key && within(each.key, key) && each.state !== 'removed' && (FINISHED.includes(each.kind) || !(answers(each) && each.state === 'closed')));
+    const inside = list.filter((each) => each.key !== key && within(each.key, key) && each.state !== 'removed' && (FINISHED.includes(each.kind) || !(answers(each) && each.state === 'closed')
+      // What was there before anybody registered it goes as a whole on the operator's word: with the folder around it too.
+      || (who !== 'operator' && each.data?.found === 'upload')));
     if (places().cut?.(store)) check(3, false, 'the register could not be read whole: what is registered in it is not known');
     else if (inside.length > 0) check(3, false, `holds ${inside.length} place(s) of others or in use: ${inside.slice(0, 3).map((each) => each.id).join(', ')}`);
     else check(3, true, 'no place of others');
@@ -456,6 +476,8 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
     if (looked.copies.some((pair) => !reserved.some((each) => each.for === pair.for && each.by === pair.by))) return { state: 'stays', code: 'CHANGED', holds: ['another copy than in the plan is meant: plan again'] };
     const held = place ?? await places().register.add({ root: target.key, key: target.key, store: target.key.split(':')[0], state: 'asking', transition: true, purpose: 'removed by the operator' });
     const fresh = await places().register.get(held.id);
+    // Claimed, or said to be something else, while it was being looked at: that look was at another one.
+    if (fresh.kind !== held.kind || fresh.session_id !== held.session_id) return { state: 'stays', code: 'CHANGED', holds: ['what the register says of it changed meanwhile: plan again'] };
     const back = async () => { const now_ = await places().register.get(fresh.id); if (now_?.state === 'cleaning') await places().register.change(now_.id, now_.version, 'not removed', { state: fresh.state === 'cleaning' ? 'closed' : fresh.state }, { by, plan: doc.plan_id }); };
     await places().register.change(fresh.id, fresh.version, 'cleaning', { state: 'cleaning' }, { by, plan: doc.plan_id });
     underWay.add(fresh.id);
@@ -579,6 +601,10 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
     await adopt();
     if (bucketOf() === undefined) return [];
     if (now() - swept > DAY) { swept = now(); await unfinished(`${topName()}90_ARCHIVE/backup`); }
+    // Once all that grew was taken for finished work: what nobody claimed or said anything of is put right.
+    for (const place of places().places().filter((each) => each.key?.startsWith(`b2:${bucketOf()}/`) && onlyGuessed(each) && each.session_id === undefined && ['open', 'asking'].includes(each.state) && each.kind === 'support' && guessed(b2Path(each.key)) === 'work')) {
+      await places().register.change(place.id, place.version, 'no finished work', { kind: 'work', data: { adopted: true } }, { was: place.kind }).catch((error) => say(`[WARN] places: ${place.id}: ${short(error.message, 120)}`));
+    }
     const usage = b2.view({ full: true }).usage;
     if (!Array.isArray(usage?.tree)) return [];
     // Its first level is counted apart from the two below it.
@@ -610,11 +636,11 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
       const owner = list.find((each) => each.session_id !== undefined && (within(key, each.key) || within(each.key, key)));
       if (owner !== undefined || ((await exec()?.touching?.(key)) ?? []).length > 0) continue;
       let record = list.find((each) => each.key === key);
-      if (record === undefined) record = await places().register.add({ root: key, key, store: 'b2', kind: 'support', purpose: `grew by ${sized(grown)} and nobody is registered for it`, bytes: one.bytes, ...(one.files === undefined ? {} : { files: one.files }), data: { found: 'upload', grown } }).catch((error) => { if (error.code === 'PLACE_TAKEN') return undefined; throw error; });
+      if (record === undefined) record = await places().register.add({ root: key, key, store: 'b2', kind: guessed(one.path), purpose: `grew by ${sized(grown)} and nobody is registered for it`, bytes: one.bytes, ...(one.files === undefined ? {} : { files: one.files }), data: { found: 'upload', adopted: true, grown } }).catch((error) => { if (error.code === 'PLACE_TAKEN') return undefined; throw error; });
       found.push({ key, grown, place: record?.id });
       say(`[WARN] places: ${key} grew by ${sized(grown)}, nobody is registered for it`);
       const window = places().policy().tell;
-      if (record !== undefined) await tell(window === undefined ? undefined : { window }, `${key} on B2 grew by ${sized(grown)} since ${before.at}, and nobody is registered for it. Whoever uploads it: place claim {"place":"${record.id}"}, with the paper it is for and until when it is needed.`, `upload-${record.id}-${iso(now()).slice(0, 10)}`);
+      if (record !== undefined) await tell(window === undefined ? undefined : { window }, `${key} on B2 grew by ${sized(grown)} since ${before.at}, and nobody is registered for it. Whoever uploads it: place claim {"place":"${record.id}","kind":"work"} (support: finished, it stays), with the paper it is for and until when it is needed.`, `upload-${record.id}-${iso(now()).slice(0, 10)}`);
     }
     writeWhole(seenFile, JSON.stringify({ at: iso(now()), counted_at: usage.at ?? usage.counted_at, sizes }));
     await quota();
@@ -710,7 +736,7 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
     const policy = places().rules();
     for (const each of [key, ...(home !== undefined && within(target, `${target.split(':').slice(0, 2).join(':')}:${home}`) ? [`hpc:~${target.split(':').slice(2).join(':').slice(home.length)}`] : [])]) {
       const guard = protectionOf(each, policy);
-      if (guard !== undefined && guard.place === undefined) return stays(`protected (${guard.note ?? shown(guard.key)})`);
+      if (guard !== undefined && guard.place === undefined) return stays(`protected (${guard.note ?? shown(guard.key)})${places().listed?.(guard.key) ? '. What in there was looked through goes by a list the operator approves: place config {"release": "<a CSV with store, path, bytes>", "reason"}' : ''}`);
       const inside = protectedIn(each, policy);
       if (inside.length > 0) return stays(`it holds what is protected: ${inside.slice(0, 3).map((one) => shown(one.key)).join(', ')}`);
     }
@@ -746,19 +772,27 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
     const key = `b2:${bucketOf()}/${storePath(path)}`;
     // What is protected from the start was let through by what is asked below, or refused there.
     const was = protectedNow(key);
-    const mine = { key };
+    // `leans`: the copy for whose sake it may go.
+    const mine = { key, leans: `drive:${storePath(path)}` };
     if (yes) leaving.add(mine);
     const over = () => leaving.delete(mine);
     try {
       const { files, ...is } = await compared(path, key, { yes, said, operator });
       const print = printOf(files);
-      const same = async () => { const why = await mayGo('b2_call', {}, { path }); if (why !== undefined) throw new PlaceError(why.code, why.message, 409); const last = await read({ key }); return last.files !== undefined && printOf(last.files) === print; };
-      const sure = () => { const why = protectedNow(key); if (why !== undefined && why !== was) throw new PlaceError('STAYS', `${shown(key)} is not removed: ${why}`, 409); };
+      const still = async () => { const why = await mayGo('b2_call', {}, { path }); if (why !== undefined) throw new PlaceError(why.code, why.message, 409); };
+      // Asked again after the reading, which takes its time: somebody may have said meanwhile that it stays.
+      const same = async () => { await still(); const last = await read({ key }); await still(); return last.files !== undefined && printOf(last.files) === print; };
+      const sure = () => { const why = leaves(mine.leans) ? COPY_LEAVES : protectedNow(key); if (why !== undefined && why !== was) throw new PlaceError('STAYS', `${shown(key)} is not removed: ${why}`, 409); };
       return { ...is, count: files.length, print, same, sure, over };
     } catch (error) { over(); throw error; }
   }
   const leaving = new Set();
+  const COPY_LEAVES = 'the copy on Drive is being removed just now';
   const LEAVING_MS = 15 * 60_000;
+  /** Counts some places as being removed until the answer is called: for what goes by a list (place-release.mjs). */
+  const leave = (keys) => { const mine = keys.map((key) => ({ key })); for (const each of mine) leaving.add(each); return () => { for (const each of mine) leaving.delete(each); }; };
+  /** Whether something is being removed just now because there is this copy, or one in or around it. */
+  const leansOn = (key) => { const at = samePlace(key); return [...leaving].filter((each) => each.leans !== undefined).map((each) => samePlace(each.leans)).some((each) => within(each, at) || within(at, each)); };
   /** Whether this place, or something in or around it, is being removed directly just now. */
   const leaves = (key) => { const at = samePlace(key); return [...leaving].map((each) => samePlace(each.key)).some((each) => within(each, at) || within(at, each)); };
   /**
@@ -795,6 +829,7 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
       if (yes && !(operator && said === 'unread')) refuse('ONLY_COPY', `${note} Nothing was removed: try again later`);
       return { ...is, unread: true, note };
     }
+    if (yes && leaves(`drive:${storePath(path)}`)) refuse('COPY_GOES', `${COPY_LEAVES}, so nothing was removed here`);
     const there = Map.groupBy(other.files, (each) => each.path);
     const twins = (each) => (there.get(each.path) ?? []).filter((twin) => twin.bytes === each.bytes);
     const alone = here.files.filter((each) => !twins(each).some((twin) => each.sha1 && twin.sha1 === each.sha1));
@@ -860,5 +895,5 @@ export function startCloud({ dataDir, places, b2, exec = () => undefined, hpc = 
     if (place !== undefined && place.state === 'open') await places().register.change(place.id, place.version, 'never began', { state: 'closed', closed_at: iso(now()) }, { why: short(entry.error, 200) });
   }
 
-  return { lifeOf, started, ended, failed, before, removing, removingThere, leaves, plan, clean, brief, holds: (id) => load(id) !== undefined, doc: load, same, keep: store, round, againstSending, openFolder, read, codeFolder, unfinished, waitMs };
+  return { lifeOf, started, ended, failed, before, removing, removingThere, leaves, leansOn, leave, printOf, goes, plan, clean, brief, holds: (id) => load(id) !== undefined, doc: load, same, keep: store, round, againstSending, openFolder, read, codeFolder, unfinished, waitMs };
 }

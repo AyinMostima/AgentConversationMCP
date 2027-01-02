@@ -8,7 +8,7 @@
 #   drive.sh copy    FROM TO CONF WORK            starts a copy that goes on by itself; removes CONF at its end
 #   drive.sh copying WORK                         how that copy stands
 #   drive.sh b2reach                              whether Backblaze B2 answers from here
-#   drive.sh b2copy  FROM TO CONF WORK [keep]     the same copy, between this machine and the bucket;
+#   drive.sh b2copy  FROM TO CONF WORK [keep|one] the same copy, between this machine and the bucket;
 #                                                 keep: a file that is there with other content stays (an error)
 #   drive.sh reach                                whether Google Drive answers from here
 #   drive.sh probe                                the same, and what a mount needs besides
@@ -102,7 +102,9 @@ b2net() {
 # A copy that goes on by itself: its sign of life, its log, its end, and CONF gone with it.
 goes_on() {
   setsid bash -c '
-    rclone copy "$FROM" "$TO" --config "$CONF" --exclude "*.agora-secret" $FLAGS --retries 5 --low-level-retries 20 --stats 15s --stats-one-line \
+    # One file gets the very name of TO, and rclone takes no filter with it.
+    if [ -n "$ONE" ]; then set -- copyto "$FROM" "$TO" --config "$CONF"; else set -- copy "$FROM" "$TO" --config "$CONF" --exclude "*.agora-secret"; fi
+    rclone "$@" $FLAGS --retries 5 --low-level-retries 20 --stats 15s --stats-one-line \
       --stats-log-level NOTICE </dev/null >"$WORK/copy.log" 2>&1 & P=$!
     # One that neither read nor wrote 4 MB in 20 minutes is ended, not left waiting (a large file being hashed reads).
     # Where the system does not count that, what its log says it copied stands for it.
@@ -141,8 +143,9 @@ b2copy)
   mkdir -p "$WORK" && touch "$WORK/beat" || exit 1
   # Nothing is ever deleted by a copy; large files go in parts of 64 MB, four at a time.
   FLAGS="--transfers 4 --checkers 8 --b2-chunk-size 64M --b2-upload-cutoff 200M --b2-upload-concurrency 4"
-  [ "${5:-}" != keep ] || FLAGS="$FLAGS --immutable"
-  export FROM TO CONF WORK FLAGS
+  # What is brought never replaces a file that differs: a folder (keep) or one file (one).
+  ONE=; case "${5:-}" in keep) FLAGS="$FLAGS --immutable" ;; one) FLAGS="$FLAGS --immutable"; ONE=1 ;; esac
+  export FROM TO CONF WORK FLAGS ONE
   goes_on
   ;;
 reach)
@@ -231,7 +234,8 @@ copy)
   net || { rm -f "$CONF"; echo COPY=NO_NET; exit 46; }
   mkdir -p "$WORK" && touch "$WORK/beat" || exit 1
   FLAGS="--transfers 4 --checkers 4 --drive-chunk-size 32M --drive-stop-on-upload-limit"
-  export FROM TO CONF WORK FLAGS
+  ONE=
+  export FROM TO CONF WORK FLAGS ONE
   goes_on
   ;;
 copying)

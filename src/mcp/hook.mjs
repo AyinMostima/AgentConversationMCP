@@ -4,7 +4,7 @@
 // prints it in the form that client takes as context for its model, so the
 // messages appear inside the conversation the person is looking at.
 //
-//   node hook.mjs --client claude|codex|antigravity --event start|prompt|stop|watch
+//   node hook.mjs --client claude|codex|antigravity --event start|prompt|stop|watch|guard|spawned
 //
 //   start   the conversation starts            -> unread messages as context
 //   prompt  the person sends a prompt          -> unread messages as context
@@ -14,6 +14,9 @@
 //   watch   background, where the client can be woken while idle (Claude's
 //           asyncRewake): waits until an urgent message arrives, prints it to
 //           stderr and exits with code 2, which wakes the model.
+//   guard   before a tool runs: whether it may (see place-guard.mjs). The one event that
+//           can refuse something. It asks no service and refuses only what its rules are sure of.
+//   spawned a sub-agent starts: which folder is its own.
 //
 // Rules this program keeps, because a hook runs inside someone's conversation:
 //   - it never blocks the client: every wait has a short limit, and whatever
@@ -28,6 +31,7 @@
 // Options: --data-dir DIR  --core-port N  --identity-file PATH
 //          --max-seconds N  (watch: how long to wait, default 14000)
 //          --interval-ms N  (watch: how often to ask, default 3000)
+import './loopback.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -35,15 +39,14 @@ import { pathToFileURL } from 'node:url';
 import { resolveDataDir } from './paths.mjs';
 import { recordPath, recordedModel } from './record.mjs';
 
-const CLIENTS = ['claude', 'codex', 'antigravity', 'grok-build', 'cursor'];
-// Clients that take no text from a hook at a prompt. They are told after a tool call instead:
-// what is unread after the first one of a turn, what is urgent after any, and at the end of a turn.
-const TOLD_AT_TOOLS = ['grok-build', 'cursor'];
+const CLIENTS = ['claude', 'codex', 'antigravity', 'grok-build'];
+// An editor that also runs the hooks it finds in Claude Code's settings, and is no client here.
+const GUEST = 'guest';
 
 /**
- * The application that runs this hook, where it is one that also runs other clients' hooks
- * (both read Claude Code's settings for compatibility): 'cursor', 'grok-build' or undefined.
- * Cursor names its version in every hook's input; Grok Build sets a variable for its hooks.
+ * The application that runs this hook, as far as it can be told. Two programs also run the hooks
+ * they find in Claude Code's settings: Grok Build, which sets a variable for its hooks, and the
+ * Cursor editor (GUEST: not a client of this service), which names its version in the input.
  */
 export function hostOf(raw, env = process.env) {
   if (env.GROK_HOOK_EVENT !== undefined) {
@@ -59,7 +62,7 @@ export function hostOf(raw, env = process.env) {
     return undefined;
   }
   if (typeof input.cursor_version === 'string') {
-    return 'cursor';
+    return GUEST;
   }
   // The others are told by the record of the conversation they name: Codex keeps rollouts,
   // Claude Code a file per session under its projects. Antigravity names the conversation and
@@ -76,7 +79,7 @@ export function hostOf(raw, env = process.env) {
   }
   return undefined;
 }
-const EVENTS = ['start', 'prompt', 'stop', 'watch', 'tool'];
+const EVENTS = ['start', 'prompt', 'stop', 'watch', 'tool', 'guard', 'spawned'];
 const HOST = '127.0.0.1';
 const CALL_TIMEOUT_MS = 2500;
 const STDIN_TIMEOUT_MS = 1500;
@@ -125,16 +128,6 @@ export function readInput(client, raw, event) {
     // `reason` tells the end of a turn ("end_turn") from the end of the session ("shutdown").
     return { clientSession: session, cwd: text(input.cwd) ?? text(input.workspaceRoot), model, modelSince, turnEnded: input.reason === undefined || input.reason === 'end_turn' };
   }
-  if (client === 'cursor') {
-    // Cursor names the conversation and the model in every input. `status` says how a turn
-    // ended. Its command line reports no end of a turn, only the end of the session
-    // (sessionEnd, which is installed on the same event): nobody is left to be told then.
-    // "default" and "auto" are Cursor's own choice, not the name of a model.
-    const roots = Array.isArray(input.workspace_roots) ? input.workspace_roots : [];
-    const chosen = model !== undefined && /^(default|auto)$/i.test(model);
-    const turnEnded = input.hook_event_name !== 'sessionEnd' && (input.status === undefined || input.status === 'completed');
-    return { clientSession: text(input.conversation_id) ?? text(input.session_id), cwd: text(input.cwd) ?? text(roots[0]), model: chosen ? undefined : model, modelSince: chosen ? undefined : modelSince, turnEnded };
-  }
   return { clientSession: text(input.session_id), cwd: text(input.cwd), model, modelSince, persistent: client === 'codex' ? keeps(input, event) : undefined };
 }
 
@@ -177,7 +170,7 @@ export function switchOf(raw) {
 }
 
 // The variable that points an application at the folder of its account, and the folder it uses otherwise.
-const ACCOUNT_FOLDER = { codex: ['CODEX_HOME', '.codex'], claude: ['CLAUDE_CONFIG_DIR', '.claude'], 'grok-build': ['GROK_HOME', '.grok'], cursor: ['CURSOR_CONFIG_DIR', '.cursor'] };
+const ACCOUNT_FOLDER = { codex: ['CODEX_HOME', '.codex'], claude: ['CLAUDE_CONFIG_DIR', '.claude'], 'grok-build': ['GROK_HOME', '.grok'] };
 
 /**
  * The account this conversation's application runs under: 'default' for its usual one, else
@@ -215,20 +208,23 @@ function keeps(input, event) {
   return event === 'stop' ? false : undefined;
 }
 
+/** At the end of a turn with nothing else to say: the folders this conversation left open, each named once. */
+async function stillOpen(raw, dataDir) {
+  if (!existsSync(join(dataDir, 'places', 'rules.json'))) {
+    return '';
+  }
+  const given = parsed(raw);
+  return given === undefined ? '' : (await import('./place-guard.mjs')).unfinished({ input: given, dataDir });
+}
+
 /**
  * The client's own output for "put this text in front of the model".
  * Returns {stdout, stderr, code}. With no text it is each client's "nothing to add".
  */
 export function render(client, event, text) {
-  // Cursor reads a JSON object from every hook; at a prompt, one that lets the prompt through.
-  const nothing = { stdout: client === 'antigravity' ? '{}' : client === 'cursor' ? (event === 'prompt' ? '{"continue":true}' : '{}') : '', stderr: '', code: 0 };
+  const nothing = { stdout: client === 'antigravity' ? '{}' : '', stderr: '', code: 0 };
   if (text === '') {
     return nothing;
-  }
-  if (client === 'cursor') {
-    // A note for the model when a session starts and after a tool call; at the end of a
-    // turn, a message that Cursor submits as the next one, which keeps the turn going.
-    return { stdout: JSON.stringify(event === 'stop' ? { followup_message: text } : { additional_context: text }), stderr: '', code: 0 };
   }
   if (event === 'watch') {
     // Claude's asyncRewake: exit code 2 wakes the model with what is on stderr.
@@ -285,6 +281,15 @@ function readStdin() {
   });
 }
 
+function parsed(raw) {
+  try {
+    const input = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    return input !== null && typeof input === 'object' && !Array.isArray(input) ? input : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 async function main() {
   const configured = option('--client', '');
   const event = option('--event', '');
@@ -303,11 +308,11 @@ async function main() {
   }
   const raw = await readStdin();
   const host = hostOf(raw);
-  // Cursor, like Grok Build, also runs the hooks it finds in other clients' settings, and has
-  // hooks of its own: a borrowed one does nothing. And a hook that names one of these two but
-  // is run by neither (they always say who they are) is not theirs to answer.
-  const borrowed = (host === 'grok-build' || host === 'cursor') && host !== configured;
-  const orphaned = (configured === 'grok-build' || configured === 'cursor') && host === undefined;
+  // A borrowed hook does nothing: Grok Build has hooks of its own, and the editor is no client
+  // here, so its conversation must not become a window of Claude's. And a hook that names Grok
+  // Build but is not run by it (it always says who it is) is not Grok Build's to answer.
+  const borrowed = host === GUEST || (host === 'grok-build' && host !== configured);
+  const orphaned = configured === 'grok-build' && host === undefined;
   if (borrowed || orphaned) {
     process.stdout.write(render(configured, event, '').stdout);
     return;
@@ -340,6 +345,23 @@ async function main() {
     } catch {
       // The log is a convenience; a hook never fails over it.
     }
+  }
+
+  if (event === 'guard' || event === 'spawned') {
+    // Rules about folders hold for every conversation, one without an identity included.
+    const given = parsed(raw);
+    const { guard, started } = await import('./place-guard.mjs');
+    if (event === 'guard') {
+      const { out, note: what } = given === undefined ? { out: client === 'antigravity' ? '{}' : '', note: 'invalid hook input' } : guard({ client, input: given, dataDir });
+      if (what !== '' && what !== 'noted') {
+        note(what);
+      }
+      process.stdout.write(out);
+      return;
+    }
+    const text = given === undefined ? '' : started({ input: given, dataDir });
+    process.stdout.write(text === '' ? '' : JSON.stringify({ hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: text } }));
+    return;
   }
 
   if (process.env.ACM_HOOKS === 'off') {
@@ -400,12 +422,12 @@ async function main() {
     process.exitCode = out.code;
   }
 
-  if (TOLD_AT_TOOLS.includes(client)) {
-    // What these clients honour decides when they can be told something: nothing at a
-    // prompt, a note after a tool call, a reason (or a message) to go on at the end of a
+  if (client === 'grok-build') {
+    // What Grok Build honours decides when it can be told something: nothing at a prompt or
+    // at the start of a session, a note after a tool call, a reason to go on at the end of a
     // turn. So a prompt only says that the conversation is at work; the first tool call of
     // the turn brings what is unread, later ones what is urgent; the end of the turn, what
-    // is urgent. Cursor also takes a note when a session starts: what is unread by then.
+    // is urgent.
     if (input.clientSession === undefined) {
       note('no conversation id: nothing to do');
       finish('');
@@ -436,10 +458,8 @@ async function main() {
       finish('');
       return;
     }
-    const opening = event === 'start' && client === 'cursor';
     const asked =
-      opening ? { event: 'start' }
-      : event === 'prompt' || event === 'start' ? { event: 'prompt', silent: true }
+      event === 'prompt' || event === 'start' ? { event: 'prompt', silent: true }
       : event === 'tool' && !briefed() ? { event: 'prompt' }
       : { event: event === 'tool' ? 'tool' : 'stop' };
     const result = await ask(asked);
@@ -470,7 +490,7 @@ async function main() {
       return;
     }
     note(result.switched ? `switched ${result.acm}` : result.acm === 'off' ? 'off for this conversation' : `shown ${result.count}${result.urgent > 0 ? ` (${result.urgent} urgent)` : ''}${result.held ? ' held' : ''}${result.rules ? ' +rules' : ''}${input.persistent === false ? ' [not a kept conversation]' : ''}`);
-    finish(result.text);
+    finish(result.text !== '' || event !== 'stop' || result.acm === 'off' ? result.text : await stillOpen(raw, dataDir));
     return;
   }
 

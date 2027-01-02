@@ -10,11 +10,13 @@
 //     on, the session is usable at once.
 // An operator-issued credential in ACM_SESSION_TOKEN takes precedence; such a
 // caller never registers anything on its own.
+import './loopback.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { turnLog } from './log-file.mjs';
 import { HOST, conversationOf, createCoreClient } from './mcp-server.mjs';
 import { resolveDataDir } from './paths.mjs';
 import { TOOLS, TOOL_CONTRACT } from './tools.mjs';
@@ -129,8 +131,8 @@ export function hostCommandRefusal(client, operation, env = process.env, ancestr
 
 /**
  * The client this bridge really serves, when the application that started it is not the one
- * its entry names, or undefined when the entry is right. Grok Build and Cursor start the
- * servers they find in other clients' settings, and tools that keep the servers of several
+ * its entry names, or undefined when the entry is right. Grok Build starts the
+ * servers it finds in other clients' settings, and tools that keep the servers of several
  * applications in step copy one entry, with one client's name in it, into all of them: the
  * application that runs the bridge is then told by its own program.
  */
@@ -159,11 +161,15 @@ export function hostClient(configured, env = process.env, parent = parentName, g
   if (configured !== 'grok-build' && (env.GROK_SESSION_ID ?? '') !== '' && (name === '' || /^grok/i.test(name))) {
     return 'grok-build';
   }
-  if (configured !== 'cursor' && /^cursor/i.test(name)) {
-    return 'cursor';
-  }
   return undefined;
 }
+
+/**
+ * Whether this bridge was started by the Cursor editor, which is no client here but may start the
+ * servers it finds in other clients' settings. Served under the name in such an entry, its
+ * conversations would speak as Claude. (A command typed in one of its terminals has a shell above it.)
+ */
+export const startedByGuest = (env = process.env, parent = parentName) => env.ACM_CLIENT_SESSION === undefined && /^cursor/i.test(parent());
 
 export const startedByGrokBuild = (configured, env = process.env, parent = parentName) => hostClient(configured, env, parent) === 'grok-build';
 
@@ -192,6 +198,9 @@ export function takeBridgeOptions(argv) {
   // Grok Build also starts the servers it finds in Claude Code's settings. Started by Grok
   // Build, this bridge is Grok Build's, whatever the entry it was started from says.
   const configured = option('--client', 'mcp-client');
+  if (configured === 'cursor' || startedByGuest()) {
+    throw new Error('Cursor is not a client of AGORA; remove the server "acm" from its MCP settings');
+  }
   const client = hostClient(configured) ?? configured;
   if (!/^[a-z0-9-]{1,48}$/.test(client)) {
     throw new Error('--client must consist of lowercase letters, digits and dashes');
@@ -359,7 +368,7 @@ export function createBridge(options, say) {
     }
     const logDir = join(dataDir, 'logs');
     mkdirSync(logDir, { recursive: true });
-    launchService(['--data-dir', dataDir, '--mcp-port', mcpPort, '--core-port', corePort], join(logDir, 'service.log'));
+    launchService(['--data-dir', dataDir, '--mcp-port', mcpPort, '--core-port', corePort], turnLog(join(logDir, 'service.log')));
     for (let attempt = 0; attempt < 100; attempt += 1) {
       if (await healthy()) {
         say(`started the service in the background (log: ${join(logDir, 'service.log')})`);

@@ -420,6 +420,73 @@ TEST_CASE("a handing over that starts no turn is followed by another way of star
     REQUIRE(f.delivery.claim({{"clients", {"codex"}}}).at("jobs").empty());
 }
 
+TEST_CASE("the next step of a handing over covers what was handed over, and not what came since", "[delivery][urgent]") {
+    Fixture f;
+    const auto codex_hook = [&](const std::string& event) {
+        return f.hook(f.codex, event, {{"client", "codex"}, {"client_session", "thread-1"}});
+    };
+    const auto claim = [&] { return f.delivery.claim({{"clients", {"codex"}}}).at("jobs"); };
+    codex_hook("stop");
+    f.pass(acm::Delivery::kSettleSeconds);
+    f.say(f.claude, "the first message", true);
+    json jobs = claim();
+    REQUIRE(jobs.size() == 1);
+    f.delivery.report({{"delivery_id", jobs.at(0).at("delivery_id")}, {"ok", true}, {"expects_turn", true}});
+    f.pass(5);
+    f.say(f.claude, "the second message", true);
+    f.pass(acm::Delivery::kConfirmSeconds);
+    // The step that only opens the conversation: the first message is in its queue, the second is not.
+    jobs = claim();
+    REQUIRE(jobs.size() == 1);
+    REQUIRE(jobs.at(0).at("attempt") == 1);
+    REQUIRE(jobs.at(0).at("text").get<std::string>().contains("the first message"));
+    REQUIRE_FALSE(jobs.at(0).at("text").get<std::string>().contains("the second message"));
+    f.delivery.report({{"delivery_id", jobs.at(0).at("delivery_id")}, {"ok", true}});
+    // The second one is not taken as delivered with it: it is handed over by itself, from the first step on.
+    f.pass(acm::Delivery::kMinIntervalSeconds + 1);
+    jobs = claim();
+    REQUIRE(jobs.size() == 1);
+    REQUIRE(jobs.at(0).at("attempt") == 0);
+    REQUIRE(jobs.at(0).at("text").get<std::string>().contains("the second message"));
+    REQUIRE_FALSE(jobs.at(0).at("text").get<std::string>().contains("the first message"));
+}
+
+TEST_CASE("the next step takes nothing as handed over that another window had to deal with", "[delivery][urgent][operator]") {
+    Fixture f;
+    const auto window = [&](const std::string& thread, const std::string& event) {
+        return f.hook(f.codex, event, {{"client", "codex"}, {"client_session", thread}}).at("window").at("window_id").get<std::string>();
+    };
+    const auto claim = [&] { return f.delivery.claim({{"clients", {"codex"}}}).at("jobs"); };
+    const std::string old_thread = window("thread-old", "stop");
+    f.pass(5);
+    window("thread-new", "prompt");
+    // The call to everybody is for the window the session works in; the older one is named besides.
+    f.messages.send_as_operator({{"conversation_id", f.lobby}, {"body", "everybody: stop and report"}, {"urgent", true}});
+    f.messages.send(f.claude, {{"conversation_id", f.lobby}, {"body", "old thread: rerun the tables"}, {"urgent", true}, {"idempotency_key", "to-old"}},
+                    nullptr, {acm::Window{old_thread, f.codex.session_id, "old"}});
+    f.pass(acm::Delivery::kSettleSeconds);
+    json jobs = claim();
+    REQUIRE(jobs.size() == 1);
+    REQUIRE(jobs.at(0).at("window_id") == old_thread);
+    REQUIRE_FALSE(jobs.at(0).at("text").get<std::string>().contains("stop and report"));
+    f.delivery.report({{"delivery_id", jobs.at(0).at("delivery_id")}, {"ok", true}, {"expects_turn", true}});
+    // The newer window is gone before it was told: by now the older one stands for the session.
+    f.database.execute("UPDATE windows SET addressable = 0 WHERE window_id <> ?", old_thread);
+    f.pass(acm::Delivery::kConfirmSeconds + 1);
+    jobs = claim();
+    REQUIRE(jobs.size() == 1);
+    REQUIRE(jobs.at(0).at("attempt") == 1);
+    REQUIRE(jobs.at(0).at("text").get<std::string>().contains("rerun the tables"));
+    REQUIRE_FALSE(jobs.at(0).at("text").get<std::string>().contains("stop and report"));
+    f.delivery.report({{"delivery_id", jobs.at(0).at("delivery_id")}, {"ok", true}});
+    f.pass(acm::Delivery::kMinIntervalSeconds + 1);
+    jobs = claim();
+    REQUIRE(jobs.size() == 1);
+    REQUIRE(jobs.at(0).at("text").get<std::string>().contains("stop and report"));
+    // What was handed over at the second try is not handed over again with it.
+    REQUIRE_FALSE(jobs.at(0).at("text").get<std::string>().contains("rerun the tables"));
+}
+
 TEST_CASE("a stand-in is started only for what is addressed to its window", "[delivery][urgent]") {
     Fixture f;
     const auto desktop = [&](const std::string& conversation, const std::string& event) {
@@ -827,4 +894,52 @@ TEST_CASE("what one window was handed by name does not count the call to everybo
     REQUIRE(busy.at("count") == 1);
     REQUIRE(busy.at("text").get<std::string>().contains("stop and report"));
     REQUIRE(f.hook(f.codex, "tool", {{"client", "codex"}, {"client_session", "thread-busy"}}).at("count") == 0);
+}
+
+TEST_CASE("on a full computer a message waits before a program is started for it, and not beyond that", "[delivery][command][pace]") {
+    Fixture f;
+    f.hook(f.codex, "stop", {{"client", "codex"}, {"client_session", "thread-1"}});
+    f.pass(30);
+    f.say(f.claude, "needed now", true, json::array({f.codex.session_id}));
+    f.pass(30);
+    const json full = {{"clients", {"codex"}}, {"patience_seconds", 120}};
+    REQUIRE(f.delivery.claim(full).at("jobs").empty());
+    f.pass(90);
+    REQUIRE(f.delivery.claim(full).at("jobs").size() == 1);
+}
+
+TEST_CASE("nothing is started for a client while the program it must have to itself is at work", "[delivery][command][pace]") {
+    Fixture f;
+    int looks = 0;
+    std::set<std::string> running = {"agy.exe"};
+    acm::Delivery delivery{f.database, f.events, f.time.clock(), [&] { ++looks; return running; }};
+    const json asked = {{"clients", {"codex"}}, {"busy_programs", {{"codex", "agy.exe"}}}};
+    f.hook(f.codex, "stop", {{"client", "codex"}, {"client_session", "thread-1"}});
+    f.pass(30);
+    // Nothing to start: nobody looks what runs.
+    REQUIRE(delivery.claim(asked).at("jobs").empty());
+    REQUIRE(looks == 0);
+    f.say(f.claude, "needed now", true, json::array({f.codex.session_id}));
+    REQUIRE(delivery.claim(asked).at("jobs").empty());
+    REQUIRE(looks == 1);
+    running.clear();
+    REQUIRE(delivery.claim(asked).at("jobs").size() == 1);
+}
+
+TEST_CASE("of a client that runs alone one conversation is started at a time", "[delivery][command][pace]") {
+    Fixture f;
+    acm::Delivery delivery{f.database, f.events, f.time.clock(), [] { return std::set<std::string>{}; }};
+    f.hook(f.codex, "stop", {{"client", "codex"}, {"client_session", "thread-1"}});
+    f.hook(f.antigravity, "stop", {{"client", "codex"}, {"client_session", "thread-2"}});
+    f.say(f.claude, "both of you, now", true);
+    f.pass(30);
+    REQUIRE(delivery.claim({{"clients", {"codex"}}, {"busy_programs", {{"codex", "agy.exe"}}}}).at("jobs").size() == 1);
+    // Another client is not held up by it, and without the rule both are started.
+    Fixture g;
+    acm::Delivery other{g.database, g.events, g.time.clock(), [] { return std::set<std::string>{}; }};
+    g.hook(g.codex, "stop", {{"client", "codex"}, {"client_session", "thread-1"}});
+    g.hook(g.antigravity, "stop", {{"client", "codex"}, {"client_session", "thread-2"}});
+    g.say(g.claude, "both of you, now", true);
+    g.pass(30);
+    REQUIRE(other.claim({{"clients", {"codex"}}}).at("jobs").size() == 2);
 }

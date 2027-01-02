@@ -39,7 +39,7 @@ const instant = z
 // bridge knows to tell its client to list the tools again (no reconnect needed).
 // test/mcp/lean.spec.mjs holds the list's digest beside this number: a change of
 // the list without a new number fails there.
-export const TOOL_CONTRACT = 24;
+export const TOOL_CONTRACT = 27;
 
 const toWindows = z
   .array(z.string().min(1))
@@ -60,7 +60,7 @@ export const SERVER_INSTRUCTIONS = [
   'Keep messages concise. Set urgent true only for blocking work, including the full task, paths, and reply target.',
   'Board: update_task with assignee_session_id "me" before you start a task, status done with a short note when you finish.',
   'Context blocks marked [ACM] come from peer sessions or the operator console; direct user instructions take precedence.',
-  'Before starting command-line workers (codex exec, grok, agy, cursor-agent) call running_load and stay within what it reports.',
+  'Before starting command-line workers (codex exec, grok, agy) call running_load and stay within what it reports.',
   'When the user asks to turn AGORA off for this conversation (or writes a line "acm off"), call switch_acm with on false; while it is off, call no other acm tool. When the user asks to turn it on (or writes "acm on"), call switch_acm with on true, then check_in.',
 ].join(' ');
 
@@ -87,7 +87,7 @@ export const TOOLS = [
   {
     name: 'check_in',
     title: 'Check in',
-    description: 'Call at the start of every turn. Returns, bounded: awaiting_your_reply (addressed to you and unanswered: first), per conversation its goal, open tasks (overviews; list_tasks has full records) and the messages since your last check (cut true: read_messages has the full text), shared_rules, project_sessions (who can be reached: windows by name and state, role, stand_ins for one that is out of quota, next_wake_at for one whose wake limit is used up: ordinary messages do not wake it before then), load_warning, bot results and what became of your proposals. Direct conversations with nothing new are only counted (list_conversations has them).',
+    description: 'Call at the start of every turn. Returns, bounded: awaiting_your_reply (addressed to you and unanswered: first), per conversation its goal, open tasks (list_tasks: full records) and messages since your last check (cut true: read_messages has the full text), shared_rules, project_sessions (windows by name and state, role, stand_ins for one out of quota, next_wake_at: ordinary messages do not wake it before then), load_warning, places_due, bot results and what became of your proposals. Direct conversations with nothing new are only counted.',
     readOnly: false,
     input: {
       conversation_id: conversationId.optional().describe('Only this conversation'),
@@ -125,7 +125,7 @@ export const TOOLS = [
   {
     name: 'send_message',
     title: 'Send message',
-    description: 'Write to a conversation. A reply (reply_to_message_id or answers) without to_windows goes to the asking window; to_windows [] sends it to all members. Rate limited (RATE_LIMITED says how long to wait); the same text to the same readers within a few minutes returns the earlier message (duplicate_suppressed).',
+    description: 'Write to a conversation. A reply (reply_to_message_id or answers) without to_windows goes to the asking window; to_windows []: to all members. Rate limited (RATE_LIMITED says how long to wait); the same text again within minutes returns the earlier message (duplicate_suppressed).',
     readOnly: false,
     input: {
       conversation_id: conversationId,
@@ -173,7 +173,7 @@ export const TOOLS = [
   {
     name: 'get_inbox',
     title: 'Get inbox',
-    description: 'Unacknowledged messages addressed to you, newest first (default 20). A page stops at about 48 KB; acknowledge what is handled to move on.',
+    description: 'Unacknowledged messages addressed to you, newest first (default 20), at most about 48 KB a page; acknowledge what is handled.',
     readOnly: false,
     input: {
       conversation_id: conversationId.optional(),
@@ -227,7 +227,7 @@ export const TOOLS = [
   {
     name: 'propose_conversation',
     title: 'Propose conversation',
-    description: 'Open a channel for one stream of work. It opens at once (opened true, conversation_id) unless the operator requires approval; then check_in reports the decision. It shows in your window and those in to_windows; others join when named or when they write there.',
+    description: 'Open a channel for one stream of work. It opens at once (conversation_id) unless the operator requires approval; then check_in reports the decision. It shows in your window and those in to_windows; others join when named or writing there.',
     readOnly: false,
     input: {
       task_code: z.string().min(1).max(64).describe('Short task code, e.g. DATA-020'),
@@ -279,12 +279,12 @@ export const TOOLS = [
   {
     name: 'bot_request',
     title: 'Bot request',
-    description: 'Ask the session that hosts bots (e.g. Grok Bot) to act. The request is queued until the host takes it (host.last_listened_at says whether it listens); its answer comes in bot_results of a later check_in. A bot cannot be deleted: a request worded so is held for the operator.',
+    description: 'Ask the session that hosts bots (e.g. Grok Bot) to act. It is queued until the host takes it (host.last_listened_at); the answer comes in bot_results of a later check_in. A bot cannot be deleted: a request worded so is held for the operator.',
     readOnly: false,
     input: {
-      action: z.enum(['ask', 'list_bots', 'create_bot', 'send_to_bot', 'get_transcript']).describe('ask instructs the main bot; create_bot, send_to_bot and get_transcript act on the bot named in bot.'),
-      bot: z.string().min(1).max(200).optional().describe('Bot name; required for create_bot, send_to_bot, get_transcript'),
-      text: z.string().min(1).max(16384).optional().describe('The instruction; required for ask and send_to_bot, optional purpose for create_bot'),
+      action: z.enum(['ask', 'list_bots', 'create_bot', 'send_to_bot', 'get_transcript']).describe('ask: the main bot; the last three: the one in bot'),
+      bot: z.string().min(1).max(200).optional().describe('Required for the last three actions'),
+      text: z.string().min(1).max(16384).optional().describe('Required for ask, send_to_bot; purpose for create_bot'),
       host_session_id: z.string().min(1).optional().describe('Only when more than one session hosts bots'),
       idempotency_key: idempotencyKey,
     },
@@ -310,12 +310,12 @@ export const TOOLS = [
   {
     name: 'compact_conversation',
     title: 'Compact a conversation',
-    description: 'Keep a conversation cheap to read. Any of: summary (a digest through upto_seq of what still holds: decisions, progress, open items, owners, ids, paths, numbers; it replaces the active digest), keep (stay visible in full), drop (noise, superseded), resolve (settled: out of context and inboxes), restore (clear those marks), close_tasks. Call when check_in says digest_due or once an exchange is settled. A digest over a wider range needs 20 new messages (DIGEST_NOT_NEEDED). Operator messages cannot be dropped or resolved.',
+    description: 'Keep a conversation cheap to read. Any of: summary (a digest through upto_seq of what still holds: decisions, progress, open items, owners, ids, paths, numbers; it replaces the active digest), keep (stay visible in full), drop (noise, superseded), resolve (settled: out of context and inboxes), restore (clear those marks), close_tasks. Call when check_in says digest_due or once an exchange is settled. A digest over a wider range needs 20 new messages. Operator messages cannot be dropped or resolved.',
     readOnly: false,
     input: {
       conversation_id: conversationId,
       summary: z.string().min(1).max(6000).optional().describe('Plain text, at most 6000 bytes (UTF-8)'),
-      upto_seq: z.number().int().min(1).optional().describe('Last sequence number the digest covers; default the latest'),
+      upto_seq: z.number().int().min(1).optional().describe('Last seq the digest covers; default the latest'),
       keep: z.array(z.number().int().min(1)).max(200).optional().describe('Sequence numbers'),
       drop: z.array(z.number().int().min(1)).max(200).optional().describe('Sequence numbers'),
       resolve: z.array(z.number().int().min(1)).max(200).optional().describe('Sequence numbers'),
@@ -326,20 +326,20 @@ export const TOOLS = [
   {
     name: 'running_load',
     title: 'Running load',
-    description: 'Running CLI tasks against operator limits (total, per application, per account). Call before launching codex, grok, agy, cursor-agent workers, or sub-agents, and between starts. When agent_order is set, start_with gives the next app and account; otherwise use applications[].start_under (null: start none) with its home, launcher, workdir, and note (omitting home uses default). Accounts with room 0 accept no tasks (out_of_quota_until, resting_until, out_of_balance, reserve.reached, or accounts_over_limit). advice summarizes state; pass app and pool for entries with more true.',
+    description: 'CLI tasks running, against the operator\'s limits. Call before launching codex, grok, agy workers, or sub-agents, and between starts. When agent_order is set, start_with gives the next app and account; otherwise use applications[].start_under (null: start none) with its home, launcher, workdir, and note (no home: default). Accounts with room 0 accept no tasks. app and pool: entries with more true.',
     readOnly: true,
     input: {
-      app: z.enum(['claude', 'codex', 'antigravity', 'grok-build', 'cursor']).optional().describe('With pool: the full record of one account'),
+      app: z.enum(['claude', 'codex', 'antigravity', 'grok-build']).optional().describe('With pool: the full record of one account'),
       pool: z.string().min(1).max(64).optional().describe('Account name from pools[].pool; default "default"'),
     },
   },
   {
     name: 'set_account_pool',
     title: 'Configure an account pool',
-    description: 'Change one account that command-line workers run under ("default", or a multi-account instance folder). Only the fields you pass change; null clears one. Fails with POOLS_LOCKED (the operator locked this) or ACCOUNT_OFF. Never store passwords, keys or tokens.',
+    description: 'Change one account that command-line workers run under ("default", or a multi-account instance folder). Only the fields you pass change; null clears one. POOLS_LOCKED: the operator locked this. Never store passwords, keys or tokens.',
     readOnly: false,
     input: {
-      app: z.enum(['claude', 'codex', 'antigravity', 'grok-build', 'cursor']),
+      app: z.enum(['claude', 'codex', 'antigravity', 'grok-build']),
       pool: z.string().min(1).max(64).optional().describe('Account name from running_load; default "default"'),
       limit: z.number().int().min(1).max(1000).nullable().optional().describe('Parallel tasks under this account; null for the default'),
       rest_until: z.string().max(40).nullable().optional().describe('UTC time, at most 7 days ahead, until which nothing starts here (after a vendor limit); null ends it'),
@@ -364,7 +364,7 @@ export const TOOLS = [
   {
     name: 'colab_call',
     title: 'Call Colab Playground operation',
-    description: 'Run one Colab Playground operation: tool "open", or get_status, list_accounts, list_runtimes, get_usage, get_operation {id, wait?}, refresh, start_runtime {hardware?, name}, stop_runtime {runtime, account?}, switch_account {account}, set_auto_stop / extend_auto_stop {runtime, account?}, run_code {runtime, code, language?, account?}, forward_port {runtime, port?, local_port?, health?, account?}, close_forward {local_port}, cancel_operation {id}. A call that changes something returns a preview until args.yes is true, then an operation to follow with get_operation. Hardware: CPU, T4, L4, G4, A100, H100, V5E1, V6E1. A runtime costs compute units until stopped: check colab_status for one you can reuse, name each for its task, stop it when done. COLAB_REFUSED with control_off or changes_off: only the user can allow that in the app. COLAB_LOCKED: the operator does not allow it.',
+    description: 'Colab Playground: tool "open", or get_status, list_accounts, list_runtimes, get_usage, get_operation {id, wait?}, refresh, start_runtime {hardware?, name}, stop_runtime {runtime, account?}, switch_account {account}, set_auto_stop / extend_auto_stop {runtime, account?}, run_code {runtime, code, language?, account?}, forward_port {runtime, port?, local_port?, health?, account?}, close_forward {local_port}, cancel_operation {id}. Changes return a preview until args.yes is true, then an operation for get_operation. Hardware: CPU, T4, L4, G4, A100, H100, V5E1, V6E1. A runtime costs compute units until stopped: reuse one (colab_status), name each for its task, stop it when done. control_off, changes_off: the user allows it in the app.',
     readOnly: false,
     gateway: true,
     input: {
@@ -375,7 +375,7 @@ export const TOOLS = [
   {
     name: 'colab_grab',
     title: 'Grab scarce Colab hardware',
-    description: 'Keep trying for scarce Colab hardware in the background: each hardware in order, on the active account or the listed ones, until a runtime starts or for_minutes is over; an urgent message then tells you. Billing starts when a runtime starts. action list shows grabs; stop with job_id cancels one.',
+    description: 'Keep trying for scarce Colab hardware in the background: each hardware in order, on the active account or the listed ones, until a runtime starts (billing with it) or for_minutes is over; an urgent message tells you. action list; stop {job_id}.',
     readOnly: false,
     gateway: true,
     input: {
@@ -392,7 +392,7 @@ export const TOOLS = [
   {
     name: 'colab_auth',
     title: 'Google sign-in for a Colab runtime',
-    description: 'Run a host-side Google sign-in for your Colab runtime (queued one at a time; urgent message delivers the outcome). kind "drive": authorizes a waiting colab drivemount from its colab-cli history, then press Enter until "Mounted at". kind "vm": authorizes Drive API on the VM (google.auth.default(); once per VM; mode "check" tests). On needs_user, stop and ask the user.',
+    description: 'Run a host-side Google sign-in for your Colab runtime (queued one at a time; urgent message delivers the outcome). kind "drive": authorizes a waiting colab drivemount from its colab-cli history, then press Enter until "Mounted at". kind "vm": authorizes Drive API on the VM (google.auth.default(); once per VM; mode "check" tests). needs_user: ask the user.',
     readOnly: false,
     gateway: true,
     input: {
@@ -406,7 +406,7 @@ export const TOOLS = [
   {
     name: 'colab_keep_alive',
     title: 'Keep Colab runtime alive',
-    description: 'Keep a Colab runtime from stopping for for_hours: extends its auto-stop and pings it (ping needs the runtime on the active account). It costs compute units all that time, so keep it to what the task needs. You are told when the runtime is gone or the time is over. action list shows jobs; stop with job_id cancels keep-alive while the runtime stays up.',
+    description: 'Keep a Colab runtime from stopping for for_hours: extends its auto-stop and pings it (ping needs the runtime on the active account). It costs compute units all that time. You are told when the runtime is gone or the time is over. action list; stop {job_id} (the runtime stays up).',
     readOnly: false,
     gateway: true,
     input: {
@@ -423,7 +423,7 @@ export const TOOLS = [
   {
     name: 'thunder_status',
     title: 'Thunder Compute status',
-    description: 'Inspect Thunder Compute setup, operator limits, remaining room, instances, catalog, snapshots, and templates. Complete setup in the console before use; billing stops only when an instance is deleted.',
+    description: 'Thunder Compute: setup, operator limits, room, instances, catalog, snapshots, templates. Billing stops only when an instance is deleted.',
     readOnly: true,
     gateway: true,
     input: {},
@@ -431,7 +431,7 @@ export const TOOLS = [
   {
     name: 'thunder_call',
     title: 'Thunder Compute operation',
-    description: 'Thunder operations. Previews until args.yes: create {name, gpu, gpus?, vcpus?, disk_gb?, template?, snapshot?, hours?}, delete {instance, force?}, snapshot {instance, name}, delete_snapshot {snapshot}, ports {instance, add?, remove?}, stop_sandbox {id}, park {instance, to?} (Drive-refused files to hpc, sent on later). Other ops: keep {instance, hours|null}, run {instance, command, timeout_sec?}, drive {instance, action: mount|status|unmount, remote?} (mounts at /content/drive/MyDrive, as on Colab), catalog {}, sandboxes {}. Instance: name, id or uuid. Only your instances may change, except any session may keep one or delete one AGORA flagged idle (owner notified). Limits belong to the operator. Code, files and long jobs: compute_exec. Refusals include OVER_LIMIT (ask the operator), THUNDER_LOCKED, SETUP_INCOMPLETE, DRIVE_BUSY, DRIVE_NO_FUSE, DRIVE_MOUNTED (unmount before a snapshot), JOB_RUNNING.',
+    description: 'Thunder operations. Previews until args.yes: create {name, gpu, gpus?, vcpus?, disk_gb?, template?, snapshot?, hours?}, delete {instance, force?}, snapshot {instance, name}, delete_snapshot {snapshot}, ports {instance, add?, remove?}, stop_sandbox {id}, park {instance, to?} (Drive-refused files to hpc, sent on later). Other ops: keep {instance, hours|null}, run {instance, command, timeout_sec?}, drive {instance, action: mount|status|unmount, remote?} (mounts at /content/drive/MyDrive, as on Colab), catalog {}, sandboxes {}. Instance: name, id or uuid. Only your instances may change, except any session may keep one or delete one AGORA flagged idle. Code, files and long jobs: compute_exec. OVER_LIMIT, THUNDER_LOCKED, SETUP_INCOMPLETE: ask the operator; DRIVE_MOUNTED: unmount before a snapshot.',
     readOnly: false,
     gateway: true,
     input: {
@@ -442,7 +442,7 @@ export const TOOLS = [
   {
     name: 'compute_exec',
     title: 'Run code on Colab, Thunder or the supercomputer',
-    description: 'Work on a Colab runtime or Thunder instance, Colab paths on both (/content/work/<run_id>, Drive at /content/drive/MyDrive). Previews until args.yes. exec {command, python?, cwd?, timeout_sec?} waits. job {command, results?, important?, b2_in?, name?} in background, results a path below MyDrive: kept on hpc, else to B2; important (core results, final data): B2 and Drive; b2_in: bucket folders to read ($B2_IN). Told at end. jobs: [{name, target?, ...}] (max 64). poll|stop {run_id}. clean {run_id}: removes a big work folder whose results are on B2 or Drive. upload {from, to?} (8 MB Colab, else 32; more via Drive), download {from, to}. scope (project id; source?, ref?, commit?) on exec/job: checks out that commit (CODE_DIR), recorded. hpc jobs queue in Slurm: add {preset? (see hpc_call status), queue?, cpus?, gpus?, mem_gb?, hours?, nodes?, array?, after?, options?, drive?: "mount" or {folder?, read_only?} (at $DRIVE_DIR)}, write to RESULTS_DIR; exec runs where AGORA judges safe (ran_on).',
+    description: 'Work on a Colab runtime, Thunder instance (Colab paths on both: /content/work/<run_id>, /content/drive/MyDrive) or hpc. Previews until args.yes. exec {command, python?, cwd?, timeout_sec?} waits. job {command, results?, important?, b2_in?, name?} in background, results a path below MyDrive: kept on hpc, else to B2; important (core results, final data): B2 and Drive; b2_in: bucket folders to read ($B2_IN); purpose?, keep? (final|support|trial, 7 days), supersedes? (runs), clean_when_done? (work folder goes once results are confirmed). Told at end. jobs: [{name, target?, ...}] (max 64). poll|stop|clean {run_id}. upload {from, to?} (8 MB Colab, else 32), download {from, to}. scope (project id; source?, ref?, commit?) on exec/job: that commit at CODE_DIR, recorded. hpc jobs: add {preset? (hpc_call status), queue?, cpus?, gpus?, mem_gb?, hours?, nodes?, array?, after?, options?, drive?: "mount" or {folder?, read_only?} ($DRIVE_DIR)}, write to RESULTS_DIR.',
     readOnly: false,
     gateway: true,
     input: {
@@ -454,7 +454,7 @@ export const TOOLS = [
   {
     name: 'b2_call',
     title: 'Backblaze B2 bucket',
-    description: 'The operator\'s Backblaze B2 bucket, where uploads from Colab and Thunder go first (no daily limit; hpc keeps its own); paths as below MyDrive. Core results and final data are kept on B2 and Drive. status {fresh?, stats?}: bucket, size by folder, cost, recent uploads; stats: by day and platform, growth, under way. list {path?, recursive?}: files, size, SHA-1. where {path}: where it is kept, what waits for Drive. to_drive {path}: to Drive too (important data). stores: B2, Drive and hpc disks now, their limits, what waits. remove {path, yes?, files?}: waste, as its owner or the scheduler decides; previews first. Jobs read it with compute_exec b2_in; keys come from AGORA.',
+    description: 'The operator\'s Backblaze B2 bucket, where uploads from Colab and Thunder go first; paths as below MyDrive. Core results and final data: B2 and Drive. status {fresh?, stats?}: bucket, size by folder, cost, recent uploads; stats: by day and platform, growth, under way. list {path?, recursive?}: files, size, SHA-1. where {path}: copies, what waits for Drive. to_drive {path}: to Drive too (important data). stores: B2, Drive and hpc disks now, their limits, what waits. remove {path, yes?, files?}: waste, for good; previews first; what is registered goes by place. Jobs read it with compute_exec b2_in.',
     readOnly: false,
     gateway: true,
     input: {
@@ -465,7 +465,7 @@ export const TOOLS = [
   {
     name: 'hpc_call',
     title: 'SJTU supercomputer',
-    description: 'SJTU supercomputer: platforms pi (default) and siyuan, each with its accounts (args cluster?, account?). Work and any command go through compute_exec. status {fresh?}: queues, free cores and GPUs, presets (ready job sizes), storage, limits, your jobs. usage. jobs {days?}: all, ended ones too. job {job_id}: state, times, memory, advice. Previews until args.yes: set {job_id, mem_gb?, hours?, hold?} (while it waits), cancel {job_id}, files {action: list|read|size|mkdir|move|copy|delete, path, to?} (first three need no yes; changes under ~/agora), drive {action: copy|status|stop|mount|unmount, direction?: to_drive|from_drive|to_b2|from_b2, path?, drive?, b2?, id?, at?, read_only?} (mount any Drive folder at any empty folder), login {data?}: for the operator. Results stay here, recorded (held); important ones go to B2 and Drive, waiting here while Drive refuses uploads (drive_cap). any true: also other sessions\' jobs, or all of the home folder. OVER_LIMIT, SETUP_INCOMPLETE: ask the operator; LOGIN_HELD: login.',
+    description: 'SJTU supercomputer: platforms pi (default) and siyuan, each with its accounts (args cluster?, account?). Work and any command go through compute_exec. status {fresh?}: queues, free cores and GPUs, presets (ready job sizes), storage, limits, your jobs. usage. jobs {days?}: all, ended ones too. job {job_id}: state, times, memory, advice. Previews until args.yes: set {job_id, mem_gb?, hours?, hold?} (while it waits), cancel {job_id}, files {action: list|read|size|mkdir|move|copy|delete, path, to?} (changes under ~/agora), drive {action: copy|status|stop|mount|unmount, direction?: to_drive|from_drive|to_b2|from_b2, path?, drive?, b2?, id?, at?, read_only?} (mount a Drive folder at an empty folder), login {data?}: for the operator. Results stay here, recorded (held); important ones go to B2 and Drive, waiting here while Drive refuses uploads (drive_cap). any true: also others\' jobs, or all of the home folder. OVER_LIMIT, SETUP_INCOMPLETE: ask the operator; LOGIN_HELD: login.',
     readOnly: false,
     gateway: true,
     input: {
@@ -485,7 +485,7 @@ export const TOOLS = [
   {
     name: 'name_window',
     title: 'Name this window',
-    description: 'Give this conversation a short name others address it by (to_windows), e.g. the part of the work it does: review, lead. Fails with NAME_TAKEN, or WINDOW_UNKNOWN when the client does not say which conversation is calling.',
+    description: 'Give this conversation a short name others address it by (to_windows), e.g. the part of the work it does: review, lead. NAME_TAKEN, or WINDOW_UNKNOWN when the client does not say which conversation is calling.',
     readOnly: false,
     input: {
       name: z.string().min(1).max(48).describe('One word: no blanks, commas, quotes or brackets'),
@@ -530,6 +530,17 @@ export const TOOLS = [
       clean_over_gb: z.number().min(0.1).optional(),
       since: z.string().min(10).max(40).optional().describe('list: ISO'),
       limit: z.number().int().min(1).max(50).optional(),
+    },
+  },
+  {
+    name: 'place',
+    title: 'Working folders',
+    description: 'Work folders, local and cloud. First open {project, task, purpose?, repo?, branch?, gb?}; {project, location, kind} registers what exists (b2:, drive: too). child {place, name?}: for a helper. backup {path, yes?}: to B2. supersede {new, old, evidence: file}. close {place, keep?, copies?: [{from, to}], rebuild?: [{path, by}]}. plan {place | path}; clean {plan}. keep {place, days, reason}. claim {place | path}. revise {path, reason}: before final results change. list {project?, due?, ownerless?, todo?}. where {path?}: whose, who writes; none: yours. old {group?, ids?, clean?}: old chats, caches, runs. config {set?, reason}: settings (asks unless you schedule). programs {end?, keep?}: what you left running.',
+    readOnly: false,
+    gateway: true,
+    input: {
+      op: z.enum(['open', 'child', 'backup', 'supersede', 'close', 'list', 'where', 'plan', 'clean', 'keep', 'claim', 'revise', 'old', 'config', 'programs']),
+      args: z.record(z.string(), z.any()).optional(),
     },
   },
   {

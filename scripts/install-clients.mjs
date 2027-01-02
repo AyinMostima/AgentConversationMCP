@@ -17,6 +17,7 @@
 //   claude       %USERPROFILE%\.claude\settings.json     SessionStart, UserPromptSubmit, Stop
 //   codex        %USERPROFILE%\.codex\hooks.json         SessionStart, UserPromptSubmit, Stop, PostToolUse
 //   antigravity  %USERPROFILE%\.gemini\config\hooks.json  SessionStart, PreInvocation, Stop
+//   and before a command or a change of a file runs, in all of them: PreToolUse (place-guard.mjs)
 //
 // Codex runs a hook only after the person reviewed it once in the app
 // (Settings, Hooks); that step is theirs and is not taken here.
@@ -28,6 +29,7 @@
 //          --data-dir DIR --core-port N --mcp-port N   for a non-default instance; passed on to the bridge
 //          --no-hooks   only the MCP entry, no hooks
 //          --hooks-only only the hooks, the MCP entry is left as it is
+//          --drop-backups  the backups this run made go again, once every file it wrote was read back
 //
 // Only the entry named acm and the hooks that run src/mcp/hook.mjs are added,
 // replaced or removed. A file is backed up next to itself (.bak-acm-<time>)
@@ -63,8 +65,11 @@ for (const name of ['--data-dir', '--core-port', '--mcp-port']) {
 const remove = argv.includes('--remove');
 const withHooks = !argv.includes('--no-hooks');
 const hooksOnly = argv.includes('--hooks-only');
-const CLIENTS = ['claude', 'codex', 'antigravity', 'grok', 'grok-build', 'cursor'];
-const named = argv.filter((value) => !['--remove', '--no-hooks', '--hooks-only'].includes(value));
+const dropBackups = argv.includes('--drop-backups');
+/** What this run wrote: {file, text, backup}. */
+const written = [];
+const CLIENTS = ['claude', 'codex', 'antigravity', 'grok', 'grok-build'];
+const named = argv.filter((value) => !['--remove', '--no-hooks', '--hooks-only', '--drop-backups'].includes(value));
 const unknown = named.filter((value) => !CLIENTS.includes(value));
 if (unknown.length > 0) {
   console.error(`[ERROR] unknown client or option: ${unknown.join(', ')}. Clients: ${CLIENTS.join(', ')}`);
@@ -112,6 +117,17 @@ function commandLine(client, event) {
     .map((word) => (/\s/.test(word) ? `"${word}"` : word))
     .join(' ');
 }
+
+// The tools that run commands, change files or start a sub-agent, by the names the applications
+// give them. Nothing else waits for the guard. It answers in about a tenth of a second.
+const GUARD_TIMEOUT = 10;
+const MCP_FILE_TOOLS = 'mcp__.+__(write_file|create_directory|move_file|edit_block|start_process|interact_with_process|run_in_terminal)';
+const GUARDED = {
+  claude: `^(Bash|PowerShell|Monitor|Write|Edit|MultiEdit|NotebookEdit|Agent|Task|${MCP_FILE_TOOLS})$`,
+  codex: `^(Bash|exec|exec_command|shell|shell_command|local_shell|apply_patch|.*spawn_agent|${MCP_FILE_TOOLS})$`,
+  'grok-build': `^(run_terminal_command|run_terminal_cmd|bash|write|edit|search_replace|apply_patch|delete|spawn_subagent|${MCP_FILE_TOOLS})$`,
+  antigravity: '^(run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|delete_file|move_file|invoke_subagent)$',
+};
 
 const mentionsOurHook = (value) => JSON.stringify(value).replaceAll('\\\\', '/').includes('src/mcp/hook.mjs');
 
@@ -167,6 +183,7 @@ function claudeHooks() {
     SessionStart: { hooks: [run('start'), watch] },
     UserPromptSubmit: { hooks: [run('prompt')] },
     Stop: { hooks: [run('stop'), watch] },
+    PreToolUse: { matcher: GUARDED.claude, hooks: [run('guard', { timeout: GUARD_TIMEOUT })] },
   });
   return `hooks: ${file} ${save(file, `${JSON.stringify(merged, null, 2)}\n`)}`;
 }
@@ -181,6 +198,9 @@ function codexHooks() {
     // After every tool call: an urgent message for this thread reaches the model in
     // the middle of its turn, without waiting for the turn to end.
     PostToolUse: { hooks: [{ ...run('tool'), timeout: 5 }] },
+    PreToolUse: { matcher: GUARDED.codex, hooks: [{ ...run('guard'), timeout: GUARD_TIMEOUT }] },
+    // Codex hands a sub-agent's task over sealed: the sub-agent hears of its folder when it starts.
+    SubagentStart: { hooks: [{ ...run('spawned'), timeout: GUARD_TIMEOUT }] },
   });
   if (remove && !existsSync(file)) {
     return 'hooks: none installed';
@@ -198,7 +218,7 @@ function antigravityHooks() {
   if (!remove) {
     const run = (event) => [{ type: 'command', command: commandLine('antigravity', event), timeout: HOOK_TIMEOUT }];
     // PreInvocation runs before each call of the model, which covers the person's prompt.
-    config.acm = { enabled: true, SessionStart: run('start'), PreInvocation: run('prompt'), Stop: run('stop') };
+    config.acm = { enabled: true, SessionStart: run('start'), PreInvocation: run('prompt'), Stop: run('stop'), PreToolUse: [{ matcher: GUARDED.antigravity, hooks: [{ ...run('guard')[0], timeout: GUARD_TIMEOUT }] }] };
   }
   // No byte order mark: Antigravity ignored hook files that had one.
   return `hooks: ${file} ${save(file, `${JSON.stringify(config, null, 2)}\n`)}`;
@@ -232,6 +252,7 @@ function save(file, text) {
     }
   }
   writeFileSync(file, text);
+  written.push({ file, text, ...(before === undefined ? {} : { backup }) });
   return before === undefined ? 'created' : `updated, backup ${backup}`;
 }
 
@@ -360,6 +381,7 @@ function grokBuildHooks(folder) {
     PostToolUse: [{ hooks: [run('tool', 5)] }],
     // At the end of a turn: what is urgent keeps the session going.
     Stop: [{ hooks: [run('stop')] }],
+    PreToolUse: [{ matcher: GUARDED['grok-build'], hooks: [run('guard', GUARD_TIMEOUT)] }],
   };
   mkdirSync(join(folder, 'hooks'), { recursive: true });
   return `hooks: ${file} ${save(file, `${JSON.stringify({ hooks }, null, 2)}\n`)}`;
@@ -389,62 +411,7 @@ function grokBuild() {
   return andHooks(`${file} ${save(file, `${lines.join(eol)}${eol}`)}`, () => grokBuildHooks(folder));
 }
 
-/** Cursor's own hooks: <home>/.cursor/hooks.json, next to whatever else is there. */
-function cursorHooks(folder) {
-  const file = join(folder, 'hooks.json');
-  if (remove && !existsSync(file)) {
-    return 'hooks: none installed';
-  }
-  const config = readJson(file);
-  const hooks = typeof config.hooks === 'object' && config.hooks !== null ? config.hooks : {};
-  // The desktop app runs the line through PowerShell, the command line through its own shell: a line that needs no quoting.
-  const ours = {
-    // A note for the model when a session starts: what is unread by then.
-    sessionStart: { command: commandLine('cursor', 'start'), timeout: HOOK_TIMEOUT },
-    // Cursor takes no text from a hook at a prompt: this one only says that the conversation is at work.
-    beforeSubmitPrompt: { command: commandLine('cursor', 'prompt'), timeout: HOOK_TIMEOUT },
-    // After a tool call: what is unread after the first one of a turn, what is urgent after any.
-    postToolUse: { command: commandLine('cursor', 'tool'), timeout: 5 },
-    // At the end of a turn: what is urgent is submitted as the next message.
-    stop: { command: commandLine('cursor', 'stop'), timeout: HOOK_TIMEOUT },
-    // The command line reports no end of a turn when it runs one prompt and leaves, only the
-    // end of the session: the conversation is at rest then, and nobody is left to be told.
-    sessionEnd: { command: commandLine('cursor', 'stop'), timeout: HOOK_TIMEOUT },
-  };
-  for (const event of Object.keys(ours)) {
-    const kept = (Array.isArray(hooks[event]) ? hooks[event] : []).filter((entry) => !mentionsOurHook(entry));
-    if (!remove) {
-      kept.push(ours[event]);
-    }
-    if (kept.length > 0) {
-      hooks[event] = kept;
-    } else {
-      delete hooks[event];
-    }
-  }
-  const merged = { ...config, version: config.version ?? 1, hooks };
-  return `hooks: ${file} ${save(file, `${JSON.stringify(merged, null, 2)}\n`)}`;
-}
-
-function cursor() {
-  const folder = join(home, '.cursor');
-  if (!existsSync(folder)) {
-    return `skipped, ${folder} does not exist (Cursor has not been run on this account)`;
-  }
-  if (hooksOnly) {
-    return cursorHooks(folder);
-  }
-  const file = join(folder, 'mcp.json');
-  const config = readJson(file);
-  const servers = typeof config.mcpServers === 'object' && config.mcpServers !== null ? config.mcpServers : {};
-  delete servers.acm;
-  if (!remove) {
-    servers.acm = { command: node, args: bridgeArgs('cursor') };
-  }
-  return andHooks(`${file} ${save(file, `${JSON.stringify({ ...config, mcpServers: servers }, null, 2)}\n`)}`, () => cursorHooks(folder));
-}
-
-const steps = { claude, codex, antigravity, grok, 'grok-build': grokBuild, cursor };
+const steps = { claude, codex, antigravity, grok, 'grok-build': grokBuild };
 let failed = false;
 for (const client of targets) {
   try {
@@ -455,6 +422,14 @@ for (const client of targets) {
     const detail = String(error.stderr ?? '').trim() || error.message;
     console.error(`[ERROR] ${client}: ${detail}`);
   }
+}
+// Only this run's own backups, and only when every file holds what was written: a client may have
+// written its settings at the same moment, and then its backup is what tells.
+if (dropBackups && !failed) {
+  const wrong = written.filter(({ file, text }) => { try { if (file.endsWith('.json')) JSON.parse(readFileSync(file, 'utf8')); return readFileSync(file, 'utf8') !== text; } catch { return true; } });
+  const gone = wrong.length > 0 ? [] : written.filter((one) => one.backup !== undefined);
+  for (const { backup } of gone) rmSync(backup);
+  console.log(wrong.length > 0 ? `[WARN] ${wrong.map((one) => one.file).join(', ')} changed since: the backups stay` : `[OK] ${gone.length} backup(s) of this run removed after reading back`);
 }
 if (!remove && !failed && !hooksOnly) {
   console.log('\nRestart each client completely. No pairing step is needed: the first one to start also starts the service.');

@@ -7,7 +7,7 @@ import { BoardView, GoalLine, useTasks } from './Board';
 import { GrokPrefillButton } from './Grok';
 import { ArchivedBar, ConversationMenu, ListSearch, NO_FILTER, TidyBar, isFiltering, lastActivity, matchesFilter } from './Tidy';
 import type { ListFilter } from './Tidy';
-import { ActionButton, CopyButton, Icon, Markdown, MoreButton, Pill, ProviderMark, RECEIPT_TONE, RUN_TONE, Segmented, SubmitButton, Switch, conversationName, formatBytes, formatFullTime, formatTime, providerInfo, shortId, useBusy } from './format';
+import { ActionButton, CopyButton, Icon, Markdown, MoreButton, Pill, ProviderMark, RECEIPT_TONE, RUN_TONE, SERVICE, Segmented, SubmitButton, Switch, conversationName, formatBytes, formatFullTime, formatTime, providerInfo, shortId, useBusy } from './format';
 import { useI18n, type Messages } from './i18n';
 
 // How much of a conversation the timeline holds. A long conversation is opened at its end;
@@ -205,9 +205,17 @@ function useMessages(conversation: Conversation | undefined) {
   return { messages, loading, failed, retry: () => setAttempt((count) => count + 1), hasEarlier: start > 0, loadEarlier };
 }
 
+/** The face of who wrote a message: the operator's, this service's, or that of the application. */
+function senderProvider(message: Message): string | null {
+  return message.sender.kind === 'operator' ? null : message.sender.kind === 'service' ? SERVICE : message.sender.provider;
+}
+
 function senderName(message: Message, t: Messages): string {
   if (message.sender.kind === 'operator') {
     return t.common.operator;
+  }
+  if (message.sender.kind === 'service') {
+    return t.common.service;
   }
   return message.sender.display_name ?? providerInfo(message.sender.provider, t).name;
 }
@@ -603,20 +611,21 @@ const MessageItem = memo(function MessageItem({ message, members, parent, onSend
   };
   const showTag = message.kind === 'handoff' || message.kind === 'decision';
   const forwarded = message.payload?.forwarded as Record<string, unknown> | undefined;
+  const senderKey = message.sender.kind === 'operator' || message.sender.kind === 'service' ? message.sender.kind : message.sender.agent_id;
   return (
     <article className="msg" id={message.message_id}>
-      {message.sender.kind === 'operator' || message.sender.agent_id !== null ? (
+      {senderKey !== null ? (
         <button
           type="button"
           className="msg-face"
           title={t.workspace.historyOf(senderName(message, t))}
           aria-label={t.workspace.historyOf(senderName(message, t))}
-          onClick={() => onSender({ key: message.sender.kind === 'operator' ? 'operator' : message.sender.agent_id!, name: senderName(message, t), provider: message.sender.kind === 'operator' ? null : message.sender.provider })}
+          onClick={() => onSender({ key: senderKey, name: senderName(message, t), provider: senderProvider(message) })}
         >
-          <ProviderMark provider={message.sender.kind === 'operator' ? null : message.sender.provider} />
+          <ProviderMark provider={senderProvider(message)} />
         </button>
       ) : (
-        <ProviderMark provider={message.sender.provider} />
+        <ProviderMark provider={senderProvider(message)} />
       )}
       <div className="msg-main">
         <header className="msg-head">
@@ -647,7 +656,7 @@ const MessageItem = memo(function MessageItem({ message, members, parent, onSend
         {forwarded !== undefined && (
           <p className="msg-reply">
             {t.workspace.forwarded(
-              String(forwarded.sender_display_name ?? t.common.operator),
+              String(forwarded.sender_display_name ?? (forwarded.sender_kind === 'service' ? t.common.service : t.common.operator)),
               forwarded.sender_label ? String(forwarded.sender_label) : null,
               String(forwarded.task_code),
               forwarded.note ? String(forwarded.note) : null,

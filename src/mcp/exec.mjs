@@ -55,6 +55,15 @@ const GOOGLE = 'https://www.googleapis.com';
 // The script may hold a key lent to the run: it is handed to the shell in its environment (which only the
 // process's own user reads) and taken out of it at once, never as an argument, which every user of a machine can list.
 export const CLI_UNREACHED = 255;
+/** What a listing with sharing says of the folders of one name: true when any of them is open to more than named people, undefined when there is none. */
+export function openToAnyone(listed, name) {
+  const found = JSON.parse(listed).filter((one) => one?.IsDir === true && one.Name === name);
+  if (found.length === 0) return undefined;
+  return found.some((one) => {
+    if (one.Metadata?.permissions === undefined) throw new Error('Drive did not say who can open it');
+    return JSON.parse(one.Metadata.permissions).some((each) => each.type === 'anyone' || each.type === 'domain');
+  });
+}
 export function cliWrapper(script) {
   return `import base64, os, subprocess, sys
 s = base64.b64decode(${JSON.stringify(Buffer.from(script, 'utf8').toString('base64'))}).decode('utf-8')
@@ -232,7 +241,8 @@ push_log() {
 }
 stopped=0
 trap 'stopped=1; [ -n "\${C:-}" ] && kill -TERM "$C" 2>/dev/null' TERM INT HUP
-( while sleep ${Number(everySeconds)}; do push_log; done ) & LOOP=$!
+# The sleep outlives the loop it is in: it holds no file of the run open.
+( while sleep ${Number(everySeconds)} >/dev/null 2>&1; do push_log; done ) & LOOP=$!
 ${exports}
 ${before ? `${before}\n` : ''}cd ${q(cwd)} 2>/dev/null || cd "$R"
 bash "$R/.agora/command.sh" >>"$L" 2>&1 & C=$!
@@ -268,11 +278,14 @@ export function startExec({
   root = env.ACM_EXEC_ROOT ?? '',
   putFile,
   listFiles,
+  driveSide,
   retryMs = 30_000,
   colabCli,
   // Backblaze B2 (b2.mjs): where results go first.
   b2,
 }) {
+  // The register of working places, when it is served (see registerWith).
+  let register;
   // Drive refused an upload somewhere: the supercomputer keeps that in its status.
   const capSeen = hpc?.capSeen;
   const DRIVE = `${root}/content/drive/MyDrive`;
@@ -318,13 +331,19 @@ export function startExec({
     }
     Object.assign(entry, entry.withdrawn ? { state: 'stopped', phase: 'withdrawn', ended_at: new Date().toISOString() } : { state: 'failed', phase: 'failed', error: 'the service restarted before the job started' });
   }
+  // Asked for twice a minute: what is as it was written last is not written again.
+  const written = new Map();
   const save = () => {
     mkdirSync(dir, { recursive: true });
     const ended = jobs.filter((job) => job.state !== 'running');
     const drop = new Set(ended.slice(0, Math.max(0, ended.length - MAX_JOBS_KEPT)));
     jobs = jobs.filter((job) => !drop.has(job));
-    writeSaved(jobsFile, JSON.stringify(jobs, null, 1), { earlier: true });
-    writeSaved(shippedFile, JSON.stringify(shipped, null, 1), { earlier: true });
+    for (const [file, value] of [[jobsFile, jobs], [shippedFile, shipped]]) {
+      const text = JSON.stringify(value, null, 1);
+      if (written.get(file) === text) continue;
+      writeSaved(file, text, { earlier: true });
+      written.set(file, text);
+    }
   };
   const token = () => (['ok', 'unreachable'].includes(github?.state?.().state) ? github.value() : undefined);
   const secrets = () => [token(), ...(thunder?.secrets?.() ?? [])].filter((value) => typeof value === 'string' && value.length >= 6);
@@ -528,6 +547,7 @@ export function startExec({
   const putOnDrive = putFile ?? rcloneCopy;
   // What Drive itself holds under a folder of MyDrive, read from this computer: each file with
   // size, time and sha256, and the text of RECEIPT.json if there is one.
+  const NO_FOLDER = Symbol('no folder');
   async function rcloneList(path, hash = 'sha256') {
     const state = (await setup?.state?.()) ?? {};
     if (!driveUsable(state.drive)) return undefined;
@@ -540,10 +560,12 @@ export function startExec({
         windowsHide: true,
         maxBuffer: 16 * 1024 * 1024,
         env: { ...env, ...(proxy ? { HTTPS_PROXY: proxy.href, HTTP_PROXY: proxy.href, NO_PROXY: 'localhost,127.0.0.1,::1' } : {}) },
-      }, (error, stdout) => done(error ? undefined : String(stdout)));
+      // 3 is rclone's word for a folder that is not there; anything else says nothing of it.
+      }, (error, stdout) => done(error?.code === 3 ? NO_FOLDER : error ? undefined : String(stdout)));
     });
     const listed = await run(['lsjson', '-R', '--files-only', '--hash', '--hash-type', hash, remote]);
     if (listed === undefined) return undefined;
+    if (listed === NO_FOLDER) return { entries: [], gone: true };
     let entries;
     try {
       entries = JSON.parse(listed || '[]');
@@ -551,15 +573,45 @@ export function startExec({
       return undefined;
     }
     const receipt = entries.some((file) => file.Path === 'RECEIPT.json') ? await run(['cat', `${remote}/RECEIPT.json`]) : undefined;
-    return { entries, ...(receipt ? { receipt } : {}) };
+    return { entries, ...(typeof receipt === 'string' && receipt !== '' ? { receipt } : {}) };
   }
-  const listOnDrive = listFiles ?? rcloneList;
+  const askDrive = listFiles ?? rcloneList;
+  /** For results that were sent there: a folder that is not there is no list of them. */
+  const listOnDrive = async (...given) => { const one = await askDrive(...given); return one?.gone === true ? undefined : one; };
 
+  // Where the archives of code lie on Drive: with everything else of the standard's folders. The
+  // ones from before lie in Drive's root, where nothing belongs.
+  const BEFORE = '.agora/code';
+  const codeFolder = () => register?.codeFolder?.() ?? BEFORE;
+  const pathOf = (key) => shipped[key]?.path ?? `${BEFORE}/${key}.tar.gz`;
+  // Not right at the start: the service is started often, and then has other things to do.
+  let codeTidied = Date.now() - 86_400_000 + 10 * 60_000;
+  /** Archives of code nothing asked for in a month, and those in the old place: into Drive's trash. They are made again from git. */
+  async function tidyArchives() {
+    if (Date.now() - codeTidied < 86_400_000 || jobs.some((entry) => entry.preparing)) return;
+    codeTidied = Date.now();
+    for (const [key, one] of Object.entries(shipped)) {
+      const at = pathOf(key);
+      // Nothing but an archive of this layer's own making, by its name: what the list names besides is not its to remove.
+      if (!/^[\w.-]+\/[0-9a-f]{12}$/.test(key) || !at.endsWith(`/${key}.tar.gz`) || at.split('/').includes('..')) continue;
+      if (at.startsWith(`${codeFolder()}/`) && Date.now() - Date.parse(one.used ?? one.at) < 30 * 86_400_000) continue;
+      const done = await onDriveSide((remote) => ['deletefile', `${remote}${at}`, '--drive-use-trash=true'], 5 * 60_000);
+      if (done === undefined) return;
+      // One that is not there any more is as good as taken away.
+      if (done.code !== 0 && !/not found|object not found|directory not found/i.test(String(done.stderr))) continue;
+      delete shipped[key];
+      save();
+      say(`compute: the code archive ${at} went into Drive's trash`);
+    }
+    if (codeFolder() === BEFORE || Object.keys(shipped).some((key) => pathOf(key).startsWith('.agora/'))) return;
+    const left = await onDriveSide((remote) => ['lsf', `${remote}.agora`, '-R', '--files-only'], 60_000);
+    if (left?.code === 0 && left.stdout.trim() === '') await onDriveSide((remote) => ['rmdirs', `${remote}.agora`], 60_000);
+  }
   /** For Colab: the commit's tree as an archive on Drive (made once per commit), and its commit object. */
   // With `put` the archive goes there instead (put(file, sha256)), and nothing is remembered.
   async function ship(resolved, put) {
     const key = `${resolved.source}/${resolved.commit.slice(0, 12)}`;
-    const drivePath = `.agora/code/${key}.tar.gz`;
+    const drivePath = `${codeFolder()}/${key}.tar.gz`;
     const work = join(dir, 'ship', `${resolved.commit.slice(0, 12)}-${randomBytes(3).toString('hex')}`);
     mkdirSync(work, { recursive: true });
     try {
@@ -570,7 +622,9 @@ export function startExec({
       const object = await runGit(['cat-file', 'commit', resolved.commit], work);
       if (object.code !== 0) throw new ExecRefusal('CODE_SHIP_FAILED', 'the commit object could not be read', {}, 502);
       const commitObject = Buffer.from(object.stdout, 'utf8').toString('base64');
-      if (put === undefined && shipped[key]?.sha256) {
+      if (put === undefined && shipped[key]?.sha256 && pathOf(key) === drivePath) {
+        shipped[key].used = new Date().toISOString();
+        save();
         return { drivePath, sha256: shipped[key].sha256, commitObject };
       }
       const file = join(work, 'code.tar.gz');
@@ -589,7 +643,7 @@ export function startExec({
       }
       const sent = await putOnDrive(file, drivePath);
       if (sent.code !== 0) throw new ExecRefusal('CODE_SHIP_FAILED', `the archive could not be put on Drive: ${short(sent.stderr, 200)}`, {}, 502);
-      shipped[key] = { sha256: digest, at: new Date().toISOString(), bytes: statSync(file).size };
+      shipped[key] = { sha256: digest, at: new Date().toISOString(), path: drivePath, bytes: statSync(file).size };
       save();
       return { drivePath, sha256: digest, commitObject };
     } finally {
@@ -732,6 +786,8 @@ export function startExec({
     }
     // Given as the path it has on a Colab machine, it is the same folder.
     const folder = parts.join('/').replace(/^(?:content\/drive\/)?MyDrive(?:\/|$)/, '');
+    // Written twice it would have one name in the register and another in the bucket.
+    if (/^content\/drive\/MyDrive(?:\/|$)/.test(folder)) throw new ExecRefusal('INVALID_ARGUMENT', 'results names MyDrive twice: give the path below it once');
     if (folder === '') throw new ExecRefusal('INVALID_ARGUMENT', 'results must be a folder under MyDrive, not MyDrive itself');
     // The bucket has the same paths as below MyDrive: a folder called MyDrive there would be another place in it.
     if (/^MyDrive(?:\/|$)/.test(folder)) throw new ExecRefusal('INVALID_ARGUMENT', 'results is a path below MyDrive; a folder called MyDrive in MyDrive is not taken');
@@ -847,6 +903,8 @@ printf '\\n__EXIT=%s\\n' "$E"
 
   async function upload(box, args, target) {
     const { files, bytes } = localFiles(args.from, box.limit);
+    const against = register?.againstSending(files);
+    if (against !== undefined) throw new ExecRefusal('HOLDS_SECRETS', against, {}, 409);
     const to = String(args.to ?? `${box.paths.work}/uploads`);
     if (!to.startsWith('/')) throw new ExecRefusal('INVALID_ARGUMENT', 'to is an absolute path on the machine');
     if (args.yes !== true) {
@@ -924,6 +982,10 @@ printf '\\n__EXIT=%s\\n' "$E"
       const clash = inputs.find((one) => `${one}/`.startsWith(`${out}/`) || `${out}/`.startsWith(`${one}/`));
       if (clash !== undefined) throw new ExecRefusal('INVALID_ARGUMENT', `results (${out}) and b2_in (${clash}) are the same folder or one inside the other: give the results a folder of their own`);
     }
+    // Who it is for, what its results are, and whether its folder goes at the end: see place-cloud.mjs.
+    const life = register?.lifeOf(args, results);
+    // What is to stay is kept in two places, unless the one who hands it in says otherwise.
+    if (life?.said && life.keep !== 'trial' && args.important === undefined) args = { ...args, important: true };
     const planned = box.plan?.(args);
     if (planned) {
       const folder = args.drive?.folder;
@@ -933,7 +995,7 @@ printf '\\n__EXIT=%s\\n' "$E"
       box.ensureRoom(planned.plan);
     }
     if (args.yes !== true) {
-      return { preview: { target, op: 'job', ...(inputs.length > 0 ? { b2_in: b2InNames(inputs), b2_in_note: b2InNote(box) } : {}), ...(planned ? { plan: planned.plan, at_most: planned.cost, ...(await box.estimate?.(planned.plan).catch(() => ({}))), ...(box.driveNote?.(args) ? { drive_note: box.driveNote(args) } : {}) } : {}), ...(results ? (box.kind === 'hpc' ? { results: args.important === true ? `important: copied from $RESULTS_DIR when the job ends, to ${b2?.set() ? `B2 ${b2.bucket()}/${storePath(results)} and ` : ''}MyDrive/${results}, and checked there` : 'kept on the supercomputer at $RESULTS_DIR, recorded under held; not sent to B2 or Drive (important: true for core results and final data)' } : b2?.set() ? { results: `B2 ${b2.bucket()}/${storePath(results)}, copied from $RESULTS_DIR every 10 min and when the job ends, checked by SHA-1${args.important === true ? `; important: also MyDrive/${results}` : '; not to Drive (important: true for core results and final data, kept in both)'}` } : { results: `${DRIVE}/${results}` }) : { note: 'without results nothing is checked on B2 or Drive and the work folder is kept' }), ...(args.scope ? { scope: args.scope } : {}) } };
+      return { preview: { target, op: 'job', ...(inputs.length > 0 ? { b2_in: b2InNames(inputs), b2_in_note: b2InNote(box) } : {}), ...(planned ? { plan: planned.plan, at_most: planned.cost, ...(await box.estimate?.(planned.plan).catch(() => ({}))), ...(box.driveNote?.(args) ? { drive_note: box.driveNote(args) } : {}) } : {}), ...(results ? (box.kind === 'hpc' ? { results: args.important === true ? `important: copied from $RESULTS_DIR when the job ends, to ${b2?.set() ? `B2 ${b2.bucket()}/${storePath(results)} and ` : ''}MyDrive/${results}, and checked there` : 'kept on the supercomputer at $RESULTS_DIR, recorded under held; not sent to B2 or Drive (important: true for core results and final data)' } : b2?.set() ? { results: `B2 ${b2.bucket()}/${storePath(results)}, copied from $RESULTS_DIR every 10 min and when the job ends, checked by SHA-1${args.important === true ? `; important: also MyDrive/${results}` : '; not to Drive (important: true for core results and final data, kept in both)'}` } : { results: `${DRIVE}/${results}` }) : { note: 'without results nothing is checked on B2 or Drive and the work folder is kept' }), ...(args.scope ? { scope: args.scope } : {}), ...(life === undefined ? {} : { keep: life.keep, ...(life.note ? { path_note: life.note } : {}), ...(life.clean ? { when_done: `its work folder is removed when it ends with exit 0${results === undefined ? ', with everything in it' : life.said && life.keep === 'trial' ? ' (results are a trial’s: those kept only in it go with it)' : ' and its results are confirmed elsewhere'}` } : {}) }) } };
     }
     const runId = runIdFor(args.scope);
     const resolved = args.scope ? await resolveCode(args) : undefined;
@@ -957,11 +1019,13 @@ printf '\\n__EXIT=%s\\n' "$E"
       owner: { session_id: who.session_id, label: who.label, window: who.window, conversation_id: who.conversation_id },
       next_at: Date.now() + pollMs,
       ...(planned ? { plan: planned.plan, at_most: planned.cost } : {}),
+      ...(life === undefined ? {} : { life }),
       // Left to AGORA: the job may be moved to a queue with room when it waits.
       ...(box.kind === 'hpc' && ['queue', 'partition', 'preset'].every((key) => args[key] === undefined) ? { free: true } : {}),
     };
     jobs.push(entry);
     save();
+    if (life !== undefined) await register.started(entry).catch((error) => say(`[WARN] exec ${runId}: not in the register of places: ${short(error.message, 160)}`));
     // The code, the start and the run record happen here; a long checkout does not hold the call.
     // Stopped while it was being prepared: nothing more is done for it.
     // A step that never answers (a connection that hangs without closing) would keep the job
@@ -1056,6 +1120,7 @@ echo "JOB_STARTED=$(cat "$R/.agora/pid" 2>/dev/null)"
         entry.ended_at = new Date().toISOString();
         if (!withdrawn) entry.error = short(clean(`${error.code ?? 'FAILED'}: ${error.message}`), 300);
         // Never started: the keys go back, and their files on the machine with them.
+        if (life !== undefined) await register.failed?.(entry).catch(() => undefined);
         if (entry.run_dir) await box.sh(`rm -f ${['b2in.conf', 'b2.conf', 'b2-end.conf'].map((name) => q(`${entry.run_dir}/.agora/${name}`)).join(' ')}`, { timeoutMs: 60_000 }).catch(() => undefined);
         await returnKeys(entry).catch(() => undefined);
         await tidyCode(box, entry).catch(() => undefined);
@@ -1078,7 +1143,7 @@ echo "JOB_STARTED=$(cat "$R/.agora/pid" 2>/dev/null)"
       ...(entry.recorded ? { recorded: entry.recorded } : {}),
       ...(inputs.length > 0 ? { b2_in: b2InNames(inputs), b2_in_note: b2InNote(box) } : {}),
       ...(entry.error ? { error: entry.error } : {}),
-      note: entry.state === 'failed' ? undefined : `AGORA follows it and writes to you when it ends: results ${box.kind === 'hpc' && args.important !== true ? 'kept on the supercomputer, recorded' : viaB2 || box.toB2 ? `copied to B2 and checked there${args.important === true ? ', and to Drive as well' : ''}` : `${box.kind === 'hpc' ? 'copied to and ' : ''}checked on Drive`}; the work folder stays until somebody decides to clean it. poll shows it meanwhile${box.kind === 'hpc' ? '; do not wait for it' : ''}.`,
+      note: entry.state === 'failed' ? undefined : `AGORA follows it and writes to you when it ends: results ${box.kind === 'hpc' && args.important !== true ? 'kept on the supercomputer, recorded' : viaB2 || box.toB2 ? `copied to B2 and checked there${args.important === true ? ', and to Drive as well' : ''}` : `${box.kind === 'hpc' ? 'copied to and ' : ''}checked on Drive`}; ${life?.clean ? 'its work folder goes at the end, as you said' : 'the work folder stays until somebody decides to clean it'}. poll shows it meanwhile${box.kind === 'hpc' ? '; do not wait for it' : ''}.`,
     };
   }
 
@@ -1270,6 +1335,7 @@ fi
       for (const [index, path] of inputs.entries()) {
         lent.push(noteLent(await b2.lend({ purpose: `${entry.run_id}-in${index + 1}`, by, hours: 168, prefix: path, name: index === 0 ? 'B2IN' : `B2IN${index + 1}`, readOnly: true, owner: 'exec' })));
         entry.b2_in_keys = lent.map((one) => one.id);
+        entry.b2_in = inputs;
         save();
       }
       const done = await box.sh(`set -e\numask 077\nA=${q(`${entry.run_dir}/.agora`)}; mkdir -p "$A"\n${b2Tool(box)}\nprintf '%s' "$RC" > "$A/rclone-path"\nprintf '%s' ${q(b64(lent.flatMap((one) => one.lines).join('\n')))} | base64 -d > "$A/b2in.conf"\necho B2_KIT=OK\n`, { timeoutMs: 10 * 60_000, retry: true });
@@ -1291,7 +1357,7 @@ ${inputs.map((path, index) => `export ${b2InVar(index)}=${q(`${index === 0 ? 'B2
 b2_in() { "$B2_RCLONE" --config "$B2_CONF" "$@"; }; export -f b2_in`;
   /** In the job: what is written goes to the bucket every ten minutes, and once more when it ends. */
   const b2Before = (to) => `b2_sync() { local RC; RC=$(cat "$R/.agora/rclone-path" 2>/dev/null); [ -x "$RC" ] && [ -s "$R/.agora/b2.conf" ] && [ -d "$RES" ] && "$RC" copy "$RES" ${q(`AGORAB2:${to}`)} --config "$R/.agora/b2.conf" ${B2_COPY} >>"$R/.agora/b2.log" 2>&1; return 0; }
-( while sleep ${Math.max(1, Number(env.ACM_B2_SYNC_SEC ?? 600))}; do b2_sync; done ) & B2LOOP=$!`;
+( while sleep ${Math.max(1, Number(env.ACM_B2_SYNC_SEC ?? 600))} >/dev/null 2>&1; do b2_sync; done ) & B2LOOP=$!`;
   const B2_AFTER = 'kill "$B2LOOP" 2>/dev/null; push_log; b2_sync';
   /**
    * The results of a run, from its machine to the bucket, and checked: the copy runs there by
@@ -1593,16 +1659,18 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
   }
 
   /** Whether Drive holds the results at this moment, as it did when the run was checked. */
-  async function stillOnDrive(box, entry) {
+  async function stillOnDrive(box, entry, strict = false) {
     // Results in the bucket: it must hold, file by file, what is here and about to go (size and
     // SHA-1), not just as many files; important ones must be on Drive as on B2 as well.
     if (entry.check?.where === 'b2') {
       if (b2 === undefined || !b2.set()) return 'B2 is not served by this service';
       const here = await (box.mover ?? box.heavy ?? box.sh)(sumsScript(entry.results_dir, { gentle: box.kind === 'hpc' }), { timeoutMs: 6 * 3600_000, retry: true }).catch(() => undefined);
+      if (strict && parseSums(here?.out ?? '') === undefined) return 'the files here could not be read: whether the bucket holds them as they are now is not known';
       const made = parseSums(here?.out ?? '') ?? parseSums(await b2.read(`${storePath(entry.results)}/.agora-manifest-${entry.run_id}.sha1`).catch(() => ''));
       if (made === undefined) return 'neither the results here nor their list in the bucket could be read';
       const now = await b2.verify(entry.results, made);
       if (!now.verified) return `B2 does not hold at ${entry.check.on_b2} what is here (${now.why})`;
+      if (strict && now.by_size_only > 0) return `${now.by_size_only} file(s) on B2 have no SHA-1: that they are the same is not known`;
       if (entry.important === true) {
         const drive = await driveMatchesB2(entry);
         if (!drive.ok) return `Drive does not hold what B2 holds (${drive.why})`;
@@ -1615,7 +1683,71 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
     return now.verified && now.new_files >= entry.check.new_files ? undefined : `Drive no longer holds at ${entry.results} what was checked there (${now.new_files} of ${entry.check.new_files} files)`;
   }
 
-  // Deleting is a decision of whoever ran the work or hands it out: never AGORA's own.
+  /**
+   * The work folder of one run, whole. For the register of places, which asked its owner: when the
+   * run was handed in (clean_when_done), or with a plan. What it says was kept elsewhere is looked
+   * up once more first.
+   */
+  // Gone is what the folder above does not list: a disk that is not there for a moment lists nothing at all. $D is the folder.
+  const goneOf = (box) => `if L=$(ls -A "$(dirname "$D")" 2>/dev/null) && ! printf '%s\\n' "$L" | grep -qxF -- "$(basename "$D")"; then echo RUN_DIR=GONE; else echo RUN_DIR=${box.kind === 'hpc' ? 'UNSEEN' : 'GONE'}; fi`;
+  /** `sure` is called right before the folder goes, and throws when it is not to. */
+  async function dropRun(box, entry, { by, strict = false, sure = () => undefined }) {
+    const stays = (why) => ({ removed: false, why });
+    if (entry.state === 'running' || entry.preparing || entry.cleaning) return stays('the run is not over');
+    // Nothing but the folder AGORA made for this very run.
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{5,}$/.test(entry.run_id) || entry.run_dir !== `${box.paths.work}/${entry.run_id}`) return stays('its folder is not where this machine keeps its runs');
+    const trial = entry.life?.said && entry.life.keep === 'trial';
+    if (entry.results && !trial) {
+      if (!entry.check?.verified) return stays('its results were not confirmed on B2 or Drive');
+      // By itself (strict): only what every file's check value says is there; its owner, with a plan in hand, was shown what is not.
+      const missing = await stillOnDrive(box, entry, strict);
+      if (missing !== undefined) return stays(missing);
+    }
+    const sh = (script, limit) => (box.mover ?? box.heavy ?? box.sh)(script, { timeoutMs: limit, retry: true });
+    const gone = goneOf(box);
+    const seen = await sh(`D=${q(entry.run_dir)}; if [ ! -e "$D" ] && [ ! -L "$D" ]; then ${gone}; else echo "RUN_DIR=THERE SIZE=$(du -sk "$D" 2>/dev/null | cut -f1) FILES=$(find "$D" -type f | wc -l) UNSENT=$(find "$D/.agora" -path '*/vfsMeta/*' -type f -exec grep -lE '"Dirty": *true' {} + 2>/dev/null | wc -l) LINK=$([ -L "$D" ] && echo 1 || echo 0) BUSY=$(command -v fuser >/dev/null && find "$D" -type f -print0 2>/dev/null | xargs -0 -r fuser 2>/dev/null | wc -w || echo 0) MOUNT=$(grep -cF " $D/" /proc/mounts)"; fi`, 20 * 60_000);
+    const went = () => {
+      box.wentWith?.(entry.run_dir, by);
+      if (entry.check?.kept && `${entry.check.kept_at}/`.includes(`${entry.run_dir}/`)) entry.check = { where: entry.check.where, kept: false, went: true, ...(entry.check.files === undefined ? {} : { files: entry.check.files, bytes: entry.check.bytes }), verified: false };
+    };
+    if (/RUN_DIR=GONE/.test(seen.out)) { went(); save(); return { removed: true, bytes: 0, files: 0 }; }
+    const [, size, files, unsent, link, busy, mounts] = /RUN_DIR=THERE SIZE=(\d+) FILES=(\d+) UNSENT=(\d+) LINK=(\d) BUSY=(\d+) MOUNT=(\d+)/.exec(seen.out) ?? [];
+    if (size === undefined) return stays('its folder could not be read');
+    if (Number(unsent) > 0) return stays('it holds files that its mount of Drive did not send: their only copy');
+    if (link === '1') return stays('its folder is a link');
+    if (Number(mounts) > 0) return stays('something is mounted in its folder');
+    if (Number(busy) > 0) return stays('a program has files of it open');
+    sure();
+    entry.cleaning = true;
+    save();
+    try {
+      await sh(`rm -rf --one-file-system ${q(entry.run_dir)}`, 60 * 60_000).catch(() => undefined);
+      // What is there says whether it went: an answer that did not come says nothing.
+      const after = await sh(`D=${q(entry.run_dir)}; if [ -e "$D" ] || [ -L "$D" ]; then echo RUN_DIR=THERE; else ${gone}; fi`, 120_000);
+      if (!/RUN_DIR=GONE/.test(after.out)) return { ...stays('it could not be removed whole: what is left is still there'), partly: true };
+    } finally { delete entry.cleaning; }
+    const size_gb = Math.round((Number(size) / 1048576) * 100) / 100;
+    entry.cleanup = { removed: true, by, items: [{ path: entry.run_dir, size_gb }], size_gb };
+    went();
+    if (entry.source) await record({ window: by, session_id: entry.owner?.session_id }, { kind: 'remove', source: entry.source, target: entry.target, size_gb, note: short(`${entry.run_dir}, its owner’s decision`, 300), scope: entry.scope, run_id: entry.run_id, commit: entry.commit }).catch((error) => { entry.cleanup.record_error = short(error.message, 200); });
+    save();
+    return { removed: true, bytes: Number(size) * 1024, files: Number(files) };
+  }
+
+  /** Drive as it is from this computer, for the register: one rclone call, its output or undefined. */
+  async function onDriveSide(args, timeout = 5 * 60_000) {
+    if (driveSide !== undefined) return driveSide(args('gdrive:'));
+    const state = (await setup?.state?.()) ?? {};
+    if (!driveUsable(state.drive)) return undefined;
+    const proxy = proxyFor(GOOGLE, env);
+    return new Promise((done) => {
+      execFile(state.tools?.rclone?.path ?? env.ACM_RCLONE ?? 'rclone', [...args(`${state.drive.remote ?? 'gdrive'}:`), '--config', join(dataDir, 'thunder', 'rclone.conf'), '--retries', '3'], { timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: { ...env, ...(proxy ? { HTTPS_PROXY: proxy.href, HTTP_PROXY: proxy.href, NO_PROXY: 'localhost,127.0.0.1,::1' } : {}) } }, (error, stdout, stderr) => done({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout: String(stdout), stderr: String(stderr) }));
+    });
+  }
+  const keysOf = (entry) => [entry.run_dir && `${entry.target}:${entry.run_dir}`, ...(entry.results ? [`drive:${entry.results}`, ...(b2?.set() ? [`b2:${b2.bucket()}/${storePath(entry.results)}`] : [])] : []), ...(entry.b2_in ?? []).map((one) => `b2:${b2?.bucket()}/${storePath(one)}`)].filter(Boolean);
+
+  // Deleting is a decision of whoever ran the work or hands it out: never AGORA's own. Said when the
+  // work is handed in (clean_when_done), it is carried out when its results are confirmed.
   async function cleanRun(box, args, who, name) {
     const entry = jobs.find((one) => one.run_id === args.run_id);
     if (!entry) throw new ExecRefusal('UNKNOWN_RUN', `no job ${short(args.run_id, 100)}`, {}, 404);
@@ -1859,9 +1991,12 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
     if (stopped && (target.kind === 'hpc' || entry.via_b2 === true)) return;
     entry.state = seen.phase === 'ended' ? 'done' : seen.phase;
     entry.phase = entry.check?.verified ? 'verified' : entry.state;
+    const settled = entry.life === undefined || register === undefined ? '' : await register.ended(entry, { drop: (options) => dropRun(box, entry, options) }).catch((error) => { say(`[WARN] exec ${entry.run_id}: its places were not settled: ${short(error.message, 160)}`); return ''; });
     const outcome = `${entry.name} (${entry.run_id}) on ${entry.target} ${seen.phase === 'ended' ? `ended with exit ${entry.exit}${entry.how && !['COMPLETED', 'FAILED'].includes(entry.how) ? ` (${entry.how})` : ''}` : seen.phase === 'stopped' && entry.stopped_by ? `stopped (asked for by ${entry.stopped_by})` : seen.phase}.${entry.advice ? ` ${entry.advice}.` : ''}`;
     const checked = entry.check
-      ? entry.check.kept
+      ? entry.check.went
+        ? ' Its results were a trial’s, in its work folder alone: they went with it.'
+        : entry.check.kept
         ? ` Results kept on the supercomputer at ${entry.check.kept_at}${entry.check.files !== undefined ? ` (${entry.check.files} files, ${Math.round(entry.check.bytes / 1048576)} MB)` : ''}, ${entry.check.unrecorded ? `which could NOT be written down under held (${entry.check.unrecorded}): note the path yourself` : 'listed under held (hpc_call drive status)'}; not on B2 or Drive. If they are core results or final data: hpc_call drive copy sends them to Drive, and the next such job takes important: true.`
         : entry.check.verified && entry.check.where === 'b2'
         ? ` Results on B2: ${entry.check.on_b2} (${entry.check.files} files, ${Math.round(entry.check.bytes / 1048576)} MB, ${entry.check.by_sha1} checked by SHA-1${entry.check.by_size_only ? `, ${entry.check.by_size_only} large ones by size` : ''}).${entry.check.drive ? ` Important, so ${entry.check.drive}.` : ' Not on Drive (not marked important).'}`
@@ -1877,7 +2012,7 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
             ? ` Results not confirmed on B2 at ${entry.check.on_b2}: ${entry.check.why ?? 'not verified'}. They are still at ${entry.results_dir}, their only place: AGORA tries the copy again by itself${target.kind === 'thunder' ? ' and keeps the instance from idle deletion for 24 h' : ''}.`
             : ` ${entry.check.why && target.kind === 'hpc' ? entry.check.why : `Results not found on Drive at ${entry.results}`}.${entry.check.b2 ? ` ${entry.check.b2}.` : ''}`
       : '';
-    const cleaned = `${entry.cleanup ? ` ${entry.cleanup.why}.` : ''}${entry.code_copy?.startsWith('kept') ? ` Its own copy of the code is ${entry.code_copy}.` : ''}${entry.code_wrote ? ` ${entry.code_wrote[0].toUpperCase()}${entry.code_wrote.slice(1)}.` : ''}`;
+    const cleaned = `${entry.cleanup?.why && !entry.cleanup.removed ? ` ${entry.cleanup.why}.` : ''}${settled ? ` ${settled}` : ''}${entry.code_copy?.startsWith('kept') ? ` Its own copy of the code is ${entry.code_copy}.` : ''}${entry.code_wrote ? ` ${entry.code_wrote[0].toUpperCase()}${entry.code_wrote.slice(1)}.` : ''}`;
     await tell(entry, `${outcome}${checked}${cleaned}${target.kind !== 'thunder' ? '' : onlyThere(entry) ? ' Do not delete the instance yet: the results are on it alone.' : ' The instance still bills until it is deleted: delete it now (thunder_call delete) unless more work is waiting; AGORA deletes it after 30 idle minutes.'}`);
   }
 
@@ -1923,6 +2058,7 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
   async function tick() {
     if (ticking || stopped) return;
     ticking = true;
+    void tidyArchives().catch((error) => say(`[WARN] compute: old code archives: ${short(clean(error.message), 200)}`));
     try {
       for (const entry of jobs) {
         if (entry.state === 'running' || entry.preparing || finishing.has(entry.run_id)) continue;
@@ -1997,7 +2133,7 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
   const MANY = 64;
   const scopeOk = (scope) => scope === undefined || (typeof scope === 'string' && /^[A-Za-z0-9._-]{1,60}$/.test(scope));
   const SCOPE_TEXT = 'scope is the project or paper id as a string (letters, digits, ".", "_", "-", at most 60); source, ref and commit are fields of args beside it';
-  async function manyJobs(rawTarget, given, who) {
+  async function manyJobs(rawTarget, given, who, from) {
     const { jobs: list, ...shared } = given;
     if (!Array.isArray(list) || list.length === 0 || list.length > MANY) {
       throw new ExecRefusal('INVALID_ARGUMENT', `jobs is a list of 1 to ${MANY} jobs, each with the fields of one job (and target? to put it elsewhere); the other fields of args are shared`);
@@ -2035,6 +2171,9 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
         if (answers[index]) continue;
         const { where, args } = items[index];
         try {
+          // Looked at each by itself: one that is refused holds the others up no more than any other fault of its own.
+          const against = await register?.before?.('compute_exec', { target: where, op: 'job', args }, from).catch(() => undefined);
+          if (against !== undefined) { answers[index] = { name: args.name, error: against }; continue; }
           const place = parseTarget(where);
           if (place.kind !== kind) throw new ExecRefusal('INVALID_ARGUMENT', `${where}: the jobs of one call go to one kind of machine (${kind})`);
           // The account of the job itself, else the shared one, unless its target names one.
@@ -2086,7 +2225,7 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
       const anyHpc = args.op === 'job' && target.kind === 'hpc' && /^any(@|$)/.test(target.name);
       // Each job of a list finds its own machine.
       if (args.op === 'job' && given.jobs !== undefined) {
-        const result = await manyJobs(String(args.target).trim(), given, who.result);
+        const result = await manyJobs(String(args.target).trim(), given, who.result, { client: origin?.client, session: origin?.clientSession });
         const note = hpc?.capNote?.();
         return { status: 200, ok: true, result: note ? { ...result, drive_uploads: note } : result };
       }
@@ -2119,7 +2258,66 @@ else echo "CODE_COPY=KEPT $(printf '%s\\n' "$ST" | wc -l)"; fi`, { timeoutMs: 10
   timer.unref();
   return {
     handle,
+    /** The register of working places (place-cloud.mjs), which every job is written down in from then on. */
+    registerWith(given) { register = given; },
+    /** Where the jobs of the last days work and put their results: the newest first. */
+    folders: (since = Date.now() - 7 * 86_400_000) => jobs.filter((entry) => entry.state === 'running' || Date.parse(entry.ended_at ?? entry.started_at ?? 0) > since).map((entry) => ({
+      run: entry.run_id, name: entry.name, target: entry.target, state: entry.state, phase: entry.phase ?? null, exit: entry.exit ?? null, started_at: entry.started_at, ended_at: entry.ended_at ?? null,
+      dir: entry.run_dir, results: entry.results ?? null, kept_at: entry.check?.kept_at ?? null, verified: entry.check?.verified === true, removed: entry.cleanup?.removed === true, scope: entry.scope ?? null,
+      owner: entry.owner?.window ?? entry.owner?.label ?? null, place: entry.place ?? null, clean_when_done: entry.life?.clean === true, keep: entry.life?.keep ?? null,
+    })).sort((left, right) => String(right.started_at).localeCompare(String(left.started_at))),
+    /** The running jobs that read or write a place, by its key: its name, below it or above it. */
+    touching: (key) => jobs.filter((entry) => (entry.state === 'running' || entry.cleaning) && keysOf(entry).some((each) => each === key || each.startsWith(`${key}/`) || key.startsWith(`${each}/`))).map((entry) => `${entry.name} (${entry.run_id})`),
+    dropRun: async (runId, options) => {
+      const entry = jobs.find((one) => one.run_id === runId);
+      if (entry === undefined) return { removed: false, why: `no run ${short(runId, 80)} is on record here` };
+      // It removes the whole folder of the run: asked for something else, a folder in it for one, it does nothing.
+      if (options?.key !== undefined && options.key !== `${entry.target}:${entry.run_dir}`) return { removed: false, why: 'not the folder of that run, which goes whole' };
+      // A machine that is no more took its folders with it.
+      if (entry.state === 'lost' && parseTarget(entry.target).kind !== 'hpc') return { removed: true, bytes: 0, files: 0 };
+      return dropRun(await machine(parseTarget(entry.target), 'operator'), entry, options);
+    },
+    /** Size and SHA-1 of every file below a folder of a machine ('gone': there is none), or undefined. */
+    sums: async (target, path) => {
+      const box = await machine(parseTarget(target), 'operator');
+      const there = await (box.mover ?? box.heavy ?? box.sh)(`D=${q(path)}; if [ -d "$D" ]; then ${sumsScript(path, { gentle: box.kind === 'hpc' })}; else ${goneOf(box)}; fi`, { timeoutMs: 60 * 60_000, retry: true });
+      return /^RUN_DIR=GONE\s*$/m.test(there.out) ? 'gone' : parseSums(there.out);
+    },
+    drive: {
+      /** {entries, gone?}: every file below a folder; `gone`: there is no such folder, which an empty one is not. Undefined: it could not be read. */
+      list: (path, hash) => askDrive(path, hash),
+      /** The names directly in a folder of Drive. */
+      names: async (path) => {
+        const done = await onDriveSide((remote) => ['lsf', `${remote}${path}`, '--max-depth', '1'], 30_000);
+        return done === undefined || done.code !== 0 ? undefined : done.stdout.split('\n').map((line) => line.trim().replace(/\/$/, '')).filter(Boolean);
+      },
+      /**
+       * Into Drive's trash, where it can be had back for 30 days. `sure` is asked as the very last thing and throws when it
+       * is not to go; `empty`: only folders without a file in them, so that one that came in since stays.
+       */
+      trash: async (path, { sure = () => undefined, empty = false } = {}) => {
+        const done = await onDriveSide((remote) => { sure(); return [empty ? 'rmdirs' : 'purge', `${remote}${path}`, '--drive-use-trash=true']; }, 60 * 60_000);
+        if (done === undefined) throw new ExecRefusal('SETUP_INCOMPLETE', 'Drive is not set up at the console', {}, 409);
+        if (done.code !== 0) throw new ExecRefusal('DRIVE_FAILED', short(clean(done.stderr), 200), {}, 502);
+      },
+      /**
+       * Whether anyone with the link can open a folder: true, false, or undefined when it is not there.
+       * Throws when Drive cannot say. Asked of the folder above: rclone gives no sharing with --stat.
+       */
+      open: async (path) => {
+        const parts = path.split('/').filter(Boolean);
+        const name = parts.pop();
+        const done = await onDriveSide((remote) => ['lsjson', '--dirs-only', '-M', '--drive-metadata-permissions', 'read', '--include', `/${name.replace(/[\\*?[\]{}]/g, '\\$&')}/`, `${remote}${parts.join('/')}`], 60_000);
+        if (done === undefined) throw new ExecRefusal('SETUP_INCOMPLETE', 'Drive is not set up at the console', {}, 409);
+        // 3: the folder above is not there either.
+        if (done.code === 3) return undefined;
+        if (done.code !== 0) throw new ExecRefusal('DRIVE_FAILED', short(clean(done.stderr), 200), {}, 502);
+        return openToAnyone(done.stdout, name);
+      },
+    },
     jobs: () => jobs.map(view),
+    /** Archives of code nobody asked for in a month, and those where they no longer belong: once a day by itself. */
+    tidyArchives: () => { codeTidied = 0; return tidyArchives(); },
     /** For the bucket's panel: the jobs that write to it now, and results that are in one place only. */
     storage: () => {
       const row = (job) => ({ run_id: job.run_id, name: job.name, target: job.target, path: job.results, by: job.owner?.window ?? job.owner?.label, since: job.started_at, ...(job.important ? { important: true } : {}) });

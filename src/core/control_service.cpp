@@ -27,6 +27,7 @@ ControlService::ControlService(const std::filesystem::path& data_dir, Clock cloc
       roles_(database_, events_, clock),
       pools_(database_, events_, clock),
       tidy_(database_, events_, conversations_, data_dir / "archive", clock),
+      places_(database_, events_, clock),
       clock_(clock) {
     identity_.expire_stale_pairings();
     // Whatever tunnel a previous run had is gone with that run.
@@ -49,6 +50,22 @@ const std::vector<std::string>& ControlService::agent_tools() {
 
 namespace {
 
+// Cut at a character boundary. Overviews mark the cut.
+json overview_text(const json& value, std::size_t limit, const char* suffix = " [...]") {
+    if (!value.is_string()) {
+        return value;
+    }
+    const std::string& text = value.get_ref<const std::string&>();
+    if (text.size() <= limit) {
+        return value;
+    }
+    std::size_t end = limit;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
+        --end;
+    }
+    return text.substr(0, end) + suffix;
+}
+
 // The operator's order of applications to hand work to ("agent_order"): known ones, each
 // once. Empty when the operator said nothing.
 json agent_order_of(Database& database) {
@@ -69,7 +86,9 @@ json agent_order_of(Database& database) {
 
 json ControlService::call_tool(std::string_view token, std::string_view tool, const json& args,
                                const json& context) {
+    auto scan = tool == "check_in" || tool == "running_load" ? scan_when_due() : std::nullopt;
     const std::lock_guard lock(mutex_);
+    scan_ = std::move(scan);
     // Offered by the local command line only, so a client that is triggered from
     // outside can register that trigger by itself. Not listed with the tools.
     if (tool == "own_wake_hook") {
@@ -79,7 +98,7 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
     }
     // colab_use is the gateway's question on behalf of a session (the colab_* tools are
     // carried out there); like the hook above it is not listed with the tools.
-    if (tool != "colab_use" && tool != "thunder_use" && tool != "hpc_use" && std::ranges::find(agent_tools(), tool) == agent_tools().end()) {
+    if (tool != "colab_use" && tool != "thunder_use" && tool != "hpc_use" && tool != "place_use" && std::ranges::find(agent_tools(), tool) == agent_tools().end()) {
         fail("UNKNOWN_TOOL", std::format("tool {} is not available", tool));
     }
     const Session session = identity_.authenticate(token);
@@ -144,6 +163,9 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
     if (tool == "hpc_use") {
         return hpc_use(session, window, args);
     }
+    if (tool == "place_use") {
+        return place_use(session, window, args);
+    }
     if (tool == "compact_conversation") {
         return compact(&session, args, window != nullptr ? window->name : session.label);
     }
@@ -154,7 +176,7 @@ json ControlService::call_tool(std::string_view token, std::string_view tool, co
             const std::string app = require_string(args, "app", 32);
             const std::string pool = optional_string(args, "pool", AccountPools::kMaxNameBytes).value_or("default");
             if (!AccountPools::known_app(app)) {
-                fail("INVALID_ARGUMENT", "app must be one of claude, codex, antigravity, grok-build, cursor");
+                fail("INVALID_ARGUMENT", "app must be one of claude, codex, antigravity, grok-build");
             }
             const auto record = pools_.find(app, pool);
             // An account the operator took out of use is told like one nobody knows.
@@ -385,6 +407,25 @@ json ControlService::hook(std::string_view token, const json& args) {
     return delivery_.hook(identity_.authenticate(token), args);
 }
 
+json ControlService::bot_requests_view() {
+    // The console asks for this view again with everything that happens. What is over is looked at
+    // one at a time (admin "bot_request"): of it only the beginning goes along.
+    constexpr std::size_t kBytes = 400;
+    json requests = bots_.admin_list();
+    for (json& request : requests) {
+        if (request.at("finished_at").is_null() && request.at("withdrawn_at").is_null()) {
+            continue;
+        }
+        for (const char* field : {"text", "result", "progress"}) {
+            if (const json& value = request.at(field); value.is_string() && value.get_ref<const std::string&>().size() > kBytes) {
+                request[field] = overview_text(value, kBytes, " …");
+                request["cut"] = true;
+            }
+        }
+    }
+    return requests;
+}
+
 json ControlService::owed_results() {
     json owed = json::array();
     for (const auto& entry : identity_.list_sessions()) {
@@ -418,6 +459,7 @@ json ControlService::owed_results() {
 }
 
 json ControlService::admin(std::string_view operation, std::string_view target_id, const json& args) {
+    auto scan = operation == "running" ? std::optional(scan_processes()) : std::nullopt;
     const std::lock_guard lock(mutex_);
     if (operation == "bootstrap") {
         // One consistent view plus the event watermark the console resumes from.
@@ -431,7 +473,7 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 {"settings", settings_view()},
                 // What each agent is usually used for, and who stands in for it: a reference for the sessions.
                 {"roles", roles_.view()},
-                {"bot_requests", bots_.admin_list()},
+                {"bot_requests", bot_requests_view()},
                 {"wake_hooks", wake_.list()},
                 // Sessions that owe results, and what they were asked and have not delivered.
                 {"owed_results", owed_results()},
@@ -444,7 +486,7 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 // What a current bridge offers; a session reporting another number runs an older bridge.
                 // The tools a bridge lists: the ones answered here, and the gateway tools carried
                 // out on this computer (five Colab tools and two Thunder tools).
-                {"tool_count", agent_tools().size() + 7},
+                {"tool_count", agent_tools().size() + 12},
                 {"tool_contract", kToolContract},
                 {"event_watermark", events_.watermark()},
                 {"schema_version", database_.schema_version()}};
@@ -468,7 +510,7 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         return roles_.view();
     }
     if (operation == "running") {
-        return running_view();
+        return running_view(*scan);
     }
     if (operation == "set_pool") {
         return change_pool(args, "operator", false);
@@ -567,7 +609,7 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
                 return app.is_string() && AccountPools::known_app(app.get<std::string>()) && std::ranges::count(wanted, app) == 1;
             });
             if (!fine) {
-                fail("INVALID_ARGUMENT", "agent_order must be a list of applications, each once: claude, codex, antigravity, grok-build, cursor");
+                fail("INVALID_ARGUMENT", "agent_order must be a list of applications, each once: claude, codex, antigravity, grok-build");
             }
             agent_order = wanted;
         }
@@ -599,7 +641,7 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
             }
             return args.at(field).get<std::string>();
         };
-        const auto shared_rules = text_or_empty("shared_rules", 6000);
+        const auto shared_rules = text_or_empty("shared_rules", 7200);
         if (args.contains("agent_compact") && !args.at("agent_compact").is_boolean()) {
             fail("INVALID_ARGUMENT", "agent_compact must be true or false");
         }
@@ -911,6 +953,61 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
         conversations_.get(target_id);
         return json{{"compactions", conversations_.compactions(target_id)}};
     }
+    if (operation == "place") {
+        // The register of working places for the console and the gateway's own rounds.
+        if (target_id == "add") {
+            return places_.add(nullptr, nullptr, args);
+        }
+        if (target_id == "change") {
+            return places_.change(nullptr, nullptr, args);
+        }
+        if (target_id == "get") {
+            return places_.get(args);
+        }
+        if (target_id == "list") {
+            return places_.list(nullptr, nullptr, args);
+        }
+        if (target_id == "vouch") {
+            return places_.vouch(args);
+        }
+        if (target_id == "relied_on") {
+            return places_.relied_on(args);
+        }
+        // Which window a hook's conversation, or a program's window id, stands for: whoever made a
+        // folder is told about it. Empty when no window is known for it.
+        if (target_id == "window") {
+            const auto session = optional_string(args, "client_session", 256);
+            const auto owner = optional_string(args, "session_id", 80);
+            const auto name = optional_string(args, "name", 120);
+            const auto window = optional_string(args, "window_id", 64);
+            Statement row = database_.query(
+                "SELECT window_id, session_id, name, seen_at FROM windows WHERE (?1 <> '' AND client_session = ?1) OR (?2 <> '' AND window_id = ?2) "
+                "OR (?4 <> '' AND (?3 = '' OR session_id = ?3) AND name = ?4) "
+                "ORDER BY seen_at DESC LIMIT 1",
+                session.value_or(""), window.value_or(""), owner.value_or(""), name.value_or(""));
+            if (!row.step()) {
+                return json::object();
+            }
+            return {{"window_id", row.text(0)}, {"session_id", row.text(1)}, {"window", row.text(2)}, {"seen_at", row.text(3)}};
+        }
+        // What the operator set for the register: which rules refuse, where work goes, what else is
+        // protected. Null while nothing was set; the gateway knows the defaults (place-policy.mjs).
+        if (target_id == "policy") {
+            if (args.is_object() && args.contains("policy")) {
+                const json& policy = args.at("policy");
+                if (!policy.is_object() || policy.dump().size() > kPlacePolicyBytes) {
+                    fail("INVALID_ARGUMENT", std::format("the policy must be an object of at most {} bytes", kPlacePolicyBytes));
+                }
+                database_.transaction([&] {
+                    policy.empty() ? erase_setting(database_, "place_policy") : store_text_setting(database_, "place_policy", policy.dump());
+                    events_.append("settings.changed", {}, "place_policy", {{"bytes", policy.dump().size()}});
+                });
+            }
+            const auto stored = text_setting(database_, "place_policy");
+            return {{"policy", stored ? json::parse(*stored, nullptr, false) : json(nullptr)}};
+        }
+        fail("INVALID_ARGUMENT", "unknown place operation");
+    }
     if (operation == "stats") {
         return stats(optional_integer(args, "days", 7, 1, 90));
     }
@@ -1002,6 +1099,9 @@ json ControlService::admin(std::string_view operation, std::string_view target_i
             return json{{"client_limits", delivery_.limits()}, {"overtaken", true}};
         }
         return json{{"client_limits", delivery_.set_limit(args)}};
+    }
+    if (operation == "bot_request") {
+        return bots_.admin_one(target_id);
     }
     if (operation == "approve_bot_request" || operation == "reject_bot_request") {
         return bots_.decide(target_id, operation == "approve_bot_request");
@@ -1148,22 +1248,6 @@ std::vector<Window> ControlService::target_windows(const Session& session, const
 
 namespace {
 
-// Cut at a character boundary. Overviews mark the cut.
-json overview_text(const json& value, std::size_t limit, const char* suffix = " [...]") {
-    if (!value.is_string()) {
-        return value;
-    }
-    const std::string& text = value.get_ref<const std::string&>();
-    if (text.size() <= limit) {
-        return value;
-    }
-    std::size_t end = limit;
-    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) {
-        --end;
-    }
-    return text.substr(0, end) + suffix;
-}
-
 // What a session needs of a task to see where the work stands; list_tasks has all of it.
 // What check_in says of one task: list_tasks has the full record.
 constexpr std::size_t kTaskNoteBytes = 160;
@@ -1179,6 +1263,9 @@ json task_overview(const json& task) {
                      {"assignee", task.at("assignee").is_null() ? json(nullptr) : task.at("assignee").at("label")},
                      {"version", task.at("version")},
                      {"updated_at", task.at("updated_at")}};
+    if (task.contains("place")) {
+        overview["place"] = task.at("place");
+    }
     // Where it stands, then what it is about: each only when there is one, and short.
     if (!task.at("note").is_null()) {
         overview["note"] = overview_text(task.at("note"), kTaskNoteBytes);
@@ -1219,15 +1306,16 @@ json ControlService::stats(std::int64_t days) {
 
     json senders = json::array();
     Statement who = database_.query(
-        std::format("SELECT m.sender_kind, a.display_name, s.label, a.provider, COUNT(*) FROM messages m "
+        std::format("SELECT {}, a.display_name, s.label, a.provider, COUNT(*) FROM messages m "
                     "LEFT JOIN agent_sessions s ON s.session_id = m.sender_session_id "
                     "LEFT JOIN agents a ON a.agent_id = s.agent_id WHERE {} "
-                    "GROUP BY m.sender_kind, m.sender_session_id ORDER BY 5 DESC LIMIT 12",
-                    written),
+                    "GROUP BY 1, m.sender_session_id ORDER BY 5 DESC LIMIT 12",
+                    kSenderKindSql, written),
         from);
     while (who.step()) {
-        const bool operator_ = who.text(0) == "operator";
-        senders.push_back({{"name", operator_ ? std::string("operator") : who.optional_text(1).value_or("?")},
+        // The operator, or this service itself: neither is a session.
+        const bool operator_ = who.text(0) != "agent";
+        senders.push_back({{"name", operator_ ? who.text(0) : who.optional_text(1).value_or("?")},
                            {"label", operator_ ? json(nullptr) : json(who.optional_text(2).value_or(""))},
                            {"provider", operator_ ? json(nullptr) : json(who.optional_text(3).value_or(""))},
                            {"messages", who.integer(4)}});
@@ -1716,6 +1804,8 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
             // Said only when it matters: the command-line tasks on this computer have reached
             // what the operator allows, so a session that dispatches work starts no more for now.
             {"load_warning", load_warning()},
+            // Folders this window registered that are over or past their date. Left out when there are none.
+            {"places_due", places_.due(session, window)},
             {"bot_results", bot_news.at("results")},
             // Finished requests not in this answer: the next check-in has them.
             {"bot_results_more", bot_news.at("more")},
@@ -1730,7 +1820,7 @@ json ControlService::check_in(const Session& session, const json& args, const Wi
             // Direct conversations with nothing for this reader now (list_conversations has them).
             {"quiet_direct_conversations", quiet},
             {"proposals", proposal_news(session)}};
-    for (const char* quiet_when_empty : {"bot_requests_overdue", "bot_progress"}) {
+    for (const char* quiet_when_empty : {"bot_requests_overdue", "bot_progress", "places_due"}) {
         if (answer.at(quiet_when_empty).is_null()) {
             answer.erase(quiet_when_empty);
         }
@@ -1836,7 +1926,7 @@ json ControlService::custom_avatars() {
     return found;
 }
 
-json ControlService::running_view() {
+json ControlService::running_view(const std::vector<RunningProcess>& scan) {
     const auto now = clock_();
     // The window a conversation of a client is, by the id the client gives it.
     const auto window_of = [&](std::string_view client_session) -> json {
@@ -1861,7 +1951,7 @@ json ControlService::running_view() {
     std::int64_t backends = 0;
     std::int64_t helpers = 0;
     std::int64_t unreadable = 0;
-    for (const RunningProcess& found : scan_processes()) {
+    for (const RunningProcess& found : scan) {
         const ProcessRecord& process = found.process;
         // A process whose command line may not be read cannot be told a task from a server:
         // it is counted, and nothing is guessed about it.
@@ -1989,9 +2079,20 @@ json ControlService::running_view() {
 json ControlService::load_view() {
     // The look refreshes what sessions are told (load_); its own answer is the operator's.
     if (!load_.is_object() || clock_() - load_at_ >= std::chrono::seconds(kLoadSeconds)) {
-        running_view();
+        const auto scan = std::exchange(scan_, std::nullopt);
+        running_view(scan ? *scan : scan_processes());
     }
     return load_;
+}
+
+std::optional<std::vector<RunningProcess>> ControlService::scan_when_due() {
+    {
+        const std::lock_guard lock(mutex_);
+        if (load_.is_object() && clock_() - load_at_ < std::chrono::seconds(kLoadSeconds)) {
+            return std::nullopt;
+        }
+    }
+    return scan_processes();
 }
 
 json ControlService::change_pool(const json& args, std::string_view by, bool by_session) {
@@ -2126,7 +2227,7 @@ json ControlService::load_warning() {
                            named, instead);
     }
     return std::format("{} command-line task(s) run on this computer; the operator allows {} in all and {} per account. Start no "
-                       "further codex, grok, agy or cursor-agent task until some have finished; running_load has the numbers.",
+                       "further codex, grok or agy task until some have finished; running_load has the numbers.",
                        tasks.at("running").get<std::int64_t>(), tasks.at("limit").is_number() ? std::to_string(tasks.at("limit").get<std::int64_t>()) : "any number",
                        load.at("per_account_limit").is_number() ? std::to_string(load.at("per_account_limit").get<std::int64_t>()) : "any number");
 }
@@ -2480,8 +2581,12 @@ json ControlService::load_of(const json& processes, const json& sessions, bool e
                     entry["plan"] = line.link->plan;
                 }
                 if (line.link->left) {
-                    entry["quota"] = {{"left_percent", *line.link->left},
-                                      {"resets_at", line.link->resets_at.empty() ? json(nullptr) : json(line.link->resets_at)}};
+                    entry["quota"] = AccountPools::quota_view(*line.link);
+                    if (!everything) {
+                        // The kind of window is for the operator's eyes; whoever hands out work goes by what is left and until when.
+                        entry["quota"].erase("window_minutes");
+                        entry["quota"].erase("reset_credits");
+                    }
                 }
                 if (!line.link->balance.empty()) {
                     entry["balance"] = line.link->balance;
@@ -2746,6 +2851,37 @@ json ControlService::thunder_use(const Session& session, const Window* window, c
             {"label", session.label},
             {"window", window != nullptr ? json(window->name) : json(nullptr)},
             {"conversation_id", std::move(lobby)}};
+}
+
+json ControlService::place_use(const Session& session, const Window* window, const json& args) {
+    const std::string what = require_string(args, "do", 32);
+    const json rest = args.contains("args") ? args.at("args") : json::object();
+    const auto who = [&]() -> json {
+        return {{"session_id", session.session_id},
+                {"label", session.label},
+                {"agent_id", session.agent_id},
+                {"window_id", window != nullptr ? json(window->window_id) : json(nullptr)},
+                {"window", window != nullptr ? json(window->name) : json(nullptr)}};
+    };
+    if (what == "who") {
+        return who();
+    }
+    if (what == "add") {
+        return places_.add(&session, window, rest);
+    }
+    if (what == "change") {
+        return places_.change(&session, window, rest);
+    }
+    if (what == "claim") {
+        return places_.claim(session, window, rest);
+    }
+    if (what == "get") {
+        return places_.get(rest);
+    }
+    if (what == "list") {
+        return places_.list(&session, window, rest);
+    }
+    fail("INVALID_ARGUMENT", "do must be who, add, change, claim, get or list");
 }
 
 json ControlService::hpc_use(const Session& session, const Window* window, const json& args) {

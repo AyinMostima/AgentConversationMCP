@@ -193,7 +193,7 @@ TEST_CASE("an account that is gone is forgotten, and everything is put back at o
     f.pools.seen("codex", "cli-idle", "C:\\somewhere\\cli-idle");
     f.change({{"app", "codex"}, {"pool", "cli-a"}, {"limit", 2}, {"label", "A"}, {"workdir", "F:\\work"}});
     f.change({{"app", "claude"}, {"limit", 1}});
-    f.change({{"app", "cursor"}, {"rest_until", "2026-11-20T02:00:00Z"}, {"note", "monthly quota"}});
+    f.change({{"app", "grok-build"}, {"rest_until", "2026-11-20T02:00:00Z"}, {"note", "monthly quota"}});
     f.change({{"app", "codex"}, {"pool", "cli-gone"}, {"limit", 1}});
     f.change({{"app", "codex"}, {"pool", "cli-gone"}, {"forget", true}});
     REQUIRE_FALSE(f.find("codex", "cli-gone").has_value());
@@ -211,7 +211,7 @@ TEST_CASE("an account that is gone is forgotten, and everything is put back at o
     REQUIRE(f.find("codex", "cli-a")->workdir == "F:\\work");
     REQUIRE(f.find("codex", "cli-a")->changed_by == "operator");
     REQUIRE(f.find("codex", "cli-idle")->home == "C:\\somewhere\\cli-idle");
-    REQUIRE(f.find("cursor", "default")->note == "monthly quota");
+    REQUIRE(f.find("grok-build", "default")->note == "monthly quota");
     // Of a usual account that had only a limit nothing is left.
     REQUIRE_FALSE(f.find("claude", "default").has_value());
     REQUIRE(f.database.transaction([&] { return f.pools.restore("operator"); }) == 0);
@@ -300,8 +300,8 @@ TEST_CASE("the usual account is one of the tool's when the operator says which; 
     REQUIRE_FALSE(f.pools.spoken_for("codex"));
     const json told = {{"source", "cockpit"},
                        {"known",
-                        json::array({{{"app", "codex"}, {"key", "aaa111"}, {"account", "firstperson@example.com"}, {"plan", "promax"}, {"left", 0}, {"resets_at", "2026-12-01T00:00:00Z"}, {"current", true}},
-                                     {{"app", "codex"}, {"key", "bbb222"}, {"account", "sec...@example.org"}, {"plan", "plus"}, {"left", 95}},
+                        json::array({{{"app", "codex"}, {"key", "aaa111"}, {"account", "firstperson@example.com"}, {"plan", "promax"}, {"left", 0}, {"resets_at", "2026-12-01T00:00:00Z"}, {"window_minutes", 10080}, {"reset_credits", 2}, {"current", true}},
+                                     {{"app", "codex"}, {"key", "bbb222"}, {"account", "sec...@example.org"}, {"plan", "plus"}, {"left", 95}, {"window_minutes", -5}, {"reset_credits", "many"}},
                                      {{"app", "codex"}, {"account", "no key, no account"}},
                                      {{"app", "someone-else"}, {"key", "ccc333"}}})},
                        {"accounts", json::array({{{"app", "codex"}, {"pool", "cli-bbb"}, {"home", "C:\\tool\\cli-bbb"}, {"key", "bbb222"}}})}};
@@ -328,8 +328,9 @@ TEST_CASE("the usual account is one of the tool's when the operator says which; 
     // What the operator can choose from: shortened, and which one the tool itself has selected.
     const json known = f.pools.known_accounts("codex");
     REQUIRE(known.size() == 2);
-    REQUIRE(known.at(0) == json{{"key", "aaa111"}, {"account", "fir...@example.com"}, {"plan", "promax"}, {"quota", {{"left_percent", 0}, {"resets_at", "2026-12-01T00:00:00.000Z"}}}, {"current", true}});
+    REQUIRE(known.at(0) == json{{"key", "aaa111"}, {"account", "fir...@example.com"}, {"plan", "promax"}, {"quota", {{"left_percent", 0}, {"resets_at", "2026-12-01T00:00:00.000Z"}, {"window_minutes", 10080}, {"reset_credits", 2}}}, {"current", true}});
     REQUIRE(known.at(1).at("key") == "bbb222");
+    REQUIRE(known.at(1).at("quota") == json{{"left_percent", 95}, {"resets_at", nullptr}});
     REQUIRE(f.pools.known_accounts("claude").empty());
     // The usual account is nobody's until it is said; the tool's own selection decides nothing.
     REQUIRE_FALSE(f.pools.linked("codex", "default"));

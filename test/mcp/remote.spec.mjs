@@ -89,6 +89,20 @@ describe('remote access to the console', { concurrency: false }, () => {
     assert.equal(signal.aborted, false, 'the proxy must close the stream before the client gives up');
   });
 
+  it('makes one who guesses wait, and does not grow with the number of addresses', { timeout: 60_000 }, async (t) => {
+    const core = createServer((_, response) => { response.writeHead(401); response.end('{}'); });
+    await new Promise((done) => core.listen(0, '127.0.0.1', done));
+    const proxy = await startConsoleProxy({ coreUrl: `http://127.0.0.1:${core.address().port}`, adminToken: 'right' });
+    t.after(() => { for (const each of [proxy, core]) { each.close(); each.closeAllConnections(); } });
+    const guess = async (from) => { const answer = await fetch(`http://127.0.0.1:${proxy.address().port}/api/v1/bootstrap`, { headers: { 'x-forwarded-for': from } }); await answer.arrayBuffer(); return answer.status; };
+    for (let n = 0; n < 20; n += 1) assert.equal(await guess('198.51.100.1'), 401);
+    assert.equal(await guess('198.51.100.1'), 429);
+    for (let n = 0; n < 19; n += 1) assert.equal(await guess('198.51.100.2'), 401, 'another one does not wait');
+    // After 5,000 other addresses the one that tried longest ago is forgotten: its count begins anew.
+    for (let n = 0; n < 5000; n += 50) await Promise.all(Array.from({ length: 50 }, (_, at) => guess(`10.0.${(n + at) >> 8}.${(n + at) & 255}`)));
+    assert.deepEqual([await guess('198.51.100.2'), await guess('198.51.100.2')], [401, 401]);
+  });
+
   it('is off until the operator enters a tunnel credential and switches it on', async () => {
     // A new installation has no tunnel component and nothing switched on.
     const fresh = await remote();

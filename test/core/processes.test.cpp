@@ -93,7 +93,7 @@ TEST_CASE("Claude Code is told from the desktop application of the same name", "
     REQUIRE(classify_process("claude.exe", kClaudeCode, {"--type=utility"}).app.empty());
 }
 
-TEST_CASE("Grok Build, Antigravity's agy and Cursor's agent are told by their programs", "[processes][classify]") {
+TEST_CASE("Grok Build and Antigravity's agy are told by their programs", "[processes][classify]") {
     const ProcessKind turn = classify_process("grok.exe", R"(C:\Users\someone\.grok\bin\grok.exe)",
                                               {"--resume", "01a227d8-323a-7a00-b296-00000000aaaa", "--output-format", "json", "--single", "[ACM] Urgent: one message"});
     REQUIRE(turn.app == "grok-build");
@@ -112,16 +112,8 @@ TEST_CASE("Grok Build, Antigravity's agy and Cursor's agent are told by their pr
     REQUIRE(agy.role == "job");
     REQUIRE(agy.client_session == "0a1b2c3d-0000-4000-8000-000000000001");
 
-    const ProcessKind cursor = classify_process("node.exe", kCursorNode,
-                                                {R"(C:\Users\someone\AppData\Local\cursor-agent\versions\2026.12.01-2cce722\index.js)", "--resume",
-                                                 "c0ffee00-1111-4222-8333-00000000aaaa", "-p", "--output-format", "json", "text"});
-    REQUIRE(cursor.app == "cursor");
-    REQUIRE(cursor.role == "job");
-    REQUIRE(cursor.client_session == "c0ffee00-1111-4222-8333-00000000aaaa");
-    REQUIRE(classify_process("node.exe", kCursorNode, {"index.js", "-p", "--output-format", "json", "status"}).role == "job");
-    REQUIRE(classify_process("node.exe", kCursorNode, {"index.js", "--print", "worker"}).role == "job");
-    REQUIRE(classify_process("node.exe", kCursorNode, {"index.js", "status"}).role == "helper");
-    REQUIRE(classify_process("node.exe", kCursorNode, {"index.js", "worker"}).role == "backend");
+    // Cursor is no client of this service: its agent is nobody's command line here.
+    REQUIRE(classify_process("node.exe", kCursorNode, {"index.js", "-p", "text"}).app.empty());
     // Any other Node program is nobody's command line, the wrapper that starts Codex included.
     REQUIRE(classify_process("node.exe", R"(C:\Program Files\nodejs\node.exe)", {R"(C:\npm\node_modules\@openai\codex\bin\codex.js)", "exec"}).app.empty());
     REQUIRE(classify_process("notepad.exe", R"(C:\Windows\notepad.exe)", {}).app.empty());
@@ -225,7 +217,6 @@ TEST_CASE("a process runs under the default account, or under the one its settin
     REQUIRE(account_pool("claude", {{"CODEX_HOME", R"(C:\x\cli-1)"}}).empty());
     REQUIRE(account_pool("claude", {{"CLAUDE_CONFIG_DIR", R"(C:\x\accounts\work)"}}) == "work");
     REQUIRE(account_pool("grok-build", {{"GROK_HOME", R"(D:\grok-second)"}}) == "grok-second");
-    REQUIRE(account_pool("cursor", {{"CURSOR_CONFIG_DIR", R"(C:\Users\someone\.cursor)"}}).empty());
     REQUIRE(account_pool("antigravity", {{"CODEX_HOME", R"(C:\x\cli-1)"}}).empty());
 }
 
@@ -309,6 +300,33 @@ TEST_CASE("a process is read for what is needed, and no more of its environment 
     for (const auto& found : acm::scan_processes()) {
         REQUIRE_FALSE(found.kind.app.empty());
         REQUIRE_FALSE(found.opener.type.empty());
+    }
+}
+
+TEST_CASE("a process is read once, and never taken for another that had its number", "[processes][read]") {
+    const acm::Everything all = acm::everything();
+    const auto own = all.find(_getpid());
+    REQUIRE(own != all.end());
+    REQUIRE(own->second.memory > 0);
+    REQUIRE(own->second.ticks + own->second.io > 0);
+    const ProcessRecord read = acm::read_process(_getpid());
+    for (int time = 0; time < 2; ++time) {
+        const ProcessRecord known = acm::known_process(own->second);
+        REQUIRE(known.readable);
+        REQUIRE(known.path == read.path);
+        REQUIRE(known.arguments == read.arguments);
+        REQUIRE(known.started_at == read.started_at);
+    }
+    // The same number with another start: what runs there now is not the one that was meant.
+    acm::Measured older = own->second;
+    older.created -= 10'000'000LL * 3600;
+    const ProcessRecord other = acm::known_process(older);
+    REQUIRE_FALSE(other.readable);
+    REQUIRE(other.arguments.empty());
+    REQUIRE(acm::known_process(own->second).readable);
+    // What started it is older than it is, or it is not what started it.
+    if (const acm::Measured* above = acm::parent_of(all, own->second); above != nullptr) {
+        REQUIRE(above->created <= own->second.created);
     }
 }
 #endif

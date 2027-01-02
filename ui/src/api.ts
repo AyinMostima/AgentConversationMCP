@@ -191,7 +191,8 @@ export interface Message {
   forwarded_from: string | null;
   created_at: string;
   sender: {
-    kind: 'agent' | 'operator' | 'system';
+    /** service: a notice this service wrote by itself (a job ended, a runtime was got). */
+    kind: 'agent' | 'operator' | 'service' | 'system';
     session_id: string | null;
     agent_id: string | null;
     label: string | null;
@@ -260,6 +261,8 @@ export interface BotRequest {
   action: 'ask' | 'list_bots' | 'create_bot' | 'send_to_bot' | 'get_transcript';
   bot: string | null;
   text: string | null;
+  /** What is over comes with the beginning of its texts only; botRequest has them whole. */
+  cut?: boolean;
   status: BotRequestStatus;
   hold_reason: string | null;
   result: string | null;
@@ -396,7 +399,7 @@ export interface RunningWindow {
 /** A command line at work on the machine the service runs on. */
 export interface RunningProcess {
   pid: number;
-  /** claude, codex, antigravity, grok-build or cursor. */
+  /** claude, codex, antigravity or grok-build. */
   app: string;
   /** job: one task without a window; terminal: somebody types into it; session: a conversation of a desktop app. */
   role: 'job' | 'terminal' | 'session';
@@ -684,6 +687,145 @@ export interface StorageAccount {
 export interface StorageHeld { id: string; kind?: string; state: string; at?: string; for_drive?: string; files?: number; bytes?: number; since?: string; source?: string; note?: string }
 /** A copy to or from Drive (`drive`), or between the supercomputer and the bucket (`b2`, with `check` once it is there). */
 export interface StorageCopy { id: string; from: string; direction: 'to_drive' | 'from_drive' | 'to_b2' | 'from_b2' | string; there?: string; drive?: string; b2?: string; check?: string; state: string; started_at?: string; ended_at?: string; retry_at?: string; progress?: string; error?: string; by?: string; through?: string }
+export type PlaceRuleMode = 'off' | 'record' | 'warn' | 'deny';
+/** One folder of the register, here or in the cloud. */
+export interface PlaceRow {
+  place: string; path: string; store: string; kind: string; state: string; version: number; project: string | null; purpose: string | null;
+  owner: string | null; owner_seen_at: string | null; created_at: string; expires_at: string | null; gb: number | null; files: number | null; from_before: boolean;
+  ask?: { plan_id: string; by: string; at: string; why: string[]; page?: string };
+}
+export interface PlaceOne extends PlaceRow {
+  log: { at: string; by: string; action: string; detail: { reason?: string; note?: string; plan?: string } | null }[];
+  superseded_by: string | null; parent: string | null;
+}
+/** What one folder holds, who wrote in it, and what guards it. */
+export interface PlaceDetail {
+  parts: { name: string; gb: number; files: number; more: boolean }[];
+  writers: { id: string; client: string; window: string | null; session: string | null; subs: number; writes: number; makes: number; removes: number; moves: number; runs: number; last: string }[];
+  children: PlaceRow[]; inside: number; protected: { level: string; note: string | null } | null; keep: string[]; backup_of: string | null;
+}
+/** A folder somebody wrote in. `is`: own, other (another window's), before, project, outside, temp, home, cloud. */
+export interface PlaceFolder {
+  path: string; place: string | null; project: string | null; owner?: string | null; is: string; via: string[]; running: number;
+  writes: number; makes: number; removes: number; moves: number; runs: number; minutes: number; first: string; last: string;
+}
+export interface PlaceWriter {
+  id: string; client: string; window: string | null; session: string | null; subs: number; places: number; outside: number; others: number; folders: PlaceFolder[]; more: number;
+  /** Calls by "YYYY-MM-DD HH" of this computer's clock. */
+  series: Record<string, number>; writes: number; makes: number; removes: number; moves: number; runs: number; first: string; last: string;
+}
+/** Who wrote where in the last hours, what runs now, the jobs in the cloud and what is scheduled. */
+export interface PlaceActivity {
+  hours: number; who: PlaceWriter[]; more: number;
+  running: { app: string; pid: number; path: string; started_at: string | null; state: string | null; window: string | null; opener: string | null; place: string | null; project: string | null; is: string }[];
+  jobs: { run: string; name: string; target: string; state: string; exit: number | null; started_at: string; ended_at: string | null; dir: string; results: string | null; kept_at: string | null; removed: boolean; owner: string | null; place: string | null }[];
+  tasks: { name: string; paths: string[] }[];
+}
+/** What is left to tidy, each with why: copy, temp, unregistered, outside, nobody, due, closed, idle. */
+export interface PlaceTodo {
+  items: { key: string; path: string; place: string | null; why: string; who: string | null; client: string | null; via: string | null; first: string; last: string; project: string | null; gb: number | null; files: number | null }[];
+  more?: number; ignored: number;
+}
+export interface PlaceResult { place: string; state: string; holds?: string[] }
+/** Removal that goes on in the background: how far it is, and what became of each folder. */
+export interface PlaceClearing {
+  act: string; total: number; done: number; current: string | null; /** Those that are being done at this moment. */ now?: string[]; waiting: string[];
+  results: { place: string; path: string; state: string; holds?: string[] }[]; over: boolean; at: string;
+}
+export interface ProgramLimits { cpu: number; gpu: number; minutes: number; idle_minutes: number; heavy: 'off' | 'tell' | 'ease'; idle: 'off' | 'tell' | 'close'; /** From when this computer counts as full: the processor above this percent, or less memory free than this. */ full_cpu?: number; full_free_gb?: number; /** What the sessions' programs that give way may take of the processor together, in percent. */ cap_cpu?: number }
+/** What some programs of AGORA take together: cpu in percent of the whole computer, memory in bytes. */
+export interface OwnUse { processes: number; cpu: number; memory: number }
+/** A piece of AGORA's own heavy work: done one at a time, and put off while the computer is full. */
+export interface PaceWork { name: string; kind: string; since: string; for?: 'computer' | 'turn'; latest?: string }
+export interface Pace {
+  level: 'free' | 'busy' | 'full' | 'limit'; why: 'cpu' | 'memory' | null; running: PaceWork[]; waiting: PaceWork[];
+  own: { cpu: number; memory: number; delay_ms: number; worst_ms: number };
+}
+/** The drives and the folders the operator took in, with what was counted in them. */
+export interface SurveyArea {
+  path: string; mode: 'write' | 'read'; is: 'area' | 'work' | 'project'; name: string | null; inside: string | null; there: boolean;
+  bytes: number | null; files: number | null; folders: number | null; newest: string | null; at: string | null; grown: { bytes: number; since: string } | null; failed: string | null; unread: number;
+  top: { name: string; bytes: number; files: number }[];
+}
+export interface Survey {
+  busy: { path: string; since: string } | null;
+  drives: { drive: string; disk: number; label: string; total: number; free: number; line_gb: number | null; areas: number }[];
+  areas: SurveyArea[];
+}
+export interface BrowseFolder {
+  name: string; path: string; bytes: number | null; files: number | null; newest: string | null; mode: 'write' | 'read' | null;
+  place: string | null; owner: string | null; purpose: string | null; project: string | null; kind: string | null; protected: { level: string; note: string | null } | string | null; shut?: boolean;
+}
+export interface Browse extends BrowseFolder { parent: string | null; at?: string | null; loose: number; folders: BrowseFolder[]; more?: number | boolean }
+/** A program a session started, with everything it started in turn. */
+export interface ProgramGroup {
+  id: string; name: string; does: string | null; cwd: string | null; app: string | null; owner: string | null;
+  state: 'heavy' | 'left' | 'idle' | 'works' | 'helper'; why?: string; sure?: boolean; cpu: number; gpu: number; mean: { cpu: number; gpu: number };
+  memory: number; gpu_memory: number; members: number; listens: number[]; low: boolean; spared: boolean; still_minutes: number;
+  /** For how long it has kept a processor busy without a pause, and what it read and wrote meanwhile. */ steady_hours?: number; steady_moved?: number; since: string | null; points: [number, number][];
+}
+export interface ProgramOther { name: string; ids: string[]; members: number; cpu: number; gpu: number; memory: number; gpu_memory: number; window: boolean; service: boolean }
+export interface Programs {
+  at: string; computer: { cores: number; cpu: number; mean: number; memory: { total: number; free: number }; gpu: { percent: number; used: number; total: number } | null };
+  meter: [number, number, number | null, number][]; groups: ProgramGroup[]; others: ProgramOther[]; limits: ProgramLimits;
+  acting: { what: string; total: number; done: number; results: { id: string; name: string; state: string; why?: string }[]; over: boolean } | null;
+  log: { at: string; what: string; by: string; program: string; owner: string | null; why?: string }[];
+  /** What AGORA takes itself: the service with what it started, and the one small program per conversation. */
+  own?: { service: OwnUse; bridges: OwnUse } | null; pace?: Pace | null;
+}
+export interface FolderLook {
+  path: string; there: boolean; bytes: number | null; files: number | null; more?: number | boolean; counted_at?: string | null; recent: { name: string; bytes: number; at: string }[];
+  place: string | null; owner: string | null; purpose: string | null; kind: string | null; project: string | null; protected: { level: string; note: string | null } | string | null;
+  writers: { who: string; client: string | null; writes: number; makes: number; removes: number; moves: number; runs: number; last: string; above: boolean }[];
+  programs: ProgramGroup[]; follow: { since: string; points: [number, number, number][] } | null;
+}
+export interface Followed { folders: { path: string; by: string | null; since: string; bytes: number | null; files: number | null; points: [number, number, number][] }[] }
+export interface ConfigChange { name: string; from: unknown; to: unknown }
+/** Settings others asked to change, and the record of what was changed. */
+export interface PlaceConfig {
+  requests: { id: string; at: string; by: string; reason: string | null; decides: 'operator' | 'scheduler'; only?: string[]; changes: ConfigChange[]; checks: { ok: boolean; note: string }[] }[];
+  log: { id: string; at: string; by: string; what: string; reason?: string | null; names: string[]; changes?: ConfigChange[]; /** Who asked, on a request that was decided. */ asked_by?: string; /** The change this one took back. */ undoes?: string }[];
+  schedulers: string[];
+}
+/** Folders and cleanup, as the gateway keeps them: what waits, what each project takes, the rules. */
+/** Old conversations of the AI programs, caches, and folders that are over, by group. */
+export interface OldSum { items: number; gb: number }
+export interface OldGroup {
+  group: string; client: string | null; kind: 'tasks' | 'talks' | 'caches' | 'places' | 'logs'; cloud: boolean;
+  /** `auto`: cleared by itself once a day, never what was used within `least` days. */
+  days: number; usual: number; by: 'operator' | 'ai' | 'auto'; least?: number; cleared_at?: string | null; ages?: Record<string, [number, number]>;
+  all: OldSum; old: OldSum; kept: number; unclear: number;
+  asked: (OldSum & { by: string; at: string; why?: string; paths?: string[] }) | null;
+}
+export interface OldItem { path: string; id: string; title?: string; cwd?: string; last: string; gb: number; bytes: number; files: number; old: boolean; keep: boolean; pin?: boolean; open?: boolean; unmeasured?: boolean }
+export interface OldState {
+  at: string | null; looking: boolean; clearing: { run: string; groups: string[]; done: number; of: number; gb: number } | null;
+  groups: OldGroup[]; runs: { run: string; at: string; by: string; groups: string[]; removed: number; gb: number; stays: Record<string, number> }[];
+}
+export interface PlacesState {
+  projects: { project: string; places: number; open: number; over: number; due: number; asking: number; unclaimed: number; gb: number }[];
+  asking: PlaceRow[]; unclaimed: PlaceRow[]; due: PlaceRow[]; changed: PlaceRow[];
+  before: { places: number; gb: number };
+  refused: { counts: Record<string, { deny: number; warn: number; record: number; unsure: number }>; last: { at: string; client: string | null; rule: string; act: string; sure: boolean; path: string | null; cwd: string | null }[] };
+  rules: { record_only: boolean; modes: Record<string, PlaceRuleMode>; all: string[]; choices: PlaceRuleMode[] };
+  policy: {
+    work_roots: string[]; projects: { name: string; path: string }[]; protected: { path: string; level?: string; note?: string }[]; /** Paths taken over from a keep list: protected, not listed. */ imported?: number;
+    /** Protected whatever is said here. */ built_in: { path: string; level?: string; note?: string }[];
+    days: Record<string, number>; space: Record<string, number>; big: { bytes: number; files: number }; quiet_hours: number; keep_records: number; read_too: string[]; cloud_tops: string[]; tell?: string; tell_whose: boolean;
+    areas?: { path: string; mode: 'write' | 'read' }[]; schedulers?: string[]; programs?: ProgramLimits; /** A CSV file that lists the cloud folders that may be written into. */ cloud_classes?: string | null;
+  };
+  defaults: { days: Record<string, number>; space: Record<string, number>; big: { bytes: number; files: number }; quiet_hours: number; keep_records: number; rules: Record<string, PlaceRuleMode> };
+  usage: { store: string; project: string; kind: string; before: number; places: number; gb: number }[];
+  todo: { items: number; gb: number; why: Record<string, number>; ignored: number };
+  /** Free gigabytes of each drive and what was written, day by day. */
+  days: { day: string; free: Record<string, number>; writes: number; made: number }[];
+  rounds_at: string | null;
+  space: { drive: string; free_gb: number; total_gb: number | null; line_gb: number }[];
+  /** What is being removed in the background, or was last. */
+  clearing?: PlaceClearing | null;
+  /** Requests to change settings that wait. */
+  requests?: number;
+}
 /** Every place data is kept, but the bucket's own panel. */
 export interface StorageState {
   at: string;
@@ -864,12 +1006,22 @@ export interface ColabState {
   sessions_may_use: boolean;
 }
 
+/** What is left of an account's quota: the window that is tightest. */
+export interface AccountQuota {
+  left_percent: number;
+  resets_at: string | null;
+  /** How long the window is, where the tool says so: 300 is five hours, 10080 a week. */
+  window_minutes?: number;
+  /** How often the quota can be reset at once, by the operator in the tool. */
+  reset_credits?: number;
+}
+
 /** An account as the multi-account tool manages it: what the usual account of an application can be said to be. */
 export interface ToolAccount {
   key: string;
   account: string;
   plan: string;
-  quota?: { left_percent: number; resets_at: string | null };
+  quota?: AccountQuota;
   balance?: string;
   /** The one the tool itself has selected for the application. */
   current?: boolean;
@@ -892,7 +1044,7 @@ export interface RunningPool {
   account?: string;
   plan?: string;
   /** told_at: written down by somebody (no tool reads this account), at that time. */
-  quota?: { left_percent: number; resets_at: string | null; told_at?: string };
+  quota?: AccountQuota & { told_at?: string };
   balance?: string;
   /** Its share: how big its quota is against the other accounts'. Left out when 1. */
   weight?: number;
@@ -1303,7 +1455,7 @@ export interface Api {
     members: { session_id: string; can_read: boolean; can_write: boolean }[],
   ): Promise<Conversation>;
   messages(conversationId: string, afterSeq: number, limit: number): Promise<MessagePage>;
-  /** `sender` is an agent id, or "operator". */
+  /** `sender` is an agent id, "operator" or "service". */
   senderMessages(sender: string, before: number | null): Promise<SenderHistory>;
   sendMessage(
     conversationId: string,
@@ -1316,6 +1468,7 @@ export interface Api {
   decideProposal(proposalId: string, approve: boolean): Promise<Proposal>;
   decideBotRequest(requestId: string, approve: boolean): Promise<BotRequest>;
   withdrawBotRequest(requestId: string): Promise<BotRequest>;
+  botRequest(requestId: string): Promise<BotRequest>;
   setWakeHook(sessionId: string, body: { url: string; key?: string; enabled?: boolean; include_text?: boolean; max_per_hour?: number; max_per_day?: number }): Promise<WakeHook>;
   setGrokBotId(botId: string): Promise<Bootstrap['settings']>;
   removeWakeHook(sessionId: string): Promise<unknown>;
@@ -1391,6 +1544,43 @@ export interface Api {
   /** Backblaze B2: its state, and a change by its path under /connectors/b2 (most answer with the new state). */
   b2State(mcpUrl: string): Promise<B2State>;
   b2<T = B2State>(mcpUrl: string, path: string, body?: object): Promise<T>;
+  placesState(mcpUrl: string): Promise<PlacesState>;
+  placesList(mcpUrl: string, project: string, before: boolean): Promise<{ places: PlaceRow[]; more: boolean }>;
+  place(mcpUrl: string, place: string): Promise<PlaceOne>;
+  placeDetail(mcpUrl: string, place: string): Promise<PlaceDetail>;
+  placesActivity(mcpUrl: string, hours: number): Promise<PlaceActivity>;
+  placesTodo(mcpUrl: string, ignored: boolean): Promise<PlaceTodo>;
+  placesTodoMark(mcpUrl: string, body: { keys: string[]; act: 'ignore' | 'restore' }): Promise<PlaceTodo>;
+  placesRecord(mcpUrl: string, days: number): Promise<{ days: number; csv: string }>;
+  placesPage(mcpUrl: string, plan: string): Promise<{ page: string; list: string }>;
+  placesDecide(mcpUrl: string, body: { places: string[]; act: 'clean' | 'keep'; plans?: Record<string, string>; days?: number; reason?: string }): Promise<{ results: PlaceResult[] }>;
+  placesPolicy(mcpUrl: string, body: object): Promise<PlacesState>;
+  placesDecideLater(mcpUrl: string, body: { places: string[]; act: 'clean' | 'keep'; plans?: Record<string, string> }): Promise<{ clearing: PlaceClearing | null }>;
+  placesClearing(mcpUrl: string): Promise<{ clearing: PlaceClearing | null }>;
+  placesSurvey(mcpUrl: string): Promise<Survey>;
+  placesSurveyCount(mcpUrl: string, path: string): Promise<Survey>;
+  placesSurveyStop(mcpUrl: string): Promise<Survey>;
+  placesBrowse(mcpUrl: string, path: string): Promise<Browse>;
+  placesFolder(mcpUrl: string, path: string, hours: number): Promise<FolderLook>;
+  placesFollowed(mcpUrl: string): Promise<Followed>;
+  placesFollow(mcpUrl: string, path: string, on: boolean): Promise<Followed>;
+  placesConfig(mcpUrl: string): Promise<PlaceConfig>;
+  /** The imported keep list: at most 50 entries whose path holds `find`. */
+  placesKept(mcpUrl: string, find: string): Promise<{ all: number; found: number; items: { path: string; level?: string; note?: string }[] }>;
+  /** One entry of it protects no longer. */
+  placesRelease(mcpUrl: string, path: string): Promise<PlacesState>;
+  placesConfigDecide(mcpUrl: string, body: { act: 'grant' | 'refuse' | 'undo'; id: string; reason?: string }): Promise<PlaceConfig>;
+  programs(mcpUrl: string, last?: boolean): Promise<Programs>;
+  programsAct(mcpUrl: string, body: { act: 'end' | 'ease' | 'keep' | 'unkeep' | 'close'; ids: string[] }): Promise<Programs>;
+  placesOld(mcpUrl: string): Promise<OldState>;
+  /** Only how far a look or an order is; the groups come with the whole. */
+  placesOldProgress(mcpUrl: string): Promise<Pick<OldState, 'at' | 'looking' | 'clearing'> & Partial<OldState>>;
+  placesOldItems(mcpUrl: string, group: string, all: boolean): Promise<{ items: OldItem[]; more: number }>;
+  placesOldTable(mcpUrl: string, run: string): Promise<{ csv: string }>;
+  placesOldLook(mcpUrl: string): Promise<OldState>;
+  placesOldClear(mcpUrl: string, body: { groups: string[]; ids: string[]; seen?: string }): Promise<OldState>;
+  placesOldKeep(mcpUrl: string, body: { paths: string[]; keep: boolean }): Promise<OldState>;
+  placesOldRefuse(mcpUrl: string, body: { groups: string[] }): Promise<OldState>;
   /** Where data is kept: the bucket, Drive and the supercomputer's disks. `storageRefresh` asks Drive anew. */
   storageState(mcpUrl: string): Promise<StorageState>;
   storageRefresh(mcpUrl: string): Promise<StorageState>;
@@ -1590,6 +1780,7 @@ export function createApi(token: string): Api {
     decideProposal: (id, approve) => request('POST', `/api/v1/proposals/${id}/${approve ? 'approve' : 'reject'}`),
     decideBotRequest: (id, approve) => request('POST', `/api/v1/bot-requests/${id}/${approve ? 'approve' : 'reject'}`),
     withdrawBotRequest: (id) => request('POST', `/api/v1/bot-requests/${id}/withdraw`),
+    botRequest: (id) => request('GET', `/api/v1/bot-requests/${id}`),
     setWakeHook: (id, body) => request('PUT', `/api/v1/sessions/${id}/wake-hook`, body),
     removeWakeHook: (id) => request('POST', `/api/v1/sessions/${id}/wake-hook/remove`),
     setGrokBotId: (botId) => request('PUT', '/api/v1/settings', { grok_bot_id: botId }),
@@ -1613,6 +1804,40 @@ export function createApi(token: string): Api {
     b2State: (mcpUrl) => thunderRequest<B2State>(mcpUrl, 'GET', '/connectors/b2'),
     storageState: (mcpUrl) => thunderRequest<StorageState>(mcpUrl, 'GET', '/connectors/storage'),
     storageRefresh: (mcpUrl) => thunderRequest<StorageState>(mcpUrl, 'POST', '/connectors/storage/refresh', {}),
+    placesState: (mcpUrl) => thunderRequest<PlacesState>(mcpUrl, 'GET', '/connectors/places'),
+    placesList: (mcpUrl, project, before) => thunderRequest(mcpUrl, 'GET', `/connectors/places/list?${new URLSearchParams({ project, ...(before ? { before: '1' } : {}) })}`),
+    place: (mcpUrl, place) => thunderRequest<PlaceOne>(mcpUrl, 'GET', `/connectors/places/one?place=${encodeURIComponent(place)}`),
+    placeDetail: (mcpUrl, place) => thunderRequest<PlaceDetail>(mcpUrl, 'GET', `/connectors/places/detail?place=${encodeURIComponent(place)}`),
+    placesActivity: (mcpUrl, hours) => thunderRequest<PlaceActivity>(mcpUrl, 'GET', `/connectors/places/activity?hours=${hours}`),
+    placesTodo: (mcpUrl, ignored) => thunderRequest<PlaceTodo>(mcpUrl, 'GET', `/connectors/places/todo${ignored ? '?ignored=1' : ''}`),
+    placesTodoMark: (mcpUrl, body) => thunderRequest<PlaceTodo>(mcpUrl, 'POST', '/connectors/places/todo', body),
+    placesRecord: (mcpUrl, days) => thunderRequest(mcpUrl, 'GET', `/connectors/places/record?days=${days}`),
+    placesPage: (mcpUrl, plan) => thunderRequest(mcpUrl, 'GET', `/connectors/places/page?plan=${encodeURIComponent(plan)}`),
+    placesDecide: (mcpUrl, body) => thunderRequest(mcpUrl, 'POST', '/connectors/places/decide', body),
+    placesPolicy: (mcpUrl, body) => thunderRequest<PlacesState>(mcpUrl, 'POST', '/connectors/places/policy', body),
+    placesDecideLater: (mcpUrl, body) => thunderRequest(mcpUrl, 'POST', '/connectors/places/decide', { ...body, background: true }),
+    placesClearing: (mcpUrl) => thunderRequest(mcpUrl, 'GET', '/connectors/places/clearing'),
+    placesSurvey: (mcpUrl) => thunderRequest<Survey>(mcpUrl, 'GET', '/connectors/places/survey'),
+    placesSurveyCount: (mcpUrl, path) => thunderRequest<Survey>(mcpUrl, 'POST', '/connectors/places/survey', { path }),
+    placesSurveyStop: (mcpUrl) => thunderRequest<Survey>(mcpUrl, 'POST', '/connectors/places/survey/stop', {}),
+    placesBrowse: (mcpUrl, path) => thunderRequest<Browse>(mcpUrl, 'GET', `/connectors/places/browse?path=${encodeURIComponent(path)}`),
+    placesFolder: (mcpUrl, path, hours) => thunderRequest<FolderLook>(mcpUrl, 'GET', `/connectors/places/folder?path=${encodeURIComponent(path)}&hours=${hours}`),
+    placesFollowed: (mcpUrl) => thunderRequest<Followed>(mcpUrl, 'GET', '/connectors/places/follow'),
+    placesFollow: (mcpUrl, path, on) => thunderRequest<Followed>(mcpUrl, 'POST', '/connectors/places/follow', { path, on }),
+    placesConfig: (mcpUrl) => thunderRequest<PlaceConfig>(mcpUrl, 'GET', '/connectors/places/config'),
+    placesKept: (mcpUrl, find) => thunderRequest(mcpUrl, 'GET', `/connectors/places/kept?find=${encodeURIComponent(find)}`),
+    placesRelease: (mcpUrl, path) => thunderRequest<PlacesState>(mcpUrl, 'POST', '/connectors/places/kept', { path }),
+    placesConfigDecide: (mcpUrl, body) => thunderRequest<PlaceConfig>(mcpUrl, 'POST', '/connectors/places/config', body),
+    programs: (mcpUrl, last = false) => thunderRequest<Programs>(mcpUrl, 'GET', `/connectors/places/programs${last ? '?last=1' : ''}`),
+    programsAct: (mcpUrl, body) => thunderRequest<Programs>(mcpUrl, 'POST', '/connectors/places/programs', body),
+    placesOld: (mcpUrl) => thunderRequest<OldState>(mcpUrl, 'GET', '/connectors/places/old'),
+    placesOldProgress: (mcpUrl) => thunderRequest(mcpUrl, 'GET', '/connectors/places/old?progress=1'),
+    placesOldItems: (mcpUrl, group, all) => thunderRequest(mcpUrl, 'GET', `/connectors/places/old/items?${new URLSearchParams({ group, ...(all ? { all: '1' } : {}) })}`),
+    placesOldTable: (mcpUrl, run) => thunderRequest(mcpUrl, 'GET', `/connectors/places/old/table?run=${encodeURIComponent(run)}`),
+    placesOldLook: (mcpUrl) => thunderRequest<OldState>(mcpUrl, 'POST', '/connectors/places/old/look', {}),
+    placesOldClear: (mcpUrl, body) => thunderRequest<OldState>(mcpUrl, 'POST', '/connectors/places/old/clear', body),
+    placesOldKeep: (mcpUrl, body) => thunderRequest<OldState>(mcpUrl, 'POST', '/connectors/places/old/keep', body),
+    placesOldRefuse: (mcpUrl, body) => thunderRequest<OldState>(mcpUrl, 'POST', '/connectors/places/old/refuse', body),
     b2: <T,>(mcpUrl: string, path: string, body?: object) => thunderRequest<T>(mcpUrl, 'POST', `/connectors/b2/${path}`, body ?? {}),
     thunderState: (mcpUrl) => thunderRequest<ThunderState>(mcpUrl, 'GET', '/connectors/thunder'),
     thunderSettings: (mcpUrl, body) => thunderRequest<{ settings: ThunderSettings }>(mcpUrl, 'POST', '/connectors/thunder/settings', body),

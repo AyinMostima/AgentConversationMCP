@@ -3,13 +3,13 @@
 // the logins stand, files, Drive copies and activity are behind the chips at the foot. This page is
 // for watching and for work; what is set up once is in HpcSettings.
 // The state comes from GET /connectors/hpc on the gateway.
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { CodeSourceSummary, HpcCopy, HpcFiles, HpcJob, HpcJobDetail, HpcPlace, HpcPlatform, HpcPreset, HpcQuota, HpcState, HpcSubmitted } from './api';
 import { ConfirmDialog, Dialog, useConsole } from './App';
 import { useCached } from './cached';
 import { CloudFolds, CloudMachine, CloudMachineList, CloudMeter, CloudMix, CloudProvider, CloudTile, CloudTime, useReadNow, type CloudFold } from './CloudParts';
 import { ActionButton, Icon, MoreButton, Pill, SubmitButton, formatBytes, formatTime, useBusy } from './format';
-import { HELD, LOGIN_TONE, UNDER_WAY, useChange, yuan } from './HpcShared';
+import { HELD, LOGIN_TONE, UNDER_WAY, notRemoved, useChange, yuan } from './HpcShared';
 import { useI18n } from './i18n';
 
 interface BlockProps {
@@ -470,7 +470,7 @@ const parentOf = (path: string) => path.replace(/\/[^/]+\/?$/, '') || '/';
 
 /** The account's folders on the cluster. Drive copies start from here and run over there. */
 function Files({ platform, onRefresh }: { platform: HpcPlatform; onRefresh: () => Promise<void> }) {
-  const { api, data, run } = useConsole();
+  const { api, data, run, notify } = useConsole();
   const { t } = useI18n();
   const mcpUrl = data.service.mcp_url!;
   const usable = platform.accounts.filter((one) => one.login.state === 'ok');
@@ -484,10 +484,12 @@ function Files({ platform, onRefresh }: { platform: HpcPlatform; onRefresh: () =
   // The row whose tools are out, by its path.
   const [tools, setTools] = useState<string | null>(null);
   const files = useCallback(<T,>(body: object) => api.hpc<T>(mcpUrl, 'POST', 'files', { cluster: place, ...body }), [api, mcpUrl, place]);
+  // The folder that is shown, for what ends later.
+  const at = useRef('');
   const list = useCallback((path?: string) => {
     setReading(true);
-    return run(() => files<HpcFiles>({ action: 'list', path })).then((next) => { if (next !== undefined) setSeen(next); }).finally(() => setReading(false));
-  }, [files, run]);
+    return run(() => files<HpcFiles>({ action: 'list', path })).then((next) => { if (next !== undefined) { at.current = `${place}:${next.path}`; setSeen(next); } }).finally(() => setReading(false));
+  }, [files, place, run]);
   useEffect(() => {
     if (place !== undefined) void list();
     // Another account: its home folder. `run` is new on every render and no reason to read again.
@@ -577,7 +579,13 @@ function Files({ platform, onRefresh }: { platform: HpcPlatform; onRefresh: () =
           </form>
         </Dialog>
       )}
-      {deleting !== null && <ConfirmDialog title={t.hpc.deleteTitle} message={`${deleting.path}${deleting.size !== undefined ? ` (${deleting.size})` : ''}\n${t.hpc.deleteMessage}`} confirmLabel={t.hpc.delete} onClose={() => setDeleting(null)} onConfirm={() => run(() => files({ action: 'delete', path: deleting.path, yes: true })).then(() => list(seen.path))} />}
+      {deleting !== null && <ConfirmDialog title={t.hpc.deleteTitle} message={`${deleting.path}${deleting.size !== undefined ? ` (${deleting.size})` : ''}\n${t.hpc.deleteMessage}`} confirmLabel={t.hpc.delete} onClose={() => setDeleting(null)} onConfirm={() => {
+        // The dialog closes at once; the list is read again when it is over, if it is still the one that is shown.
+        const { path } = deleting;
+        const above = parentOf(path);
+        notify('ok', t.hpc.deleteBegun(path));
+        void run(() => files({ action: 'delete', path, yes: true }).catch((error: unknown) => { throw notRemoved(error, t); }), t.hpc.deleteDone(path)).then(() => { if (at.current === `${place}:${above}`) void list(above); });
+      }} />}
     </div>
   );
 }

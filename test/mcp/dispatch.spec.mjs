@@ -228,24 +228,6 @@ describe('idle dispatch through the clients\' command lines', { concurrency: fal
     }
   });
 
-  it('checks Cursor chat history in the account used for the wake', { skip: process.platform !== 'win32' }, () => {
-    const home = join(base, 'cursor-home');
-    const folder = join(home, 'cursor-agent', 'versions', '2026.11.22-abcd');
-    mkdirSync(folder, { recursive: true });
-    writeFileSync(join(folder, 'node.exe'), '');
-    writeFileSync(join(folder, 'index.js'), '');
-    const id = 'aaaaaaaa-1111-2222-3333-444444444444';
-    const other = join(home, 'other');
-    mkdirSync(join(other, 'chats', 'workspace', id), { recursive: true });
-    const [route] = dispatchRoutes({ LOCALAPPDATA: home, USERPROFILE: home, APPDATA: home }).cursor;
-    const job = { client_session: id, text: 'do it' };
-    assert.ok(route.command({ ...job, home: other }));
-    assert.equal(route.command(job), undefined);
-    mkdirSync(join(home, '.cursor', 'chats', 'workspace', id), { recursive: true });
-    assert.equal(route.command({ ...job, home: join(home, 'empty') }), undefined);
-    assert.ok(route.command(job));
-  });
-
   it('does not run in the gateway directory when the window directory disappeared', async (t) => {
     const log = join(base, 'missing-cwd.jsonl');
     const routes = dispatchRoutes({ ACM_DISPATCH_BUILTIN: 'off', ACM_DISPATCH_COMMANDS: JSON.stringify({ codex: [{ command: [process.execPath, noting, log], long: true }] }) });

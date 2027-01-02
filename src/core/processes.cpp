@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <initializer_list>
+#include <mutex>
 #include <tuple>
 #include <unordered_map>
 
@@ -14,7 +16,6 @@
 #include <windows.h>
 
 #include <shellapi.h>
-#include <tlhelp32.h>
 #include <winternl.h>
 #pragma comment(lib, "ntdll.lib")
 #endif
@@ -175,22 +176,6 @@ ProcessKind classify_process(std::string_view program, std::string_view path, co
         kind.client_session = id_or_empty(value_of(arguments, {"--conversation"}));
         return kind;
     }
-    // Cursor's command line is a script run by the Node it brings along.
-    if ((name == "node.exe" || name == "node") && where.find("/cursor-agent/versions/") != std::string::npos) {
-        kind.app = "cursor";
-        // In print mode the prompt can itself be a command name.
-        if (has(arguments, {"-p", "--print"})) {
-            kind.role = "job";
-        } else if (has(arguments, {"mcp", "worker", "login", "logout", "status", "whoami", "update", "about"})) {
-            kind.role = has(arguments, {"worker"}) ? "backend" : "helper";
-        } else {
-            kind.role = "terminal";
-        }
-        kind.model = model_or_empty(value_of(arguments, {"--model"}));
-        kind.client_session = id_or_empty(value_of(arguments, {"--resume"}));
-        kind.workdir = value_of(arguments, {"--workspace"});
-        return kind;
-    }
     if (name == "claude.exe" || name == "claude") {
         // The desktop application is a program of the same name: its windows and helpers are
         // not conversations. Claude Code itself is kept in a folder of its own.
@@ -217,7 +202,7 @@ ProcessKind classify_process(std::string_view program, std::string_view path, co
 
 std::string account_home(std::string_view app, const std::map<std::string, std::string>& marks) {
     static const std::pair<std::string_view, std::string_view> homes[] = {
-        {"codex", "CODEX_HOME"}, {"claude", "CLAUDE_CONFIG_DIR"}, {"grok-build", "GROK_HOME"}, {"cursor", "CURSOR_CONFIG_DIR"}};
+        {"codex", "CODEX_HOME"}, {"claude", "CLAUDE_CONFIG_DIR"}, {"grok-build", "GROK_HOME"}};
     for (const auto& [name, variable] : homes) {
         if (app == name) {
             const auto set = marks.find(std::string(variable));
@@ -234,7 +219,6 @@ std::string account_pool(std::string_view app, const std::map<std::string, std::
         {"codex", "CODEX_HOME", ".codex"},
         {"claude", "CLAUDE_CONFIG_DIR", ".claude"},
         {"grok-build", "GROK_HOME", ".grok"},
-        {"cursor", "CURSOR_CONFIG_DIR", ".cursor"},
     };
     for (const auto& [name, variable, usual] : homes) {
         if (app != name) {
@@ -408,26 +392,36 @@ TimePoint from_filetime(const FILETIME& time) {
     return TimePoint(std::chrono::duration_cast<TimePoint::duration>(std::chrono::microseconds(micro)));
 }
 
-// Processor time and bytes moved of one process; false when it may not be asked.
-bool usage_of(std::int64_t pid, std::uint64_t& cpu_ticks, std::uint64_t& io_bytes) {
-    const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid)));
-    if (!process) {
-        return false;
-    }
-    FILETIME created{};
-    FILETIME ended{};
-    FILETIME kernel{};
-    FILETIME user{};
-    if (GetProcessTimes(process.value, &created, &ended, &kernel, &user) != 0) {
-        cpu_ticks += ((static_cast<std::uint64_t>(kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime) +
-                     ((static_cast<std::uint64_t>(user.dwHighDateTime) << 32) | user.dwLowDateTime);
-    }
-    IO_COUNTERS counters{};
-    if (GetProcessIoCounters(process.value, &counters) != 0) {
-        io_bytes += counters.ReadTransferCount + counters.WriteTransferCount + counters.OtherTransferCount;
-    }
-    return true;
-}
+// As the system lists its processes; the public headers leave most of it out.
+struct SystemProcess {
+    ULONG next;
+    ULONG threads;
+    LARGE_INTEGER private_working_set;
+    ULONG hard_faults;
+    ULONG threads_most;
+    ULONGLONG cycles;
+    LARGE_INTEGER created;
+    LARGE_INTEGER user;
+    LARGE_INTEGER kernel;
+    UNICODE_STRING name;
+    LONG base_priority;
+    HANDLE pid;
+    HANDLE parent;
+    ULONG handles;
+    ULONG session;
+    ULONG_PTR key;
+    SIZE_T peak_virtual;
+    SIZE_T virtual_size;
+    ULONG page_faults;
+    SIZE_T peak_working_set;
+    SIZE_T working_set;
+    SIZE_T quota[4];
+    SIZE_T pagefile;
+    SIZE_T peak_pagefile;
+    SIZE_T private_pages;
+    LARGE_INTEGER operations[3];
+    LARGE_INTEGER transferred[3];
+};
 
 void fill_basics(HANDLE process, ProcessRecord& record) {
     wchar_t path[1024];
@@ -522,87 +516,167 @@ ProcessRecord read_process(std::int64_t pid) {
     return record;
 }
 
-std::vector<RunningProcess> scan_processes() {
-    struct Listed {
-        std::int64_t parent = 0;
-        std::string program;
-    };
-    std::unordered_map<std::int64_t, Listed> everything;
-    {
-        const Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-        PROCESSENTRY32W entry{};
-        entry.dwSize = sizeof(entry);
-        if (snapshot && Process32FirstW(snapshot.value, &entry) != 0) {
-            do {
-                everything[entry.th32ProcessID] = {entry.th32ParentProcessID, utf8(entry.szExeFile)};
-            } while (Process32NextW(snapshot.value, &entry) != 0);
+Everything everything() {
+    std::vector<std::byte> buffer(1 << 20);
+    ULONG needed = 0;
+    while (true) {
+        const NTSTATUS status = NtQuerySystemInformation(SystemProcessInformation, buffer.data(), static_cast<ULONG>(buffer.size()), &needed);
+        if (status == 0) {
+            break;
         }
+        if (status != static_cast<NTSTATUS>(0xC0000004) || buffer.size() > (64u << 20)) {
+            fail("NOT_READ", "the list of processes could not be read");
+        }
+        buffer.resize(std::max<std::size_t>(buffer.size() * 2, needed + 65536));
     }
-    std::unordered_map<std::int64_t, ProcessRecord> read;
-    const auto record_of = [&](std::int64_t pid) -> const ProcessRecord& {
-        if (const auto known = read.find(pid); known != read.end()) {
-            return known->second;
+    Everything all;
+    const std::byte* at = buffer.data();
+    while (true) {
+        const auto& entry = *reinterpret_cast<const SystemProcess*>(at);
+        Measured one;
+        one.pid = static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(entry.pid));
+        one.parent = static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(entry.parent));
+        one.name = entry.name.Buffer == nullptr ? std::string() : utf8(std::wstring_view(entry.name.Buffer, entry.name.Length / sizeof(wchar_t)));
+        one.created = entry.created.QuadPart;
+        one.ticks = static_cast<std::uint64_t>(entry.user.QuadPart + entry.kernel.QuadPart);
+        one.io = static_cast<std::uint64_t>(entry.transferred[0].QuadPart + entry.transferred[1].QuadPart + entry.transferred[2].QuadPart);
+        one.memory = static_cast<std::uint64_t>(entry.private_working_set.QuadPart);
+        one.session = entry.session;
+        one.priority = entry.base_priority;
+        if (one.pid > 4) {
+            all.emplace(one.pid, std::move(one));
         }
-        ProcessRecord record = read_process(pid);
-        const Listed& listed = everything.at(pid);
-        if (record.program.empty()) {
-            record.program = listed.program;
+        if (entry.next == 0) {
+            break;
         }
-        if (record.parent_pid == 0) {
-            record.parent_pid = listed.parent;
-        }
-        return read.emplace(pid, std::move(record)).first->second;
-    };
+        at += entry.next;
+    }
+    return all;
+}
 
+// What started it, when that is still running and is what started it: numbers are given out again.
+const Measured* parent_of(const Everything& all, const Measured& one) {
+    const auto found = all.find(one.parent);
+    return found == all.end() || found->second.created > one.created || found->second.pid == one.pid ? nullptr : &found->second;
+}
+
+namespace {
+
+// What processes said of themselves, kept while they run: reading it is most of what a look at all
+// of them costs. A process is the same one while its number and its start are.
+class Records {
+public:
+    ProcessRecord of(const Measured& one) {
+        const auto now = std::chrono::steady_clock::now();
+        {
+            const std::lock_guard lock(mutex_);
+            if (const auto known = known_.find(one.pid); known != known_.end() && known->second.created == one.created && now - known->second.read < kStay) {
+                return known->second.record;
+            }
+        }
+        ProcessRecord record = read_process(one.pid);
+        const TimePoint started = from_filetime({static_cast<DWORD>(one.created & 0xFFFFFFFF), static_cast<DWORD>(one.created >> 32)});
+        if (record.started_at && *record.started_at != started) {
+            // Its number was given to another since the list was made: nothing is known of this one.
+            record = ProcessRecord{};
+            record.pid = one.pid;
+        }
+        if (record.program.empty()) {
+            record.program = one.name;
+        }
+        record.parent_pid = one.parent;
+        record.started_at = started;
+        FILETIME clock{};
+        GetSystemTimeAsFileTime(&clock);
+        // One that only just began may not have all of it in its place yet.
+        if (((static_cast<std::int64_t>(clock.dwHighDateTime) << 32) | clock.dwLowDateTime) - one.created > 3 * 10'000'000LL) {
+            const std::lock_guard lock(mutex_);
+            known_[one.pid] = {one.created, now, record};
+        }
+        return record;
+    }
+    void forget_gone(const Everything& all) {
+        const std::lock_guard lock(mutex_);
+        std::erase_if(known_, [&](const auto& entry) {
+            const auto still = all.find(entry.first);
+            return still == all.end() || still->second.created != entry.second.created;
+        });
+    }
+
+private:
+    // The folder it works in may change, so it is read again after a while.
+    static constexpr auto kStay = std::chrono::minutes(10);
+    struct Known {
+        std::int64_t created = 0;
+        std::chrono::steady_clock::time_point read;
+        ProcessRecord record;
+    };
+    std::mutex mutex_;
+    std::unordered_map<std::int64_t, Known> known_;
+};
+Records& records() {
+    static Records all;
+    return all;
+}
+
+}  // namespace
+
+ProcessRecord known_process(const Measured& one) { return records().of(one); }
+void forget_gone_processes(const Everything& all) { records().forget_gone(all); }
+
+std::vector<RunningProcess> scan_processes() {
+    // For tests and the demo: only programs in this folder count, whatever else runs on the computer.
+    const auto plain_path = [](std::string path) {
+        std::replace(path.begin(), path.end(), '\\', '/');
+        return lower(path);
+    };
+    const char* const named = std::getenv("ACM_SCAN_UNDER");
+    const std::string only_under = named == nullptr ? std::string() : plain_path(named);
+    Everything all;
+    try {
+        all = everything();
+    } catch (const ControlError&) {
+        return {};
+    }
+    records().forget_gone(all);
     std::vector<RunningProcess> found;
-    for (const auto& [pid, listed] : everything) {
-        const std::string program = lower(listed.program);
+    std::unordered_map<std::int64_t, std::vector<const Measured*>> started_by;
+    for (const auto& [pid, one] : all) {
+        if (const Measured* above = parent_of(all, one); above != nullptr) {
+            started_by[above->pid].push_back(&one);
+        }
+        const std::string program = lower(one.name);
         if (program != "codex.exe" && program != "grok.exe" && program != "agent.exe" && program != "agy.exe" && program != "claude.exe" && program != "node.exe") {
             continue;
         }
-        const ProcessRecord& record = record_of(pid);
+        ProcessRecord record = known_process(one);
+        if (!only_under.empty() && !plain_path(record.path).starts_with(only_under)) {
+            continue;
+        }
         ProcessKind kind = classify_process(record.program, record.path, record.arguments);
         if (kind.app.empty()) {
             continue;
         }
-        // The programs above it, as long as each is older than the one it is said to have started:
-        // a number is given to a new process once its first owner is gone.
         std::vector<ProcessRecord> ancestors;
-        const ProcessRecord* current = &record;
-        for (int depth = 0; depth < 8; depth += 1) {
-            const std::int64_t above = current->parent_pid;
-            if (above == 0 || above == current->pid || !everything.contains(above)) {
-                break;
-            }
-            const ProcessRecord& parent = record_of(above);
-            if (parent.started_at && current->started_at && *parent.started_at > *current->started_at) {
-                break;
-            }
-            ancestors.push_back(parent);
-            current = &parent;
+        for (const Measured* above = parent_of(all, one); above != nullptr && ancestors.size() < 8; above = parent_of(all, *above)) {
+            ancestors.push_back(known_process(*above));
         }
         Opener opener = opener_of(record, kind, ancestors);
         std::string pool = account_pool(kind.app, record.marks);
-        found.push_back({record, std::move(kind), std::move(opener)});
+        found.push_back({std::move(record), std::move(kind), std::move(opener)});
         found.back().pool = std::move(pool);
     }
     // A task is at work when anything below it is: what it started counts as its own.
-    std::unordered_map<std::int64_t, std::vector<std::int64_t>> started_by;
-    for (const auto& [pid, listed] : everything) {
-        if (listed.parent != 0 && listed.parent != pid) {
-            started_by[listed.parent].push_back(pid);
-        }
-    }
     for (RunningProcess& entry : found) {
         if (!entry.kind.listed()) {
             continue;
         }
-        std::vector<std::int64_t> pending = {entry.process.pid};
+        std::vector<const Measured*> pending = {&all.at(entry.process.pid)};
         for (std::size_t index = 0; index < pending.size() && index < 400; index += 1) {
-            if (usage_of(pending[index], entry.cpu_ticks, entry.io_bytes)) {
-                entry.tree += 1;
-            }
-            if (const auto below = started_by.find(pending[index]); below != started_by.end()) {
+            entry.cpu_ticks += pending[index]->ticks;
+            entry.io_bytes += pending[index]->io;
+            entry.tree += 1;
+            if (const auto below = started_by.find(pending[index]->pid); below != started_by.end()) {
                 pending.insert(pending.end(), below->second.begin(), below->second.end());
             }
         }

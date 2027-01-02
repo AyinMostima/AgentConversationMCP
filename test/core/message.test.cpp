@@ -2,6 +2,7 @@
 // idempotent retries, sequence paging, receipts and acknowledgement.
 #include "core/message.hpp"
 #include "core/settings.hpp"
+#include "core/window.hpp"
 #include "test_support.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -266,6 +267,22 @@ TEST_CASE("checking in from another window leaves a targeted direct message unre
     REQUIRE(receipt() == "read");
 }
 
+TEST_CASE("a call that does not say its window, and reads nothing, leaves the places of the windows alone", "[message][windows]") {
+    Fixture f;
+    acm::Windows windows{f.core->database, f.core->events, f.time.clock()};
+    const auto first = *windows.resolve(f.codex_one, "codex", "first", std::nullopt);
+    const auto second = *windows.resolve(f.codex_one, "codex", "second", std::nullopt);
+    f.send(f.claude, "for everybody", "k-1");
+    REQUIRE(bodies(f.core->messages.unread(f.codex_one, f.conversation, 10, &first)) == std::vector<std::string>{"for everybody"});
+    // The session stands behind it now. Such a call finds nothing, and the second window still gets it.
+    REQUIRE(f.core->messages.unread(f.codex_one, f.conversation, 10, nullptr).at("messages").empty());
+    REQUIRE(bodies(f.core->messages.unread(f.codex_one, f.conversation, 10, &second)) == std::vector<std::string>{"for everybody"});
+    // What such a call does read may have been read by any of them: none is shown it again.
+    f.send(f.claude, "one more", "k-2");
+    REQUIRE(bodies(f.core->messages.unread(f.codex_one, f.conversation, 10, nullptr)) == std::vector<std::string>{"one more"});
+    REQUIRE(f.core->messages.unread(f.codex_one, f.conversation, 10, &second).at("messages").empty());
+}
+
 TEST_CASE("a retry with the same idempotency key returns the original message", "[message][idempotency]") {
     Fixture f;
     const json first = f.send(f.claude, "handoff DATA-014", "k-retry", {f.codex_one.session_id});
@@ -404,6 +421,34 @@ TEST_CASE("a sibling window acknowledges an addressed message instead of withdra
     REQUIRE(withdrawn.at("status") == "withdrawn");
 }
 
+TEST_CASE("a sibling window answers what it was asked, its author does not", "[message][windows]") {
+    Fixture f;
+    const auto add_window = [&](const std::string& id) {
+        f.core->database.execute(
+            "INSERT INTO windows (window_id, session_id, client, client_session, name, event, seen_at, created_at) "
+            "VALUES (?, ?, 'test', ?, ?, 'tool', '2026-11-20T00:00:00.000Z', '2026-11-20T00:00:00.000Z')",
+            id, f.claude.session_id, id, id);
+        return acm::Window{id, f.claude.session_id, id};
+    };
+    const acm::Window asking = add_window("win_asking");
+    const acm::Window asked = add_window("win_asked");
+    const json request = f.core->messages.send(
+        f.claude, {{"conversation_id", f.conversation}, {"body", "which folders are yours?"}, {"idempotency_key", "k-sib-ask"}},
+        &asking, {asked});
+    const auto answer = [&](const acm::Window* from, const std::string& key) {
+        return f.core->messages.send(f.claude,
+                                     {{"conversation_id", f.conversation}, {"body", "these two"},
+                                      {"answers", request.at("message_id")}, {"idempotency_key", key}},
+                                     from, {asking});
+    };
+    // The author itself, and a caller whose window is not known, still cannot.
+    REQUIRE(error_code([&] { answer(&asking, "k-sib-own"); }) == "INVALID_ARGUMENT");
+    REQUIRE(error_code([&] { answer(nullptr, "k-sib-unknown"); }) == "INVALID_ARGUMENT");
+    REQUIRE(answer(&asked, "k-sib-answer").at("settled").at(0).at("message_id") == request.at("message_id"));
+    acm::Windows windows(f.core->database, f.core->events, f.time.clock());
+    REQUIRE(windows.waiting_ids(f.claude.session_id, "win_asked", 10).empty());
+}
+
 TEST_CASE("losing membership or the credential cuts off earlier messages", "[message][revocation]") {
     Fixture f;
     const json sent = f.send(f.claude, "for both codex windows", "k-rev-1");
@@ -487,6 +532,19 @@ TEST_CASE("replies are threaded inside one conversation and operator messages sh
     REQUIRE(notice.at("sender").at("kind") == "operator");
     REQUIRE(notice.at("sender").at("session_id").is_null());
     REQUIRE(notice.at("recipients").size() == 3);
+    // What the gateway writes by itself comes in by the same door and is not the operator's word.
+    const json ended = f.core->messages.send_as_operator(
+        {{"conversation_id", f.conversation}, {"body", "[compute] fit_a ended with exit 0"}, {"idempotency_key", "compute-exec-1-done"}});
+    REQUIRE(ended.at("sender").at("kind") == "service");
+    REQUIRE(ended.at("recipients").size() == 3);
+    // The same words typed at the console stay the operator's, and so does a session's message with such a key.
+    REQUIRE(f.core->messages.send_as_operator({{"conversation_id", f.conversation}, {"body", "[compute] look at this"}, {"idempotency_key", "c0f1-console"}})
+                .at("sender").at("kind") == "operator");
+    REQUIRE(f.core->messages.send(f.codex_one, {{"conversation_id", f.conversation}, {"body", "[compute] mine"}, {"idempotency_key", "compute-mine"}})
+                .at("sender").at("kind") == "agent");
+    REQUIRE(f.core->messages.by_sender("service", json::object()).at("total") == 1);
+    REQUIRE(f.core->messages.by_sender("service", json::object()).at("messages").at(0).at("message_id") == ended.at("message_id"));
+    REQUIRE(f.core->messages.by_sender("operator", json::object()).at("total") == 2);
     REQUIRE(f.core->messages.send_as_operator({{"conversation_id", f.conversation},
                                                {"body", "operator: pausing at 18:00"},
                                                {"idempotency_key", "op-1"}})
@@ -494,7 +552,7 @@ TEST_CASE("replies are threaded inside one conversation and operator messages sh
 
     // The operator view shows directed messages and every receipt.
     const json all = f.core->messages.read_all(f.conversation, json::object());
-    REQUIRE(all.at("messages").size() == 3);
+    REQUIRE(all.at("messages").size() == 6);
     REQUIRE(all.at("messages").at(0).at("recipients").size() == 1);
     REQUIRE(error_code([&] { f.core->messages.read_all("cnv_missing", json::object()); }) == "NOT_FOUND");
 }

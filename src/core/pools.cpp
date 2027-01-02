@@ -18,7 +18,7 @@ namespace {
 constexpr std::string_view kPrefix = "pool.";
 // The accounts of a multi-account tool that are out of use as a whole: ["<app>/<key>", ...].
 constexpr const char* kOffKeys = "accounts_off_keys";
-constexpr std::array<std::string_view, 5> kApps = {"claude", "codex", "antigravity", "grok-build", "cursor"};
+constexpr std::array<std::string_view, 4> kApps = {"claude", "codex", "antigravity", "grok-build"};
 
 std::string key_of(std::string_view app, std::string_view pool) {
     return std::format("{}{}.{}", kPrefix, app, pool);
@@ -418,7 +418,7 @@ void AccountPools::seen(std::string_view app, std::string_view pool, std::string
 
 AccountPools::Pool AccountPools::change(const json& args, std::string_view by, std::int64_t ceiling) {
     if (!args.is_object() || !args.contains("app") || !args.at("app").is_string() || !known_app(args.at("app").get<std::string>())) {
-        fail("INVALID_ARGUMENT", "app must be one of claude, codex, antigravity, grok-build, cursor");
+        fail("INVALID_ARGUMENT", "app must be one of claude, codex, antigravity, grok-build");
     }
     Pool pool;
     pool.app = args.at("app").get<std::string>();
@@ -668,6 +668,13 @@ json AccountPools::link(const json& args) {
         if (const std::string resets = text(entry, "resets_at", 30); looks_like_time(resets)) {
             linked.resets_at = normal_time(resets);
         }
+        const auto count = [&](const char* field, std::int64_t most) {
+            const bool given = entry.contains(field) && entry.at(field).is_number_integer();
+            const std::int64_t value = given ? entry.at(field).get<std::int64_t>() : 0;
+            return value > 0 && value <= most ? value : std::int64_t{0};
+        };
+        linked.window_minutes = count("window_minutes", 527'040);
+        linked.reset_credits = count("reset_credits", 1000);
         linked.current = entry.contains("current") && entry.at("current").is_boolean() && entry.at("current").get<bool>();
         if (const std::string problem = text(entry, "problem", 24); problem == "failed" || problem == "stale" || problem == "old") {
             linked.problem = problem;
@@ -786,7 +793,7 @@ bool AccountPools::key_off(std::string_view app, std::string_view key) {
 
 std::int64_t AccountPools::switch_account(std::string_view app, std::string_view key, bool off, std::string_view by) {
     if (!known_app(app)) {
-        fail("INVALID_ARGUMENT", "app must be one of claude, codex, antigravity, grok-build, cursor");
+        fail("INVALID_ARGUMENT", "app must be one of claude, codex, antigravity, grok-build");
     }
     if (key.empty() || key.size() > 16 || !std::ranges::all_of(key, [](unsigned char letter) { return std::isalnum(letter) != 0; })) {
         fail("INVALID_ARGUMENT", "account_key must be the key of an account as tool_accounts lists it");
@@ -887,7 +894,7 @@ json AccountPools::known_accounts(std::string_view app) {
             entry["off"] = true;
         }
         if (known.left) {
-            entry["quota"] = {{"left_percent", *known.left}, {"resets_at", known.resets_at.empty() ? json(nullptr) : json(known.resets_at)}};
+            entry["quota"] = quota_view(known);
         }
         if (!known.balance.empty()) {
             entry["balance"] = known.balance;
@@ -898,6 +905,17 @@ json AccountPools::known_accounts(std::string_view app) {
         listed.push_back(std::move(entry));
     }
     return listed;
+}
+
+json AccountPools::quota_view(const Linked& linked) {
+    json view = {{"left_percent", linked.left.value_or(0)}, {"resets_at", linked.resets_at.empty() ? json(nullptr) : json(linked.resets_at)}};
+    if (linked.window_minutes > 0) {
+        view["window_minutes"] = linked.window_minutes;
+    }
+    if (linked.reset_credits > 0) {
+        view["reset_credits"] = linked.reset_credits;
+    }
+    return view;
 }
 
 json AccountPools::link_state() {

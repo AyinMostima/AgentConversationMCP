@@ -116,6 +116,7 @@ public:
 
 private:
     void migrate();
+    void indexes();
 
     sqlite3* connection_ = nullptr;
 };

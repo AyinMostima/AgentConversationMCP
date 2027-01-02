@@ -688,6 +688,62 @@ constexpr const char* kMigrations[] = {
     CREATE INDEX bot_requests_by_host ON bot_requests (host_session_id, status, created_at);
     CREATE INDEX bot_requests_by_requester ON bot_requests (requester_session_id, created_at);
     )sql",
+    // 041 - the register of working places (see places.hpp): every folder a session makes on
+    // this computer or in a cloud store, what happened to it, and which copy each removal
+    // relied on. A location has one live record; records and their log are never deleted.
+    R"sql(
+    CREATE TABLE places (
+        place_id       TEXT PRIMARY KEY,
+        parent_id      TEXT REFERENCES places(place_id),
+        store          TEXT NOT NULL CHECK (store IN ('local', 'b2', 'drive', 'hpc', 'colab', 'thunder')),
+        location       TEXT NOT NULL,
+        location_key   TEXT NOT NULL,
+        kind           TEXT NOT NULL CHECK (kind IN ('final', 'support', 'work', 'worktree', 'backup', 'trial', 'cache', 'task', 'env')),
+        state          TEXT NOT NULL CHECK (state IN ('open', 'closed', 'cleaning', 'removed', 'kept', 'asking')),
+        project        TEXT,
+        paper          TEXT,
+        task           TEXT,
+        purpose        TEXT,
+        session_id     TEXT,
+        window_id      TEXT,
+        owner          TEXT,
+        created_at     TEXT NOT NULL,
+        expires_at     TEXT,
+        closed_at      TEXT,
+        supersedes     TEXT,
+        superseded_by  TEXT,
+        backup_of      TEXT,
+        bytes          INTEGER,
+        files          INTEGER,
+        measured_at    TEXT,
+        transition     INTEGER NOT NULL DEFAULT 0,
+        data           TEXT NOT NULL DEFAULT '{}',
+        version        INTEGER NOT NULL DEFAULT 1,
+        updated_at     TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX places_one_per_location ON places (location_key) WHERE state <> 'removed';
+    CREATE INDEX places_by_owner ON places (session_id, window_id, state);
+    CREATE INDEX places_by_task ON places (task) WHERE task IS NOT NULL;
+    CREATE TABLE place_log (
+        log_id    INTEGER PRIMARY KEY,
+        place_id  TEXT NOT NULL REFERENCES places(place_id),
+        at        TEXT NOT NULL,
+        by_name   TEXT NOT NULL,
+        action    TEXT NOT NULL,
+        detail    TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX place_log_by_place ON place_log (place_id, log_id);
+    -- for_key was or is to be removed because by_key holds the same content.
+    CREATE TABLE place_vouches (
+        for_key  TEXT NOT NULL,
+        by_key   TEXT NOT NULL,
+        plan_id  TEXT NOT NULL,
+        state    TEXT NOT NULL CHECK (state IN ('planned', 'done')),
+        at       TEXT NOT NULL,
+        PRIMARY KEY (for_key, by_key, plan_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX place_vouches_by_copy ON place_vouches (by_key);
+    )sql",
 };
 
 }  // namespace
@@ -779,8 +835,24 @@ Database::Database(const std::filesystem::path& file) {
         throw std::runtime_error("cannot open database " + file.string() + ": " + reason);
     }
     sqlite3_busy_timeout(connection_, 5000);
-    script("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;");
+    // 16 MB of pages are kept at hand: with SQLite's usual 2 MB every look at the messages goes to the disk again.
+    script("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -16384;");
     migrate();
+    indexes();
+}
+
+// Ways to find things, not data: made when they are missing, and without a schema version of
+// their own, so that an earlier build still opens the same file.
+void Database::indexes() {
+    script(
+        // A conversation's messages of a span of time, and how many there are of each kind.
+        "CREATE INDEX IF NOT EXISTS messages_by_time ON messages (conversation_id, created_at, context);"
+        // The windows that wrote something of which the model is not known yet, asked every minute.
+        "CREATE INDEX IF NOT EXISTS messages_without_model ON messages (author_window_id, created_at) WHERE author_model IS NULL;"
+        // A conversation by the id its application gives it, whichever session it belongs to.
+        "CREATE INDEX IF NOT EXISTS windows_by_client_session ON windows (client_session, seen_at);"
+        // What is told of a session's windows as a whole, without reading the windows.
+        "CREATE INDEX IF NOT EXISTS windows_told ON windows (session_id, hooked, seen_at, runs, watch_seen_at, client_session);");
 }
 
 Database::~Database() {

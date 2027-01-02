@@ -9,6 +9,7 @@ import { ConfirmDialog, useConsole } from './App';
 import { B2Daily, B2ScheduleList, B2StatsView, B2Trend, planCount, planWarns } from './B2Charts';
 import { CloudFolds, CloudMeter, CloudProvider, CloudTile, type CloudFold } from './CloudParts';
 import { ActionButton, CopyButton, Icon, MoreButton, Pill, formatFullTime, formatTime } from './format';
+import { Check } from './PlacesKit';
 import { useI18n, type Messages } from './i18n';
 
 const UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
@@ -40,6 +41,9 @@ const said = (error: unknown, t: Messages) => {
   const problem = b2Problem(error, t);
   return problem.detail === undefined ? problem.text : `${problem.text}: ${problem.detail}`;
 };
+
+/** Why a removal from the bucket did not happen: one plain sentence where the reason is a known one. */
+const wasteSaid = (error: unknown, t: Messages) => (error instanceof ApiError ? t.b2.wasteErrors[error.code] : undefined) ?? said(error, t);
 
 /** Runs a call whose answer is the new state, shows it, and says so; a failure is said and answers undefined. */
 export function useB2Change(onState: (next: B2State) => void) {
@@ -267,7 +271,11 @@ function Browser({ bucket, state, onState }: { bucket: string; state: B2State; o
   // The folder asked to go to Drive as well, until it is confirmed.
   const [toDrive, setToDrive] = useState<string | null>(null);
   // The folder asked to be removed, as it was just counted, until it is confirmed.
-  const [waste, setWaste] = useState<{ path: string; files: number; bytes: number } | null>(null);
+  // `only`: how many of the files Drive does not hold the same, or 'unread' when that could not be compared.
+  const [waste, setWaste] = useState<{ path: string; files: number; bytes: number; only: number | 'unread' | null } | null>(null);
+  const [wasteSure, setWasteSure] = useState(false);
+  // What is being removed just now, while the page is used for other things.
+  const [going, setGoing] = useState<string[]>([]);
   const [seen, setSeen] = useState<B2Listing | null>(null);
   const [reading, setReading] = useState(false);
   const [problem, setProblem] = useState<unknown>(null);
@@ -315,9 +323,10 @@ function Browser({ bucket, state, onState }: { bucket: string; state: B2State; o
           <ActionButton
             className="btn btn-quiet btn-sm b2-waste"
             title={t.b2.wasteHint}
-            onAction={() => api.b2<{ preview: { files: number; bytes: number } }>(mcpUrl, 'waste', { path: here }).then(
-              (shown) => setWaste({ path: here, files: shown.preview.files, bytes: shown.preview.bytes }),
-              (error: unknown) => notify('danger', said(error, t)),
+            disabled={going.some((path) => path === here || here.startsWith(`${path}/`))}
+            onAction={() => api.b2<{ preview: { files: number; bytes: number; only_copy?: number; unread?: boolean; note?: string } }>(mcpUrl, 'waste', { path: here }).then(
+              (shown) => { setWasteSure(false); setWaste({ path: here, files: shown.preview.files, bytes: shown.preview.bytes, only: shown.preview.unread === true ? 'unread' : typeof shown.preview.only_copy === 'number' ? shown.preview.only_copy : null }); },
+              (error: unknown) => notify('danger', wasteSaid(error, t)),
             )}
           ><Icon name="trash" size={13} />{t.b2.waste}</ActionButton>
         )}
@@ -339,23 +348,37 @@ function Browser({ bucket, state, onState }: { bucket: string; state: B2State; o
       {waste !== null && (
         <ConfirmDialog
           title={t.b2.wasteTitle}
-          message={t.b2.wasteMsg(`${bucket}/${waste.path}`, waste.files, b2SizeText(waste.bytes))}
+          message={(waste.only === null ? t.b2.wasteMsg : t.b2.wasteMsgCompared)(`${bucket}/${waste.path}`, waste.files, b2SizeText(waste.bytes))}
           confirmLabel={t.b2.waste}
+          blocked={waste.only !== null && waste.only !== 0 && !wasteSure}
           onClose={() => setWaste(null)}
-          onConfirm={() => api.b2<{ removed: { files: number; bytes: number } }>(mcpUrl, 'waste', { path: waste.path, yes: true, files: waste.files, note: 'removed at the console' }).then(
-            (done) => {
-              notify('ok', t.b2.wasteDone(done.removed.files, b2SizeText(done.removed.bytes)));
-              void list(waste.path.split('/').slice(0, -1).join('/'));
+          onConfirm={() => {
+            const { path } = waste;
+            const above = path.split('/').slice(0, -1).join('/');
+            // The dialog closes at once; what became of it is said when it is over.
+            const over = (next: string) => {
+              setGoing((now) => now.filter((one) => one !== path));
+              // Another folder may be shown by now: that one is left as it is.
+              if (lastPath === path || lastPath.startsWith(`${path}/`)) void list(next); else if (lastPath === above) void list(above);
               void api.b2State(mcpUrl).then(onState, () => undefined);
-            },
-            (error: unknown) => {
+            };
+            setGoing((now) => [...now, path]);
+            notify('ok', t.b2.wasteBegun(path));
+            void api.b2<{ removed: { files: number; bytes: number } }>(mcpUrl, 'waste', { path, yes: true, files: waste.files, ...(waste.only === null ? {} : { only_copy: waste.only }), note: 'removed at the console' }).then(
+              (done) => { notify('ok', t.b2.wasteDone(done.removed.files, b2SizeText(done.removed.bytes))); over(above); },
               // Some of it may be gone all the same: what is there now is read again, and the account of it.
-              notify('danger', said(error, t));
-              void list(waste.path);
-              void api.b2State(mcpUrl).then(onState, () => undefined);
-            },
+              (error: unknown) => { notify('danger', wasteSaid(error, t)); over(path); },
+            );
+          }}
+        >
+          {/* What Drive does not hold the same goes for good: said in one line, and ticked before the button works. */}
+          {waste.only !== null && waste.only !== 0 && (
+            <label className="b2-only">
+              <Check checked={wasteSure} label={t.b2.wasteOnlyTick} onChange={setWasteSure} />
+              <span><b className="store-warn">{waste.only === 'unread' ? t.b2.wasteUnread : t.b2.wasteOnly(waste.only)}</b><small>{t.b2.wasteOnlyTick}</small></span>
+            </label>
           )}
-        />
+        </ConfirmDialog>
       )}
       {problem !== null && <p className="cloud-fold-note hpc-problem" role="alert">{said(problem, t)}</p>}
       {seen === null ? (problem === null && <p className="cloud-fold-empty">{t.cloud.reading}</p>) : items.length === 0 ? <p className="cloud-fold-empty">{t.b2.emptyFolder}</p> : (

@@ -11,7 +11,7 @@
 //   send_to_bot     pass an instruction to one bot                   {bot, text}
 //   get_transcript  what one bot said recently                       {bot}
 // A request whose wording asks for a bot to be deleted or removed anyway is
-// not delivered: it is held until the operator releases or rejects it.
+// not delivered: it is held until the operator releases or rejects it (removal_screen.hpp).
 //
 // Lifecycle: held -> queued | rejected | withdrawn (operator or requester)
 //            queued -> taken -> done | failed | withdrawn
@@ -77,6 +77,8 @@ public:
 
     // Operator: held requests first, then the most recent others.
     json admin_list();
+    // One request with all that was said.
+    json admin_one(std::string_view request_id) { return row(request_id); }
 
     // Operator: release a held request to the host, or reject it. Idempotent.
     json decide(std::string_view request_id, bool approve);

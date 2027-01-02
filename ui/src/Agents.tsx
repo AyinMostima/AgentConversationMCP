@@ -1,7 +1,7 @@
 // Agents and pairing view: logical agents, bound sessions, approval queue
 // (pairings, conversation proposals, held bot requests), wake hook config,
 // and client onboarding wizard.
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Agent, BotRequest, Proposal, Session, WindowInfo } from './api';
 import { ConfirmDialog, Dialog, useConsole } from './App';
 import { GrokPrefillButton } from './Grok';
@@ -14,8 +14,13 @@ const PRESET_AGENTS = [
   { agent_id: 'agt_antigravity', provider: 'google', client_kind: 'antigravity', display_name: 'Antigravity' },
   { agent_id: 'agt_grok', provider: 'xai', client_kind: 'grok-bot', display_name: 'Grok Bot' },
   { agent_id: 'agt_grok_build', provider: 'xai-build', client_kind: 'grok-build', display_name: 'Grok Build' },
-  { agent_id: 'agt_cursor', provider: 'cursor', client_kind: 'cursor', display_name: 'Cursor' },
 ];
+
+/** An application whose access was revoked, and nothing given to it since, stays in the history only. */
+export const inService = (agent: Agent, sessions: Session[]) => {
+  const own = sessions.filter((session) => session.agent_id === agent.agent_id);
+  return !own.some((session) => session.status === 'revoked') || own.some((session) => ['pending', 'requested', 'active'].includes(session.status));
+};
 
 const BOT_STATUS_TONE: Record<BotRequest['status'], string> = {
   held: 'review',
@@ -60,7 +65,7 @@ function PairingWizard({ onClose, initialAgent }: { onClose: () => void; initial
             <label className="field">
               <span>{t.agents.agentLabel}</span>
               <select value={agentId} onChange={(event) => setAgentId(event.target.value)}>
-                {data.agents.map((entry) => (
+                {data.agents.filter((entry) => inService(entry, data.sessions) || PRESET_AGENTS.some((preset) => preset.agent_id === entry.agent_id)).map((entry) => (
                   <option key={entry.agent_id} value={entry.agent_id}>{entry.display_name} ({entry.client_kind})</option>
                 ))}
               </select>
@@ -175,7 +180,6 @@ function NewAgentDialog({ onClose }: { onClose: () => void }) {
               <option value="google">Google</option>
               <option value="xai">xAI</option>
               <option value="xai-build">xAI · Grok Build</option>
-              <option value="cursor">Cursor</option>
               <option value="other">{t.agents.providerOther}</option>
             </select>
           </label>
@@ -566,10 +570,19 @@ function HeldBotRequestCard({ request }: { request: BotRequest }) {
   );
 }
 
-function BotRequestRow({ request }: { request: BotRequest }) {
+function BotRequestRow({ request: listed }: { request: BotRequest }) {
   const { api, run } = useConsole();
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  // The list has only the beginning of long texts of what is over: the whole is read when it is opened.
+  const [whole, setWhole] = useState<BotRequest | null>(null);
+  const request = whole !== null && whole.status === listed.status ? whole : listed;
+  useEffect(() => {
+    if (!open || listed.cut !== true || whole !== null) return undefined;
+    let live = true;
+    void api.botRequest(listed.request_id).then((found) => { if (live) setWhole(found); }, () => undefined);
+    return () => { live = false; };
+  }, [api, open, listed, whole]);
   const [withdrawing, setWithdrawing] = useState(false);
   return (
     <>
@@ -625,6 +638,7 @@ export function AgentsView() {
   const proposals = data.proposals.filter((proposal) => proposal.status === 'pending');
   const open = data.sessions.filter((session) => session.status === 'active' || session.status === 'pending');
   const closed = data.sessions.filter((session) => session.status === 'revoked' || session.status === 'expired');
+  const agents = data.agents.filter((agent) => inService(agent, data.sessions));
   const missingPresets = PRESET_AGENTS.filter((preset) => !data.agents.some((agent) => agent.agent_id === preset.agent_id));
   const canPair = data.agents.length > 0 && data.projects.length > 0;
   const openMode = data.settings.open_mode;
@@ -751,11 +765,11 @@ export function AgentsView() {
           </details>
         )}
 
-        {data.agents.length > 0 && (
+        {agents.length > 0 && (
           <details className="closed">
-            <summary>{t.agents.logicalAgentsSummary(data.agents.length)}</summary>
+            <summary>{t.agents.logicalAgentsSummary(agents.length)}</summary>
             <ul className="agent-grid">
-              {data.agents.map((agent) => {
+              {agents.map((agent) => {
                 const count = data.sessions.filter((session) => session.agent_id === agent.agent_id && session.status === 'active').length;
                 return (
                   <li key={agent.agent_id} className="agent-card" title={`${agent.client_kind} · ${agent.agent_id}`}>

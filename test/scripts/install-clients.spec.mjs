@@ -141,6 +141,19 @@ describe('client installer', { concurrency: false }, () => {
     await assert.rejects(promisify(execFile)(process.execPath, [installer, 'notepad', '--home', home]), /unknown client/);
   });
 
+  it('takes its own backups away when asked, and no other', async () => {
+    const profile = join(base, 'drop');
+    const folder = join(profile, '.codex');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'config.toml'), codexBefore);
+    writeFileSync(join(folder, 'config.toml.bak-acm-20260101T000000'), 'older');
+    writeFileSync(join(folder, 'hooks.json'), '{"hooks":{}}');
+    const { stdout } = await promisify(execFile)(process.execPath, [installer, 'codex', '--home', profile, '--drop-backups']);
+    assert.match(stdout, /2 backup\(s\) of this run removed after reading back/);
+    assert.deepEqual(backups(folder), ['config.toml.bak-acm-20260101T000000']);
+    assert.ok(readFileSync(join(folder, 'config.toml'), 'utf8').includes('mcp_servers.acm'));
+  });
+
   it('keeps both backups when a file changes twice in one second', async () => {
     const profile = join(base, 'same-second');
     const folder = join(profile, '.codex');
@@ -194,21 +207,13 @@ describe('client installer', { concurrency: false }, () => {
     }
   });
 
-  it('gives Grok Build and Cursor an entry and hooks of their own, next to what is there', async () => {
+  it('gives Grok Build an entry and hooks of its own, next to what is there', async () => {
     const grokFolder = join(home, '.grok');
-    const cursorFolder = join(home, '.cursor');
     mkdirSync(grokFolder, { recursive: true });
-    mkdirSync(cursorFolder, { recursive: true });
     const grokBefore = ['[models]', 'default = "some-model"', '', '[mcp_servers.other]', "command = 'other.exe'", ''].join('\n');
     writeFileSync(join(grokFolder, 'config.toml'), grokBefore);
-    const otherServer = { command: 'npx', args: ['some-mcp'] };
-    const otherHook = { command: './hooks/lint.sh' };
-    writeFileSync(join(cursorFolder, 'mcp.json'), JSON.stringify({ mcpServers: { other: otherServer } }, null, 2));
-    writeFileSync(join(cursorFolder, 'hooks.json'), JSON.stringify({ version: 1, hooks: { stop: [otherHook], afterFileEdit: [otherHook] } }, null, 2));
-
-    const out = await install('grok-build', 'cursor');
+    const out = await install('grok-build');
     assert.match(out, /\[OK\] grok-build: /);
-    assert.match(out, /\[OK\] cursor: /);
 
     // Grok Build: a table in its own settings, and one hooks file that is ours.
     const toml = readFileSync(join(grokFolder, 'config.toml'), 'utf8');
@@ -216,7 +221,14 @@ describe('client installer', { concurrency: false }, () => {
     assert.match(toml, /\[mcp_servers\.acm\]/);
     assert.match(toml, /'--client',\s*\n\s*'grok-build',/);
     const grokHooks = JSON.parse(readFileSync(join(grokFolder, 'hooks', 'acm.json'), 'utf8')).hooks;
-    assert.deepEqual(Object.keys(grokHooks), ['UserPromptSubmit', 'PostToolUse', 'Stop']);
+    assert.deepEqual(Object.keys(grokHooks), ['UserPromptSubmit', 'PostToolUse', 'Stop', 'PreToolUse']);
+    // Before a command or a change of a file, and before nothing else.
+    const guards = (matcher, yes, no) => {
+      for (const name of yes) assert.ok(new RegExp(matcher).test(name), `${name} waits for the guard`);
+      for (const name of no) assert.ok(!new RegExp(matcher).test(name), `${name} does not`);
+    };
+    guards(grokHooks.PreToolUse[0].matcher, ['run_terminal_command', 'write', 'spawn_subagent'], ['read_file', 'web_search']);
+    assert.deepEqual(grokHooks.PreToolUse[0].hooks[0].args.slice(1, 5), ['--client', 'grok-build', '--event', 'guard']);
     const tool = grokHooks.PostToolUse[0].hooks[0];
     assert.equal(tool.type, 'command');
     assert.equal(tool.command, process.execPath);
@@ -225,32 +237,13 @@ describe('client installer', { concurrency: false }, () => {
     // The installed hook really runs, and has nothing to add.
     assert.equal((await promisify(execFile)(tool.command, tool.args)).stdout, '');
 
-    // Cursor: an entry among its servers, and hooks among its hooks.
-    const servers = JSON.parse(readFileSync(join(cursorFolder, 'mcp.json'), 'utf8')).mcpServers;
-    assert.deepEqual(Object.keys(servers), ['other', 'acm']);
-    assert.deepEqual(servers.other, otherServer);
-    assert.equal(servers.acm.command, process.execPath);
-    assert.deepEqual(servers.acm.args.slice(1, 3), ['--client', 'cursor']);
-    assert.ok(!JSON.stringify(servers.acm).includes('acm_'), 'no credential is written');
-    const cursorHooks = JSON.parse(readFileSync(join(cursorFolder, 'hooks.json'), 'utf8'));
-    assert.equal(cursorHooks.version, 1);
-    assert.deepEqual(Object.keys(cursorHooks.hooks).sort(), ['afterFileEdit', 'beforeSubmitPrompt', 'postToolUse', 'sessionEnd', 'sessionStart', 'stop']);
-    assert.deepEqual(cursorHooks.hooks.stop[0], otherHook);
-    assert.deepEqual(cursorHooks.hooks.afterFileEdit, [otherHook]);
-    const stopLine = cursorHooks.hooks.stop[1].command;
-    assert.match(stopLine, / --client cursor --event stop /);
-    // Cursor runs the line through PowerShell: it needs no quoting there, and ends well.
-    assert.ok(!/[\\"']/.test(stopLine), `no backslash and no quote in: ${stopLine}`);
-    assert.equal((await promisify(execFile)('powershell.exe', ['-NoProfile', '-Command', stopLine])).stdout.trim(), '{}');
-    assert.equal(cursorHooks.hooks.postToolUse[0].timeout, 5);
-
     // Again: nothing changes. Removing: only what is ours goes.
-    assert.match(await install('grok-build', 'cursor'), /grok-build: .* unchanged[\s\S]*cursor: .* unchanged/);
-    await install('--remove', 'grok-build', 'cursor');
+    assert.match(await install('grok-build'), /grok-build: .* unchanged/);
+    await install('--remove', 'grok-build');
     assert.equal(readFileSync(join(grokFolder, 'config.toml'), 'utf8').trimEnd(), grokBefore.trimEnd());
     assert.ok(!existsSync(join(grokFolder, 'hooks', 'acm.json')));
-    assert.deepEqual(JSON.parse(readFileSync(join(cursorFolder, 'mcp.json'), 'utf8')).mcpServers, { other: otherServer });
-    assert.deepEqual(JSON.parse(readFileSync(join(cursorFolder, 'hooks.json'), 'utf8')).hooks, { stop: [otherHook], afterFileEdit: [otherHook] });
+    // Cursor is no client of this service: it is neither set up nor asked for.
+    await assert.rejects(install('cursor'), (failure) => failure.code !== 0);
   });
 
   it("installs each client's hooks next to the hooks that are already there", async () => {
@@ -274,7 +267,12 @@ describe('client installer', { concurrency: false }, () => {
     // Claude: the program and its arguments separately, so no shell reads the line.
     const claude = JSON.parse(readFileSync(claudeFile, 'utf8'));
     assert.equal(claude.idleCompaction, true);
-    assert.deepEqual(claude.hooks.PreToolUse, [{ matcher: 'Bash', hooks: other.hooks }]);
+    assert.deepEqual(claude.hooks.PreToolUse[0], { matcher: 'Bash', hooks: other.hooks });
+    assert.equal(claude.hooks.PreToolUse.length, 2);
+    for (const name of ['Bash', 'PowerShell', 'Write', 'Edit', 'Agent', 'mcp__desktop-commander__write_file']) assert.ok(new RegExp(claude.hooks.PreToolUse[1].matcher).test(name), name);
+    for (const name of ['Read', 'Grep', 'TaskStop', 'mcp__acm__check_in']) assert.ok(!new RegExp(claude.hooks.PreToolUse[1].matcher).test(name), name);
+    const guardHook = claude.hooks.PreToolUse[1].hooks[0];
+    assert.deepEqual([guardHook.args[4], guardHook.timeout], ['guard', 10]);
     assert.deepEqual(claude.hooks.Stop[0], other);
     assert.deepEqual(Object.keys(claude.hooks).sort(), ['PreToolUse', 'SessionStart', 'Stop', 'UserPromptSubmit']);
     const prompt = claude.hooks.UserPromptSubmit[0].hooks[0];
@@ -297,11 +295,15 @@ describe('client installer', { concurrency: false }, () => {
     // After every tool call: what is urgent reaches a turn that is under way. It has to be quick.
     assert.match(codex.hooks.PostToolUse[0].hooks[0].command, / --client codex --event tool /);
     assert.equal(codex.hooks.PostToolUse[0].hooks[0].timeout, 5);
+    for (const name of ['Bash', 'apply_patch', 'collaborationspawn_agent']) assert.ok(new RegExp(codex.hooks.PreToolUse[0].matcher).test(name), name);
+    assert.match(codex.hooks.PreToolUse[0].hooks[0].command, / --client codex --event guard /);
+    assert.match(codex.hooks.SubagentStart[0].hooks[0].command, / --client codex --event spawned /);
     const agy = JSON.parse(readFileSync(agyHooks, 'utf8'));
     assert.ok(!readFileSync(agyHooks, 'utf8').startsWith('\uFEFF'), 'written without a byte order mark');
     assert.deepEqual(Object.keys(agy), ['my-linter-hook', 'acm']);
     assert.equal(agy.acm.enabled, true);
-    assert.deepEqual(Object.keys(agy.acm), ['enabled', 'SessionStart', 'PreInvocation', 'Stop']);
+    assert.deepEqual(Object.keys(agy.acm), ['enabled', 'SessionStart', 'PreInvocation', 'Stop', 'PreToolUse']);
+    assert.match(agy.acm.PreToolUse[0].hooks[0].command, / --client antigravity --event guard /);
     assert.match(agy.acm.PreInvocation[0].command, / --client antigravity --event prompt /);
 
     // The installed lines really run: through cmd, PowerShell and directly, each ends with exit code 0.

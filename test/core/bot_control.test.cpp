@@ -2,6 +2,7 @@
 // operate the bots another session hosts, the closed action list, the hold on
 // removal wording, rate limiting and host selection.
 #include "core/bot_control.hpp"
+#include "core/removal_screen.hpp"
 #include "core/settings.hpp"
 #include "core/wake.hpp"
 #include "test_support.hpp"
@@ -130,6 +131,30 @@ TEST_CASE("the action list is closed and removing a bot is not on it", "[bot][ac
         REQUIRE(f.bots.request(f.claude, complete).at("status") == "queued");
     }
     REQUIRE(f.stored() == 4);
+}
+
+TEST_CASE("only a bot that is to be removed counts, not any removal in a text that names a bot", "[bot][hold]") {
+    const auto asks = [](std::string_view text) { return acm::removal::asks_for_it(text); };
+    for (const std::string_view text : {
+             "delete the helper bot when done", "Please remove researcher-bot and tell me", "get rid of all agents",
+             "deleteAgent researcher", "delete/remove the old bot", "delete research_bot", "Remove the old one, including the helper bot",
+             "The helper bot is broken, delete it", "Stop the bot named x. Then remove it.", "The helper bot should be deleted",
+             "Delete the following:\n- the csv\n- the helper bot", "remove yourself when you are done",
+             "把 reviewer 这个子 bot 删除掉", "删除这个机器人", "请将 helper 机器人移除", "这个机器人没用了，删掉吧",
+             "helper 机器人可以删掉了", "请注销你自己", "清空所有代理", "删除：\n1. 旧表\n2. helper 机器人", "把机器人 A 停掉，再删除它"}) {
+        INFO(text);
+        CHECK(asks(text));
+    }
+    for (const std::string_view text : {
+             "[lead → Grok Bot] 核对 B2_REMOVE_FOLDERS.csv（309 条），现在不清任何东西。",
+             "[lead → Grok Bot] 第 2 阶段：删除清单里的 309 个文件夹，完成后由你回报。",
+             "Grok Bot 删除清单里的重复文件", "Grok Bot, please remove the duplicate files", "请 Grok Bot 将清单里的文件删除",
+             "How many sub-bots do you have? Do not create, change or delete anything.",
+             "remove both files at the bottom", "Ask the bot to check D:\\delete\\list.csv and a/remove/b", "remove duplicate rows from the csv",
+             "The bot has finished. Remove items 3 and 4 from the list."}) {
+        INFO(text);
+        CHECK_FALSE(asks(text));
+    }
 }
 
 TEST_CASE("wording that asks for a bot to be removed waits for the operator", "[bot][hold]") {
@@ -515,7 +540,11 @@ TEST_CASE("the withdrawal migration keeps existing bot request rows", "[bot][mig
             "status, idempotency_key, created_at) VALUES (?, 'prj_default', ?, ?, 'ask', 'legacy text', 'queued', "
             "'legacy-key', '2026-12-19T00:00:00.000Z')",
             request_id, requester.session_id, host.session_id);
-        before_withdrawal_migration = database.schema_version() - 1;
+        // 040 is the withdrawal migration; what 041 made is taken away, so that both run again.
+        for (const char* table : {"place_vouches", "place_log", "places"}) {
+            database.execute(std::string{"DROP TABLE "} + table);
+        }
+        before_withdrawal_migration = 39;
         database.execute("PRAGMA user_version = " + std::to_string(before_withdrawal_migration));
     }
     acm::Database reopened{store.path()};

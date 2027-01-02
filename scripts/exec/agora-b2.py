@@ -70,6 +70,20 @@ def sha1_of(path):
     return made.hexdigest()
 
 
+def sums_of(path, part):
+    """The check value of a file and of each of its parts, from one reading."""
+    whole, parts, one, left = hashlib.sha1(), [], hashlib.sha1(), part
+    with open(path, 'rb') as file:
+        for block in iter(lambda: file.read(min(1 << 20, left)), b''):
+            whole.update(block)
+            one.update(block)
+            left -= len(block)
+            if left == 0:
+                parts.append(one.hexdigest())
+                one, left = hashlib.sha1(), part
+    return whole.hexdigest(), parts + ([one.hexdigest()] if left < part else [])
+
+
 def ask(method, url, headers, data=None, timeout=300):
     try:
         return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=timeout)
@@ -194,10 +208,10 @@ class B2:
         attempt('upload %s' % name, once)
 
     def put_large(self, path, name, size, mtime, part):
-        sha = sha1_of(path)
+        was = os.stat(path)
+        sha, parts = sums_of(path, part)
         made = self.api('b2_start_large_file', {'bucketId': self.bucket_id, 'fileName': name, 'contentType': 'b2/x-auto', 'fileInfo': {'src_last_modified_millis': str(mtime), 'large_file_sha1': sha}})['fileId']
         count = (size + part - 1) // part
-        sums = [None] * count
 
         def one(index):
             def once():
@@ -205,17 +219,23 @@ class B2:
                     file.seek(index * part)
                     data = file.read(part)
                 mine = hashlib.sha1(data).hexdigest()
+                # B2 checks each part, and nobody the whole: written to meanwhile, it would lie there under the check value of what it was.
+                if len(parts) != count or mine != parts[index]:
+                    raise Fatal('upload %s: the file was changed while it went up' % name)
                 url = self.api('b2_get_upload_part_url', {'fileId': made})
                 try:
                     judge(ask('POST', url['uploadUrl'], {'Authorization': url['authorizationToken'], 'X-Bz-Part-Number': str(index + 1), 'Content-Length': str(len(data)), 'X-Bz-Content-Sha1': mine}, data, timeout=900))
                 except Expired as old:
                     raise Again(str(old), 0.1)
-                sums[index] = mine
             attempt('upload %s, part %d of %d' % (name, index + 1, count), once)
         try:
             with ThreadPoolExecutor(4) as pool:
                 list(pool.map(one, range(count)))
-            self.api('b2_finish_large_file', {'fileId': made, 'partSha1Array': sums})
+            # What went up is whole and the same all through; it is not what lies here any more.
+            now = os.stat(path)
+            if (now.st_size, now.st_mtime_ns) != (was.st_size, was.st_mtime_ns):
+                raise Fatal('upload %s: the file was changed while it went up' % name)
+            self.api('b2_finish_large_file', {'fileId': made, 'partSha1Array': parts})
         except Exception:
             try:  # what was begun is not left to be paid for
                 self.api('b2_cancel_large_file', {'fileId': made})

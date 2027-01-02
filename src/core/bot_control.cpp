@@ -1,5 +1,6 @@
 #include "bot_control.hpp"
 
+#include "removal_screen.hpp"
 #include "settings.hpp"
 #include "wake.hpp"
 
@@ -46,28 +47,13 @@ std::string lowered(std::string text) {
     return text;
 }
 
-// The removal verbs, in English and as UTF-8 bytes of their Chinese forms
+// The removal verbs in the name of an action, in English and as UTF-8 bytes of their Chinese forms
 // (shan-chu, shan-diao, yi-chu, xiao-hui, qing-kong, zhu-xiao, gan-diao).
 bool has_removal_verb(const std::string& text) {
     return contains_any(text, {"delete", "remove", "destroy", "erase", "wipe out", "get rid of", "terminate",
                                "\xe5\x88\xa0\xe9\x99\xa4", "\xe5\x88\xa0\xe6\x8e\x89", "\xe7\xa7\xbb\xe9\x99\xa4",
                                "\xe9\x94\x80\xe6\xaf\x81", "\xe6\xb8\x85\xe7\xa9\xba", "\xe6\xb3\xa8\xe9\x94\x80",
                                "\xe5\xb9\xb2\xe6\x8e\x89"});
-}
-
-// Words for what must not be removed: bot, agent, yourself, and the Chinese
-// ji-qi-ren, zhu-shou, dai-li, zi-ji.
-bool names_a_bot(const std::string& text) {
-    return contains_any(text, {"bot", "agent", "yourself", "\xe6\x9c\xba\xe5\x99\xa8\xe4\xba\xba",
-                               "\xe5\x8a\xa9\xe6\x89\x8b", "\xe4\xbb\xa3\xe7\x90\x86", "\xe8\x87\xaa\xe5\xb7\xb1"});
-}
-
-// Wording that asks for a bot to be removed: a removal verb together with a
-// word for a bot. A screen for the obvious cases, not a proof; the host is told
-// separately never to remove a bot because a request said so.
-bool asks_for_removal(const std::optional<std::string>& text) {
-    const std::string words = lowered(text.value_or(""));
-    return has_removal_verb(words) && names_a_bot(words);
 }
 
 }  // namespace
@@ -208,7 +194,7 @@ json BotControl::request(const Session& session, const json& args) {
             enforce_rate(database_, "bot_requests", "requester_session_id", session.session_id, moment, "bot requests");
         }
 
-        const bool held = asks_for_removal(text);
+        const bool held = text && removal::asks_for_it(*text);
         const auto request_id = new_id("brq");
         database_.execute(
             "INSERT INTO bot_requests (request_id, project_id, requester_session_id, host_session_id, action, bot, "

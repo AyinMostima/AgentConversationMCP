@@ -250,3 +250,50 @@ TEST_CASE("zero quota without a reset time offers no dispatch room", "[control_s
     REQUIRE(room(0) == 0);
     REQUIRE(room(80).is_null());
 }
+
+TEST_CASE("the overview holds the beginning of what is over, and one request has all of it", "[control_service][bootstrap]") {
+    Fixture f;
+    acm::Database database(f.dir / "acm.db");
+    const std::string text(3000, 'x');
+    const std::string chinese = text.substr(0, 399) + "\xE4\xB8\xAD" + text;
+    for (const auto& [id, status, finished] : {std::tuple{"brq_open", "queued", false}, std::tuple{"brq_over", "done", true}}) {
+        database.execute(
+            "INSERT INTO bot_requests (request_id, project_id, requester_session_id, host_session_id, action, text, status, idempotency_key, created_at, finished_at, result) "
+            "SELECT ?1, project_id, session_id, session_id, 'ask', ?2, ?3, ?1, ?4, CASE WHEN ?5 = 1 THEN ?4 END, CASE WHEN ?5 = 1 THEN ?2 END FROM agent_sessions WHERE agent_id = 'agt_test'",
+            id, chinese, status, acm::to_rfc3339(f.time.clock()()), static_cast<std::int64_t>(finished ? 1 : 0));
+    }
+    const json view = f.service.admin("bootstrap", "", {});
+    REQUIRE_NOTHROW(view.dump());
+    for (const json& request : view.at("bot_requests")) {
+        const bool over = request.at("request_id") == "brq_over";
+        REQUIRE(request.contains("cut") == over);
+        REQUIRE((request.at("text") == chinese) == !over);
+        if (over) {
+            REQUIRE(request.at("result").get<std::string>().size() < 420);
+        }
+    }
+    REQUIRE(f.service.admin("bot_request", "brq_over", {}).at("result") == chinese);
+}
+
+TEST_CASE("the indexes are there without a schema version of their own, and are used", "[control_service][database]") {
+    Fixture f;
+    acm::Database database(f.dir / "acm.db");
+    for (const char* name : {"messages_by_time", "messages_without_model", "windows_by_client_session", "windows_told"}) {
+        database.execute((std::string("DROP INDEX ") + name).c_str());
+    }
+    const int version = database.schema_version();
+    acm::Database again(f.dir / "acm.db");
+    REQUIRE(again.schema_version() == version);
+    const auto plan = [&](const char* sql) {
+        std::string text;
+        acm::Statement rows = again.query((std::string("EXPLAIN QUERY PLAN ") + sql).c_str());
+        while (rows.step()) {
+            text += rows.text(3) + "\n";
+        }
+        return text;
+    };
+    REQUIRE(plan("SELECT COUNT(*), MAX(created_at) FROM messages WHERE conversation_id = 'c'").contains("messages_by_time"));
+    REQUIRE(plan("SELECT 1 FROM messages WHERE author_window_id = 'w' AND author_model IS NULL").contains("messages_without_model"));
+    REQUIRE(plan("SELECT SUM(runs) FROM windows WHERE session_id = 's'").contains("COVERING INDEX windows_told"));
+    REQUIRE(plan("SELECT window_id FROM windows WHERE client_session = 'x' ORDER BY seen_at DESC LIMIT 1").contains("windows_by_client_session"));
+}

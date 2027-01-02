@@ -404,6 +404,10 @@ test('what is on B2 goes to Drive as well through the server, with a key that ma
     const item = await until(async () => ok(await drive({ action: 'status' })).held.items.find((one) => one.id === waiting.copy && one.state === 'waiting'), 'held', 240);
     assert.deepEqual([item.held_at, item.for_drive], ['b2:labdata/proj_a/late', 'MyDrive/proj_a/late'], JSON.stringify(item));
     assert.deepEqual(hpc.whereHeld('proj_a/late').map((one) => one.id), [waiting.copy]);
+    // Before something goes: by where it lies. A folder that only has the same name somewhere waits for nothing.
+    const at = hpc.whereHeld('proj_a/late')[0].for_drive.replace(/^MyDrive\//, '');
+    for (const path of [at, at.split('/').slice(0, -1).join('/'), `${at}/inner`]) assert.deepEqual(hpc.waitsIn(path).map((one) => one.id), [waiting.copy], path);
+    for (const path of [at.split('/').at(-1), `${at}x`, 'late']) assert.deepEqual(hpc.waitsIn(path), [], path);
     assert.ok(!existsSync(join(driveDir, 'proj_a', 'late', 'l.csv')));
     // Drive is known to refuse uploads: one asked for meanwhile is not begun, it waits with the first.
     wsl(`mkdir -p ${root}/b2store/labdata/proj_a/more && echo more > ${root}/b2store/labdata/proj_a/more/m.csv`);
@@ -493,6 +497,7 @@ test('between the supercomputer and the bucket, asked for by name: what was kept
     assert.deepEqual([bucket.asked[before].prefix, bucket.asked[before].readOnly, bucket.asked[before].name, bucket.lent.length], ['inputs/set-a', true, 'B2STORE', 0]);
     const brought = ok(await drive({ action: 'status' })).held.items.find((entry) => entry.id === down.id);
     assert.deepEqual([brought?.kind, brought?.state, brought?.source], ['from_b2', 'held', 'b2:labdata/inputs/set-a'], JSON.stringify(brought));
+    assert.deepEqual(hpc.waitsIn('inputs/set-a'), [], 'what was fetched from there waits for no way to Drive');
     // A file that is there with other content is never changed: the copy says so and ends, and the file is as it was.
     wsl(`echo mine > '${down.there}/in.csv'`);
     const again = await copied(ok(await drive({ action: 'copy', direction: 'from_b2', path: 'data/set-a', b2: 'inputs/set-a', yes: true })));

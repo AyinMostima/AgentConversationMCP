@@ -117,6 +117,9 @@ describe('faces and names in the console', { concurrency: false }, () => {
     await assert.rejects(service.admin('PUT', '/api/v1/settings', { operator_name: 'x'.repeat(41) }), { code: 'INVALID_ARGUMENT' });
     // The shared rules can be taken away the same way.
     assert.equal((await service.admin('PUT', '/api/v1/settings', { shared_rules: 'One rule.' })).shared_rules, 'One rule.');
+    // Seven short sections in Chinese fit; what every session has to read stays bounded.
+    assert.equal((await service.admin('PUT', '/api/v1/settings', { shared_rules: '规'.repeat(2400) })).shared_rules.length, 2400);
+    await assert.rejects(service.admin('PUT', '/api/v1/settings', { shared_rules: '规'.repeat(2401) }), /7200 bytes/);
     assert.equal((await service.admin('PUT', '/api/v1/settings', { shared_rules: '' })).shared_rules, '');
   });
 });

@@ -49,9 +49,6 @@ ClientPreset preset_for(const std::string& client) {
     if (client == "grok-build") {
         return {"agt_grok_build", "xai-build", "grok-build", "Grok Build"};
     }
-    if (client == "cursor") {
-        return {"agt_cursor", "cursor", "cursor", "Cursor"};
-    }
     return {"agt_" + client, "other", client, client};
 }
 

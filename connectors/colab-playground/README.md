@@ -30,7 +30,7 @@ Mutating operations require `yes: true`; omitting it returns a dry-run preview w
 ## Setup
 
 ```powershell
-node connectors\colab-playground\install.mjs            # Claude, Codex, Antigravity, Grok Build, Cursor
+node connectors\colab-playground\install.mjs            # Claude, Codex, Antigravity, Grok Build
 node connectors\colab-playground\install.mjs codex      # Single client
 node connectors\colab-playground\install.mjs --remove   # Remove entry
 ```

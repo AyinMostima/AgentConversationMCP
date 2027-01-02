@@ -51,6 +51,17 @@ struct Draft {
     std::vector<std::string> answers;
 };
 
+// Who a message is from, as readers are told, for a query with the messages as m: "agent",
+// "operator" or "service". The gateway's own notices (a job ended, a runtime was got, a warning)
+// come in through the operator's door and are delivered as the operator's own words are, but the operator did not write them.
+// They are told by the keys the gateway gives them; the console's keys are random.
+inline constexpr std::string_view kSenderKindSql =
+    "CASE WHEN m.sender_kind = 'operator' AND substr(m.body, 1, 1) = '[' AND (m.idempotency_key GLOB 'compute-*' "
+    "OR m.idempotency_key GLOB 'hpc-*' OR m.idempotency_key GLOB 'thunder-*' OR m.idempotency_key GLOB 'colab-*' "
+    "OR m.idempotency_key GLOB 'alert-*') THEN 'service' ELSE m.sender_kind END";
+// How such a notice is named to a session.
+inline constexpr std::string_view kServiceName = "AGORA (automatic notice)";
+
 class Messages {
 public:
     Messages(Database& database, EventLog& events, Conversations& conversations, Clock clock)
@@ -155,7 +166,8 @@ public:
     json send_as_operator(const json& args, std::vector<Window> to_windows = {});
 
     // Operator: what one sender wrote, newest first, across conversations. `sender`
-    // is an agent id, or "operator" for what was written at the console.
+    // is an agent id, "operator" for what was written at the console, or "service" for the
+    // notices this service writes by itself.
     // {limit?, before?} -> {messages (each with its conversation), has_more, next_before, total}.
     json by_sender(std::string_view sender, const json& args);
 

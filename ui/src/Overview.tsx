@@ -364,7 +364,7 @@ export function OverviewView() {
                   />
                 </header>
                 {who === 'sessions' ? (
-                  <Ranked rows={stats.senders.map((entry, index) => ({ key: `${entry.label ?? 'operator'}-${index}`, label: entry.label === null ? t.overview.operator : entry.name, detail: entry.label ?? undefined, value: entry.messages }))} />
+                  <Ranked rows={stats.senders.map((entry, index) => ({ key: `${entry.label ?? entry.name}-${index}`, label: entry.label !== null ? entry.name : entry.name === 'service' ? t.common.service : t.overview.operator, detail: entry.label ?? undefined, value: entry.messages }))} />
                 ) : (
                   <Ranked rows={stats.windows.map((entry) => ({ key: entry.name, label: entry.name, detail: entry.app, value: entry.messages }))} />
                 )}

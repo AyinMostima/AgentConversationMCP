@@ -12,7 +12,7 @@ export const HOST = '127.0.0.1';
  * Returns callCore(token, tool, args): POSTs one agent command to the control
  * service and resolves to {status, ok, result} or {status, ok: false, error}.
  */
-export function createCoreClient(coreUrl, { gateway } = {}) {
+export function createCoreClient(coreUrl, { gateway, more } = {}) {
   // Tools that work on this computer rather than in the store (TOOLS[].gateway) are carried
   // out by the gateway process: `gateway` is its address, or, in that process itself, the
   // function that carries one out. Who may is still the control service's to say.
@@ -49,7 +49,9 @@ export function createCoreClient(coreUrl, { gateway } = {}) {
         error: { code: 'CORE_UNAVAILABLE', message: `the conversation service is not reachable at ${coreUrl}; start it with "npm start" (${error.message})`, details: { cause: error.cause?.code } },
       };
     }
-    return { status: response.status, ...(await response.json()) };
+    const answer = { status: response.status, ...(await response.json()) };
+    // `more`: what this process knows besides, added to an answer.
+    return more !== undefined && answer.ok ? { ...answer, result: more(tool, answer.result) } : answer;
   };
 }
 

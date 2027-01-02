@@ -940,6 +940,7 @@ test('important results are kept in both: from the bucket to Drive, and when Dri
     assert.equal(readFileSync(join(machine, 'b2store', 'labdata', 'WORK_DRIVE', '40_RUNS', 'sync-1', 'r.txt'), 'utf8'), 'r\n');
     assert.ok(!existsSync(join(drive, 'WORK_DRIVE', '40_RUNS', 'sync-1')), 'not important: not on Drive');
     assert.match((await call('thunder:box', 'exec', { command: 'true', results: 'MyDrive/MyDrive/x', yes: true })).error.message, /a folder called MyDrive in MyDrive is not taken/);
+    assert.match((await call('thunder:box', 'exec', { command: 'true', results: 'MyDrive/content/drive/MyDrive/x', yes: true })).error.message, /names MyDrive twice/);
   } finally {
     bucket.on = false;
     relay.on = false;
@@ -947,6 +948,51 @@ test('important results are kept in both: from the bucket to Drive, and when Dri
   }
 });
 
+test('a run that said at its start that its folder goes, loses it when it ended well and its results are confirmed', { skip }, async () => {
+  const ended = [];
+  const dropped = [];
+  exec.registerWith({
+    lifeOf: (args) => ({ keep: args.keep ?? 'trial', said: args.keep !== undefined, ...(args.clean_when_done ? { clean: true } : {}) }),
+    started: async (entry) => { ended.push(['started', entry.run_id]); },
+    ended: async (entry, { drop }) => { const gone = entry.life.clean ? await drop({ by: 'claude-test' }) : undefined; dropped.push(gone); return gone?.removed ? 'Its work folder was removed.' : gone === undefined ? '' : `It stays: ${gone.why}.`; },
+    againstSending: (files) => (files.some((file) => file.rel === 'id_rsa') ? 'keys are not sent' : undefined),
+  });
+  try {
+    bucket.on = true;
+    const over = (id) => until('thunder:box', id);
+    const shown = await call('thunder:box', 'job', { command: 'true', results: 'WORK/runs/gone', clean_when_done: true });
+    assert.match(shown.result.preview.when_done, /removed when it ends with exit 0 and its results are confirmed/);
+    const run = (await call('thunder:box', 'job', { command: 'mkdir -p "$RESULTS_DIR"; echo ok > "$RESULTS_DIR/a.txt"; echo half > "$RUN_DIR/half.nc"', results: 'WORK/runs/gone', clean_when_done: true, yes: true })).result;
+    assert.ok(existsSync(local(run.run_dir)));
+    assert.equal((await over(run.run_id)).state, 'done');
+    for (let at = 0; at < 40 && dropped.length === 0; at += 1) await new Promise((done) => setTimeout(done, 250));
+    assert.equal(dropped[0].removed, true, JSON.stringify(dropped));
+    assert.equal(existsSync(local(run.run_dir)), false);
+    assert.ok(existsSync(join(machine, 'b2store', 'labdata', 'WORK', 'runs', 'gone', 'a.txt')));
+    assert.match(told.filter((one) => one.body.includes(run.run_id)).at(-1).body, /Its work folder was removed/);
+    // What could not be confirmed stays whatever was said; so does a folder something is mounted in or writes to.
+    const kept = (await call('thunder:box', 'job', { command: 'echo alone > "$RUN_DIR/only.txt"', results: 'WORK/runs/none', clean_when_done: true, yes: true })).result;
+    await over(kept.run_id);
+    for (let at = 0; at < 40 && dropped.length < 2; at += 1) await new Promise((done) => setTimeout(done, 250));
+    assert.equal(dropped[1].removed, false);
+    assert.ok(existsSync(join(local(kept.run_dir), 'only.txt')));
+    assert.deepEqual(await exec.dropRun('../../etc', { by: 'x' }).then((one) => one.removed), false);
+    // Asked for a folder in it: the run's own folder does not go for that.
+    assert.match((await exec.dropRun(kept.run_id, { by: 'x', key: `${kept.target}:${kept.run_dir}/results` })).why, /not the folder of that run/);
+    assert.ok(existsSync(join(local(kept.run_dir), 'only.txt')));
+    const key = join(base, 'send', 'id_rsa');
+    mkdirSync(dirname(key), { recursive: true });
+    writeFileSync(key, 'x');
+    assert.equal((await call('thunder:box', 'upload', { from: dirname(key), yes: true })).error.code, 'HOLDS_SECRETS');
+    // Of a list each job is looked at by itself.
+    exec.registerWith({ lifeOf: () => undefined, before: async (tool, { target, op, args }) => (args.results.startsWith('NEW') ? { code: 'CLOUD_ROOT', message: `${tool} ${target} ${op}` } : undefined) });
+    const many = (await call('thunder:box', 'job', { command: 'true', jobs: [{ name: 'good', results: 'WORK/runs/good' }, { name: 'bad', results: 'NEW/bad' }] })).result.preview;
+    assert.deepEqual([many.refused, many.jobs[0].name, many.jobs[1].error], [1, 'good', { code: 'CLOUD_ROOT', message: 'compute_exec thunder:box job' }]);
+  } finally {
+    exec.registerWith(undefined);
+    bucket.on = false;
+  }
+});
 test('results that did not reach the bucket are said so, and nothing is removed', { skip }, async () => {
   bucket.on = true;
   cleanOver = 0;

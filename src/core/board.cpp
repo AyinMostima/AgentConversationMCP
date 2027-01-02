@@ -265,7 +265,7 @@ json Board::task_row(std::string_view task_id) {
     if (!row.is_null(6)) {
         assignee = {{"session_id", row.text(6)}, {"label", row.text(13)}, {"display_name", row.text(14)}};
     }
-    return {{"task_id", row.text(0)},
+    json task = {{"task_id", row.text(0)},
             {"conversation_id", row.text(1)},
             {"number", row.integer(2)},
             {"title", row.text(3)},
@@ -278,6 +278,13 @@ json Board::task_row(std::string_view task_id) {
             {"version", row.integer(10)},
             {"created_at", row.text(11)},
             {"updated_at", row.text(12)}};
+    // The folder registered for it (place open with this task id), while there is one.
+    Statement place = database_.query(
+        "SELECT place_id, location FROM places WHERE task = ? AND state <> 'removed' ORDER BY created_at LIMIT 1", task_id);
+    if (place.step()) {
+        task["place"] = {{"place_id", place.text(0)}, {"location", place.text(1)}};
+    }
+    return task;
 }
 
 }  // namespace acm

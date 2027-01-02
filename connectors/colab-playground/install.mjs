@@ -6,9 +6,8 @@
 //   codex        %USERPROFILE%\.codex\config.toml
 //   antigravity  %USERPROFILE%\.gemini\config\mcp_config.json
 //   grok-build   %USERPROFILE%\.grok\config.toml
-//   cursor       %USERPROFILE%\.cursor\mcp.json
 //
-//   node connectors/colab-playground/install.mjs [clients...]            default: all five
+//   node connectors/colab-playground/install.mjs [clients...]            default: all four
 //   node connectors/colab-playground/install.mjs --remove [clients...]
 //
 // Options: --home DIR (default: the user's home directory)
@@ -33,7 +32,7 @@ if (homeAt !== -1 && customHome === undefined) {
 }
 const home = resolve(customHome ?? homedir());
 const remove = argv.includes('--remove');
-const CLIENTS = ['claude', 'codex', 'antigravity', 'grok-build', 'cursor'];
+const CLIENTS = ['claude', 'codex', 'antigravity', 'grok-build'];
 const named = argv.filter((value) => value !== '--remove');
 const unknown = named.filter((value) => !CLIENTS.includes(value));
 if (unknown.length > 0) {
@@ -89,7 +88,7 @@ function tomlEntry(folder, application) {
   return `${file} ${save(file, `${lines.join(eol)}${eol}`)}`;
 }
 
-/** A JSON settings file with the servers under mcpServers (Antigravity, Cursor). */
+/** A JSON settings file with the servers under mcpServers (Antigravity). */
 function jsonEntry(folder, name, application) {
   if (!existsSync(folder)) {
     return `skipped, ${folder} does not exist (${application} has not been run on this account)`;
@@ -128,7 +127,6 @@ const steps = {
   codex: () => tomlEntry(join(home, '.codex'), 'Codex'),
   antigravity: () => jsonEntry(join(home, '.gemini', 'config'), 'mcp_config.json', 'Antigravity'),
   'grok-build': () => tomlEntry(process.env.GROK_HOME && process.env.GROK_HOME !== '' && customHome === undefined ? process.env.GROK_HOME : join(home, '.grok'), 'Grok Build'),
-  cursor: () => jsonEntry(join(home, '.cursor'), 'mcp.json', 'Cursor'),
 };
 let failed = false;
 for (const client of targets) {

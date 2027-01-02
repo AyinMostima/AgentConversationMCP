@@ -223,7 +223,7 @@ json Messages::submit(const Author& author, const Draft& draft,
             for (const auto& named : draft.answers) {
                 const bool by_sequence = std::ranges::all_of(named, [](char digit) { return digit >= '0' && digit <= '9'; });
                 Statement found = database_.query(
-                    std::format("SELECT message_id, seq, COALESCE(sender_session_id, '') FROM messages m "
+                    std::format("SELECT message_id, seq, COALESCE(sender_session_id, ''), COALESCE(author_window_id, '') FROM messages m "
                                 "WHERE conversation_id = ?1 AND {} = ?2 AND (directed = 0 OR sender_session_id = ?3 "
                                 "OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.message_id = m.message_id "
                                 "AND r.session_id = ?3))", by_sequence ? "seq" : "message_id"),
@@ -235,7 +235,9 @@ json Messages::submit(const Author& author, const Draft& draft,
                                      named),
                          {{"answers", named}, {"conversation_id", draft.conversation_id}});
                 }
-                if (found.text(2) == sender_id) {
+                // Another window of the same application is somebody else: what it asked can be answered.
+                const bool of_sibling = !found.text(3).empty() && draft.author_window_id && found.text(3) != *draft.author_window_id;
+                if (found.text(2) == sender_id && !of_sibling) {
                     fail("INVALID_ARGUMENT", std::format("answers names {}, which you wrote yourself", named),
                          {{"answers", named}});
                 }
@@ -477,13 +479,15 @@ json Messages::submit(const Author& author, const Draft& draft,
 json Messages::by_sender(std::string_view sender, const json& args) {
     const auto limit = optional_integer(args, "limit", 40, 1, 200);
     const auto before = optional_integer(args, "before", INT64_MAX, 1, INT64_MAX);
-    // "operator": what was written at the console. Otherwise an agent: all its sessions and windows.
-    const bool console = sender == "operator";
+    // "operator": what was written at the console; "service": this service's own notices.
+    // Otherwise an agent: all its sessions and windows.
+    const bool console = sender == "operator" || sender == "service";
     std::vector<std::pair<std::string, std::int64_t>> found;
     Statement rows = console
-        ? database_.query("SELECT m.message_id, m.rowid FROM messages m WHERE m.sender_kind = 'operator' AND m.rowid < ? "
-                          "ORDER BY m.rowid DESC LIMIT ?",
-                          before, limit + 1)
+        ? database_.query(std::format("SELECT m.message_id, m.rowid FROM messages m WHERE m.sender_kind = 'operator' AND {} = ? "
+                                      "AND m.rowid < ? ORDER BY m.rowid DESC LIMIT ?",
+                                      kSenderKindSql),
+                          sender, before, limit + 1)
         : database_.query("SELECT m.message_id, m.rowid FROM messages m JOIN agent_sessions s ON s.session_id = "
                           "m.sender_session_id WHERE s.agent_id = ? AND m.rowid < ? ORDER BY m.rowid DESC LIMIT ?",
                           sender, before, limit + 1);
@@ -506,7 +510,7 @@ json Messages::by_sender(std::string_view sender, const json& args) {
         messages.push_back(std::move(view));
     }
     Statement total = console
-        ? database_.query("SELECT COUNT(*) FROM messages WHERE sender_kind = 'operator'")
+        ? database_.query(std::format("SELECT COUNT(*) FROM messages m WHERE m.sender_kind = 'operator' AND {} = ?", kSenderKindSql), sender)
         : database_.query("SELECT COUNT(*) FROM messages m JOIN agent_sessions s ON s.session_id = m.sender_session_id "
                           "WHERE s.agent_id = ?", sender);
     total.step();
@@ -789,8 +793,8 @@ json Messages::acknowledge(const Session& session, const json& args, const Windo
         }
         if (window != nullptr) {
             // A message sent to a sibling window has no session receipt because its author is
-            // already that session, and that session cannot answer it with a message either. The
-            // acknowledgement is kept as its answer, so it stops being listed as waiting.
+            // already that session. The acknowledgement is kept as its answer, so it stops being
+            // listed as waiting.
             Statement sibling = database_.query(
                 "SELECT m.conversation_id FROM messages m JOIN message_windows t ON t.message_id = m.message_id "
                 "WHERE m.message_id = ? AND t.window_id = ? AND m.sender_session_id = ? "
@@ -893,10 +897,10 @@ json Messages::forward(const Session& session, const json& args) {
     const auto target = optional_string(args, "to_conversation_id", 96);
 
     Statement source = database_.query(
-        "SELECT m.conversation_id, m.body, m.directed, m.sender_session_id, m.created_at, m.sender_kind, s.label, "
+        std::format("SELECT m.conversation_id, m.body, m.directed, m.sender_session_id, m.created_at, {}, s.label, "
         "a.display_name, c.task_code FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
         "LEFT JOIN agent_sessions s ON s.session_id = m.sender_session_id "
-        "LEFT JOIN agents a ON a.agent_id = s.agent_id WHERE m.message_id = ?",
+        "LEFT JOIN agents a ON a.agent_id = s.agent_id WHERE m.message_id = ?", kSenderKindSql),
         message_id);
     // A message the caller may not read is indistinguishable from one that does not exist.
     const auto hidden = [&] {
@@ -1052,12 +1056,12 @@ json Messages::owed_by(std::string_view session_id, const std::vector<std::strin
     // Oldest first.
     for (auto id = ids.rbegin(); id != ids.rend(); ++id) {
         Statement row = database_.query(
-            "SELECT m.conversation_id, m.seq, m.created_at, m.body, m.sender_kind, s.label, a.display_name, aw.name, "
+            std::format("SELECT m.conversation_id, m.seq, m.created_at, m.body, {}, s.label, a.display_name, aw.name, "
             "(SELECT MAX(o.seq) FROM messages o WHERE o.conversation_id = m.conversation_id AND o.seq > m.seq "
             " AND o.sender_session_id = ?2) "
             "FROM messages m LEFT JOIN agent_sessions s ON s.session_id = m.sender_session_id "
             "LEFT JOIN agents a ON a.agent_id = s.agent_id LEFT JOIN windows aw ON aw.window_id = m.author_window_id "
-            "WHERE m.message_id = ?1",
+            "WHERE m.message_id = ?1", kSenderKindSql),
             *id, session_id);
         if (!row.step()) {
             continue;
@@ -1067,6 +1071,7 @@ json Messages::owed_by(std::string_view session_id, const std::vector<std::strin
                       {"sequence", row.integer(1)},
                       {"sent_at", row.text(2)},
                       {"from", row.text(4) == "operator" ? json("operator")
+                               : row.text(4) == "service" ? json(kServiceName)
                                : json(row.optional_text(7).value_or(row.optional_text(5).value_or(row.optional_text(6).value_or("unknown"))))},
                       {"state", row.is_null(8) ? "silent" : "holding"},
                       {"excerpt", excerpt_of(row.text(3), kOwedExcerptBytes)}};
@@ -1242,7 +1247,7 @@ json Messages::unread(const Session& session, std::string_view conversation_id, 
                                 (message.value("urgent", false) && message.at("to_windows").empty()) ||
                                 message.at("context") == json("kept");
         // Said to everybody, to a reader that takes only what is addressed to it: counted, not shown.
-        if (only_addressed && !for_reader && message.at("sender").at("kind") != json("operator")) {
+        if (only_addressed && !for_reader && message.at("sender").at("kind") == json("agent")) {
             ++to_everybody;
             continue;
         }
@@ -1281,6 +1286,13 @@ void Messages::advance_cursor(const Session& session, std::string_view conversat
         // any of them: none is shown it again. Except what was addressed to one window
         // by name: that window still gets it, so its place stops before the first such
         // message it has not read.
+        // Such a call starts where the session stands. When it came no further it read nothing,
+        // and the places of the windows, thousands after some weeks, are as they were.
+        Statement stands = database_.query("SELECT read_seq FROM conversation_members WHERE conversation_id = ? AND session_id = ?", conversation_id,
+                                           session.session_id);
+        if (stands.step() && stands.integer(0) >= sequence) {
+            return;
+        }
         database_.execute(
             "INSERT INTO window_cursors (window_id, conversation_id, read_seq) "
             "SELECT w.window_id, ?2, MIN(?3, (SELECT next_seq - 1 FROM conversations WHERE conversation_id = ?2), "
@@ -1351,13 +1363,13 @@ json Messages::receipts(std::string_view message_id) {
 
 json Messages::message_view(std::string_view message_id, const Session* viewer) {
     Statement row = database_.query(
-        "SELECT m.message_id, m.conversation_id, m.seq, m.sender_kind, m.sender_session_id, m.kind, m.body, "
+        std::format("SELECT m.message_id, m.conversation_id, m.seq, {}, m.sender_session_id, m.kind, m.body, "
         "m.payload, m.reply_to_message_id, m.directed, m.created_at, s.agent_id, s.label, a.provider, "
         "a.display_name, m.forwarded_from, m.urgent, m.author_window_id, w.name, m.context, m.author_model, m.instant "
         "FROM messages m "
         "LEFT JOIN agent_sessions s ON s.session_id = m.sender_session_id "
         "LEFT JOIN agents a ON a.agent_id = s.agent_id "
-        "LEFT JOIN windows w ON w.window_id = m.author_window_id WHERE m.message_id = ?",
+        "LEFT JOIN windows w ON w.window_id = m.author_window_id WHERE m.message_id = ?", kSenderKindSql),
         message_id);
     if (!row.step()) {
         fail("NOT_FOUND", std::format("message {} does not exist", message_id));

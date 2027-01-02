@@ -49,7 +49,7 @@
 // hook is never started from here.
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { constants, getPriority, homedir, setPriority } from 'node:os';
 import { dirname, join } from 'node:path';
 import { TOOLS } from './tools.mjs';
 import { followMove } from './codex-move.mjs';
@@ -156,52 +156,6 @@ export function dispatchRoutes(env = process.env) {
           name: 'grok (the session itself)',
           long: true,
           command: (job) => (session(job) === undefined ? undefined : { file: grok, args: ['--resume', session(job), '--output-format', 'json', '--single', job.text] }),
-        },
-      ];
-    }
-    // Cursor's command line. Its launcher is a script that starts the newest version it
-    // keeps; the same program is started here, so that the message is one plain argument.
-    const cursorHome = join(env.LOCALAPPDATA ?? '', 'cursor-agent', 'versions');
-    const cursorFolder = () => {
-      try {
-        const day = (name) => name.split('-')[0].split('.').map((part) => part.padStart(2, '0')).join('');
-        const [latest] = readdirSync(cursorHome)
-          .filter((name) => /^\d{4}\.\d{1,2}\.\d{1,2}(-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$/.test(name))
-          .sort((a, b) => day(b).localeCompare(day(a)) || b.localeCompare(a));
-        const folder = latest === undefined ? undefined : join(cursorHome, latest);
-        return folder !== undefined && existsSync(join(folder, 'node.exe')) && existsSync(join(folder, 'index.js')) ? folder : undefined;
-      } catch {
-        return undefined;
-      }
-    };
-    if (process.platform === 'win32' && cursorFolder() !== undefined) {
-      const usual = join(env.USERPROFILE ?? homedir(), '.cursor');
-      // Only a conversation the command line itself keeps (chats/<workspace>/<id>). Asked to
-      // resume one it does not know, it starts an empty one under that id and runs the turn
-      // there, so a conversation of the desktop app must never be "continued" this way.
-      const kept = (id, home) => {
-        try {
-          const chats = join(home || usual, 'chats');
-          return typeof id === 'string' && /^[0-9a-f-]{8,64}$/i.test(id) && readdirSync(chats).some((workspace) => existsSync(join(chats, workspace, id)));
-        } catch {
-          return false;
-        }
-      };
-      routes.cursor = [
-        {
-          // One turn in the conversation itself, without its terminal. No start of a session
-          // and no prompt is reported to its hooks then, so the message is all it is told.
-          name: 'cursor-agent (the conversation itself)',
-          long: true,
-          command: (job) => {
-            const folder = cursorFolder();
-            return folder !== undefined && kept(job.client_session, job.home)
-              ? // SHELL and MSYSTEM are left out: with those set (a service that was started from
-                // Git Bash) the command line runs none of its hooks, and the window would never
-                // come to rest. Verified with cursor-agent 2026.11.22.
-                { file: join(folder, 'node.exe'), args: [join(folder, 'index.js'), '--resume', job.client_session, '-p', '--output-format', 'json', '--approve-mcps', job.text], env: { CURSOR_INVOKED_AS: 'cursor-agent.cmd', NO_OPEN_BROWSER: '1', SHELL: undefined, MSYSTEM: undefined } }
-              : undefined;
-          },
         },
       ];
     }
@@ -420,6 +374,9 @@ function run({ file, args, env }, cwd, { long, graceMs, started, ended }) {
       done({ ok: false, detail: `could not start: ${error.message}`.slice(0, 300) });
       return;
     }
+    // A turn goes behind what the operator works with, and so does all it starts. Not what only hands a
+    // message over: that may start the application itself. One that is lower already stays there.
+    if (long && process.platform === 'win32' && child.pid !== undefined) try { if (getPriority(child.pid) < constants.priority.PRIORITY_BELOW_NORMAL) setPriority(child.pid, constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* over already */ }
     started?.(() => child.kill());
     let settled = false;
     const settle = (outcome) => {
@@ -456,24 +413,7 @@ function run({ file, args, env }, cwd, { long, graceMs, started, ended }) {
  * where the stand-in conversations are remembered. Returns a function that
  * stops the check.
  */
-/**
- * Whether Antigravity's command line is at work on this machine already, started
- * by whomever. A second one beside it has been seen to fail before its turn
- * began ("plan model not specified"), so a stand-in waits for it to finish.
- */
-function agyAtWork() {
-  if (process.platform !== 'win32') {
-    return false;
-  }
-  try {
-    const listed = spawnSync('tasklist', ['/FI', 'IMAGENAME eq agy.exe', '/NH', '/FO', 'CSV'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
-    return /"agy\.exe"/i.test(listed.stdout ?? '');
-  } catch {
-    return false;
-  }
-}
-
-export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 5000, graceMs = GRACE_MS, say, routes = dispatchRoutes(), commandLineAtWork = agyAtWork, checkCodexQuota = process.env.ACM_DISPATCH_BUILTIN !== 'off' }) {
+export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 5000, graceMs = GRACE_MS, say, routes = dispatchRoutes(), patience = () => 0, checkCodexQuota = process.env.ACM_DISPATCH_BUILTIN !== 'off' }) {
   let busy = false;
   let stopped = false;
   let lastProblem = '';
@@ -549,7 +489,7 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
     }
     const job = moved === undefined ? given : { ...given, client_session: moved.thread, home: moved.home, account: moved.home === '' ? null : moved.pool };
     const account = `${job.client}/${job.account ?? 'default'}`;
-    const variable = { codex: 'CODEX_HOME', claude: 'CLAUDE_CONFIG_DIR', 'grok-build': 'GROK_HOME', cursor: 'CURSOR_CONFIG_DIR' }[job.client];
+    const variable = { codex: 'CODEX_HOME', claude: 'CLAUDE_CONFIG_DIR', 'grok-build': 'GROK_HOME' }[job.client];
     if (variable && job.account && !job.home) {
       return { ok: false, postponed: true, detail: 'the account folder is not known yet' };
     }
@@ -708,11 +648,12 @@ export function startDispatcher({ coreUrl, adminToken, dataDir, intervalMs = 500
       }
       // Naming the clients also tells the console which ones can be started from here.
       // Nothing is started for Antigravity while its command line is at work, be it a stand-in of ours or not.
-      const held = new Set(standingIn.keys());
-      if (routes.antigravity?.some((route) => route.standIn) && !held.has('antigravity') && process.env.ACM_DISPATCH_BUILTIN !== 'off' && commandLineAtWork()) {
-        held.add('antigravity');
-      }
-      const { jobs } = await local('/api/v1/delivery/claim', { clients: Object.keys(routes), busy: [...running.keys()], busy_clients: [...held] });
+      // A second one beside it has been seen to fail before its turn began ("plan model not specified").
+      // The control service looks for it, and only when there is something to start.
+      const alone = routes.antigravity?.some((route) => route.standIn) && process.env.ACM_DISPATCH_BUILTIN !== 'off' ? { busy_programs: { antigravity: 'agy.exe' } } : {};
+      // On a full computer a message waits a little before a program of some hundred MB is started for it.
+      const waits = patience();
+      const { jobs } = await local('/api/v1/delivery/claim', { clients: Object.keys(routes), busy: [...running.keys()], busy_clients: [...standingIn.keys()], ...alone, ...(waits > 0 ? { patience_seconds: waits } : {}) });
       const exhausted = new Set();
       for (const job of jobs) {
         const { route, ...outcome } = await deliver(job, exhausted);

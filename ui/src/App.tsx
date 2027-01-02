@@ -9,6 +9,7 @@ import { ManageView } from './Manage';
 import { OverviewView } from './Overview';
 import { RunningView } from './Running';
 import { SettingsView, type SettingsTab } from './Settings';
+import { PlacesView } from './Places';
 import { StorageView } from './Storage';
 import { CloudView } from './Cloud';
 import { ActionButton, AvatarContext, Icon, Pill } from './format';
@@ -27,7 +28,7 @@ const TOAST_LIFE = { ok: 3200, danger: 7000 };
 type Connection = 'connecting' | 'live' | 'reconnecting';
 type Theme = 'system' | 'light' | 'dark';
 // 'thunder' is the earlier name of the cloud view: still shown as it.
-type View = 'workspace' | 'overview' | 'running' | 'cloud' | 'storage' | 'thunder' | 'manage' | 'agents' | 'events' | 'settings';
+type View = 'workspace' | 'overview' | 'running' | 'cloud' | 'storage' | 'places' | 'thunder' | 'manage' | 'agents' | 'events' | 'settings';
 
 interface Toast {
   id: number;
@@ -347,7 +348,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
     window.setTimeout(() => setToasts((current) => current.filter((toast) => toast.id !== id)), TOAST_LIFE[tone]);
   }, []);
 
-  const refresh = useCallback(async () => {
+  const load = useCallback(async () => {
     try {
       const snapshot = await api.bootstrap();
       // The same object when nothing changed: nothing that shows it has to be drawn again.
@@ -360,6 +361,20 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
       }
     }
   }, [api, notify, onSignOut]);
+  // One at a time. Who asks while one is under way gets the next one: the one under way may have
+  // been answered before what they just did.
+  const loading = useRef<Promise<void> | undefined>(undefined);
+  const loadingNext = useRef<Promise<void> | undefined>(undefined);
+  const refresh = useCallback((): Promise<void> => {
+    const begin = () => {
+      const mine = load().finally(() => { if (loading.current === mine) loading.current = undefined; });
+      loading.current = mine;
+      return mine;
+    };
+    if (loading.current === undefined) return begin();
+    loadingNext.current ??= loading.current.then(() => { loadingNext.current = undefined; return begin(); });
+    return loadingNext.current;
+  }, [load]);
 
   const run = useCallback(
     async <T,>(action: () => Promise<T>, success?: string): Promise<T | undefined> => {
@@ -388,10 +403,14 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
     let stopped = false;
     // Events come in bursts (one check-in of a session reads fifteen messages at once). They
     // are shown in batches, and the snapshot of everything is fetched once for a burst, and
-    // about once a second while they keep coming, not once for each.
+    // every two seconds while they keep coming, not once for each; on a page nobody sees not at
+    // all, but as soon as it is seen again.
     let waiting: EventRecord[] = [];
     let flushTimer: number | undefined;
     let lastRefresh = 0;
+    let missed = false;
+    const onSeen = () => { if (!document.hidden && missed) { missed = false; lastRefresh = Date.now(); void refresh(); } };
+    document.addEventListener('visibilitychange', onSeen);
     const onEvent = (event: EventRecord) => {
       cursor = event.event_id;
       waiting.push(event);
@@ -407,10 +426,11 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
         refreshTimer.current = window.setTimeout(
           () => {
             refreshTimer.current = undefined;
+            if (document.hidden) { missed = true; return; }
             lastRefresh = Date.now();
             void refresh();
           },
-          Math.max(250, 1000 - (Date.now() - lastRefresh)),
+          Math.max(250, 2000 - (Date.now() - lastRefresh)),
         );
       }
     };
@@ -467,6 +487,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
     return () => {
       stopped = true;
       controller.abort();
+      document.removeEventListener('visibilitychange', onSeen);
       window.clearTimeout(refreshTimer.current);
       refreshTimer.current = undefined;
       window.clearTimeout(flushTimer);
@@ -510,6 +531,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
     { id: 'running', label: t.nav.running, icon: 'terminal' },
     { id: 'cloud', label: t.nav.cloud, icon: 'cloud' },
     { id: 'storage', label: t.nav.storage, icon: 'archive' },
+    { id: 'places', label: t.nav.places, icon: 'broom' },
     { id: 'manage', label: t.nav.manage, icon: 'checks' },
     { id: 'agents', label: t.nav.agents, icon: 'agents', badge: pending },
     { id: 'events', label: t.nav.events, icon: 'pulse' },
@@ -578,6 +600,7 @@ function Console({ token, onSignOut, onLogin, theme, setTheme }: { token: string
               {view === 'running' && <RunningView />}
               {(view === 'cloud' || view === 'thunder') && <CloudView />}
               {view === 'storage' && <StorageView />}
+              {view === 'places' && <PlacesView />}
               {view === 'manage' && <ManageView />}
               {view === 'agents' && <AgentsView />}
               {view === 'events' && <EventsView />}
@@ -684,7 +707,7 @@ export function Dialog({ title, onClose, children, wide = false }: { title: stri
 }
 
 /** In-app confirmation dialog for destructive or service-level actions. */
-export function ConfirmDialog({ title, message, confirmLabel, onConfirm, onClose, destructive = true, children }: { title: string; message: string; confirmLabel: string; onConfirm: () => unknown; onClose: () => void; destructive?: boolean; children?: ReactNode }) {
+export function ConfirmDialog({ title, message, confirmLabel, onConfirm, onClose, destructive = true, blocked = false, children }: { title: string; message: string; confirmLabel: string; onConfirm: () => unknown; onClose: () => void; destructive?: boolean; /** Something in the dialog has to be set first. */ blocked?: boolean; children?: ReactNode }) {
   const { t } = useI18n();
   const confirm = async () => {
     const result = await onConfirm();
@@ -697,7 +720,7 @@ export function ConfirmDialog({ title, message, confirmLabel, onConfirm, onClose
         {children}
         <div className="form-actions">
           <button type="button" className="btn btn-quiet" autoFocus onClick={onClose}>{t.common.cancel}</button>
-          <ActionButton className={`btn ${destructive ? 'btn-destructive' : 'btn-primary'}`} onAction={confirm}>{confirmLabel}</ActionButton>
+          <ActionButton className={`btn ${destructive ? 'btn-destructive' : 'btn-primary'}`} disabled={blocked} onAction={confirm}>{confirmLabel}</ActionButton>
         </div>
       </div>
     </Dialog>

@@ -19,6 +19,7 @@
 #include "tidy.hpp"
 #include "wake.hpp"
 #include "operator.hpp"
+#include "places.hpp"
 #include "processes.hpp"
 #include "window.hpp"
 
@@ -73,11 +74,13 @@ public:
     // Version of the tool contract: raised whenever a tool is added or removed or
     // the parameters of one change. Must equal TOOL_CONTRACT in src/mcp/tools.mjs;
     // a bridge that reports another number was started before the change.
-    static constexpr int kToolContract = 24;
+    static constexpr int kToolContract = 27;
     // How many requests that wait for a result are counted for one session in the operator's
     // overview, and how many of the oldest are listed there.
     static constexpr std::int64_t kOwedCounted = 50;
     static constexpr std::size_t kOwedShown = 5;
+    // The operator's settings of the register of places: mostly a list of protected paths.
+    static constexpr std::size_t kPlacePolicyBytes = 512 * 1024;
     int schema_version();
 
 private:
@@ -123,7 +126,7 @@ private:
     std::vector<Window> reply_windows(const json& args, std::string_view conversation_id, const Window* window);
     json settings_view();
     // What runs on this computer for the applications: command lines at work, and windows per session.
-    json running_view();
+    json running_view(const std::vector<RunningProcess>& scan);
     // How many command-line tasks run against how many may: in all, per application and per
     // account. Counts only, for a session that is about to start more. Looked up at most
     // every few seconds (kLoadSeconds), since every check-in asks.
@@ -131,6 +134,9 @@ private:
     static constexpr std::int64_t kDefaultParallelTotal = 12;
     static constexpr std::int64_t kDefaultParallelPerPool = 6;
     json load_view();
+    // The look itself, before the lock is taken: what it costs holds nobody up.
+    std::optional<std::vector<RunningProcess>> scan_when_due();
+    std::optional<std::vector<RunningProcess>> scan_;
     // `everything` is the operator's: everything that is on record about every account. A session
     // is told how accounts are started only as far as kLoadDetailBytes go, and asks for the
     // rest one account at a time.
@@ -159,6 +165,8 @@ private:
     json thunder_use(const Session& session, const Window* window, const json& args);
     /** The same for the supercomputer (hpc_call, compute_exec on hpc:<cluster>). */
     json hpc_use(const Session& session, const Window* window, const json& args);
+    // The register of working places, asked by the gateway on behalf of a session: {do, ...}.
+    json place_use(const Session& session, const Window* window, const json& args);
     // Gateway: how Colab stands (app, units, accounts, runtimes, jobs), kept in memory for
     // kColabSeconds and bounded in size whatever is handed in.
     json colab_state(const json& args);
@@ -175,6 +183,7 @@ private:
     /// Sessions that owe results and have open requests: [{session_id, count, more,
     /// oldest_at, requests: [...oldest first, Messages::owed_by]}].
     json owed_results();
+    json bot_requests_view();
     static constexpr std::int64_t kColabSeconds = 300;
     static constexpr std::size_t kMaxColabBytes = 32 * 1024;
     static constexpr std::int64_t kThunderSeconds = 300;
@@ -200,6 +209,7 @@ private:
     Roles roles_;
     AccountPools pools_;
     Tidy tidy_;
+    Places places_;
     // Whether the tidying run under way has another batch, and when to ask again whether one is due.
     bool tidy_more_ = false;
     std::chrono::steady_clock::time_point tidy_next_look_ = std::chrono::steady_clock::now() + std::chrono::seconds(120);

@@ -1,6 +1,7 @@
 // Shared helpers for the process-level tests: start the service through its
 // normal entry (src/mcp/server.mjs), drive the operator API, connect MCP
 // clients and read the event stream.
+import '../../src/mcp/loopback.mjs';
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -14,7 +15,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 delete process.env.CLAUDE_CODE_SESSION_ID;
 delete process.env.ACM_CLIENT_SESSION;
 // Nor the account folder a multi-account tool may have pointed that conversation at.
-for (const variable of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'CURSOR_CONFIG_DIR']) {
+for (const variable of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GROK_HOME']) {
   delete process.env[variable];
 }
 // No test starts a real client on this machine: the command lines of Codex and
@@ -42,13 +43,13 @@ export function freePort() {
  * Start acm-mcp (which starts acm-core) on the given data directory.
  * Resolves once the MCP endpoint answers its health check.
  */
-export async function startService({ dataDir, mcpPort, corePort }) {
+export async function startService({ dataDir, mcpPort, corePort, env = {} }) {
   const output = [];
   const child = spawn(process.execPath, [entry, '--data-dir', dataDir, '--mcp-port', String(mcpPort), '--core-port', String(corePort)], {
     cwd: repoRoot,
     stdio: ['ignore', 'pipe', 'pipe'],
     // No system notifications from a test run, unless the test is about them.
-    env: { ...process.env, ACM_ALERTS: process.env.ACM_ALERTS ?? 'off' },
+    env: { ...process.env, ACM_ALERTS: process.env.ACM_ALERTS ?? 'off', ...env },
   });
   child.stdout.on('data', (chunk) => output.push(chunk.toString()));
   child.stderr.on('data', (chunk) => output.push(chunk.toString()));

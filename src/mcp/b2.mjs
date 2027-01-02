@@ -18,6 +18,7 @@ import { passwordKeeper } from './hpc-secrets.mjs';
 import { httpCall } from './thunder-setup.mjs';
 import { proxyFor } from './wake.mjs';
 import { readSaved, writeSaved } from './durable.mjs';
+import { within } from './place-paths.mjs';
 
 const API = 'https://api.backblazeb2.com';
 // What a lent key may do: no deleting, no keys, no bucket settings.
@@ -53,10 +54,13 @@ export function storePath(value) {
   // No line breaks or other control characters: a shell and a listing would read another path.
   if (/[\u0000-\u001f\u007f]/.test(text) || Buffer.byteLength(text) > 600) throw new B2Error('INVALID_ARGUMENT', 'a path in the bucket is at most 600 bytes, without line breaks or control characters');
   const parts = text.replaceAll('\\', '/').split('/').filter((part) => part !== '');
-  if (parts[0] === 'content' && parts[1] === 'drive' && parts[2] === 'MyDrive') parts.splice(0, 2);
-  // "MyDrive" only as a whole folder name at the start, and every time it repeats there: said
-  // twice, the path is read the same way (a key is never lent for another folder than was shown).
-  while (parts[0] === 'MyDrive') parts.shift();
+  // "MyDrive" only as a whole folder name at the start, and every time it or its mount repeats there:
+  // read twice, the path stays the same (a key is never lent for another folder than was shown).
+  for (;;) {
+    if (parts[0] === 'content' && parts[1] === 'drive' && parts[2] === 'MyDrive') parts.splice(0, 3);
+    else if (parts[0] === 'MyDrive') parts.shift();
+    else break;
+  }
   if (parts.some((part) => part === '.' || part === '..')) throw new B2Error('INVALID_ARGUMENT', 'a path in the bucket has no . or .. in it');
   return parts.join('/');
 }
@@ -245,7 +249,7 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
   mkdirSync(dir, { recursive: true });
   const api0 = env.ACM_B2_API ?? API;
   const secrets = passwordKeeper({ dir, env, name: 'key.json' });
-  const files = { config: join(dir, 'config.json'), keys: join(dir, 'lent-keys.json'), usage: join(dir, 'usage.json'), log: join(dir, 'uploads.json'), history: join(dir, 'history.json'), removed: join(dir, 'removed.json') };
+  const files = { config: join(dir, 'config.json'), keys: join(dir, 'lent-keys.json'), usage: join(dir, 'usage.json'), log: join(dir, 'uploads.json'), history: join(dir, 'history.json'), removed: join(dir, 'removed.json'), ended: join(dir, 'ended.json') };
   const write = (file, value) => {
     writeSaved(file, JSON.stringify(value, null, 1), { mode: 0o600, earlier: true });
   };
@@ -296,13 +300,15 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
   const busyBase = Number(env.ACM_B2_BUSY_WAIT_MS) > 0 ? Number(env.ACM_B2_BUSY_WAIT_MS) : 1500;
   const BUSY_WAITS = [1, 2.5, 6, 12].map((times) => times * busyBase);
   const pause = (ms) => new Promise((done) => setTimeout(done, ms * (0.75 + Math.random() / 2)));
+  // Only these ask for the account; some of the others refuse a field they do not know.
+  const OF_ACCOUNT = new Set(['b2_list_buckets', 'b2_create_key']);
   async function b2(name, body) {
     let signedAgain = false;
     let busy = 0;
     for (let force = false; ;) {
       const one = await signIn(force);
       force = false;
-      const { status, json } = await http(`${one.api}/b2api/v4/${name}`, { headers: { authorization: one.token }, body: { accountId: one.account, ...body } });
+      const { status, json } = await http(`${one.api}/b2api/v4/${name}`, { headers: { authorization: one.token }, body: { ...(OF_ACCOUNT.has(name) ? { accountId: one.account } : {}), ...body } });
       if (status === 200) return json;
       // The day's token ran out: signed in again once.
       if (status === 401 && /expired|bad_auth_token/.test(json.code ?? '') && !signedAgain) {
@@ -319,8 +325,18 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
     }
   }
 
+  // Counted with each change of key or bucket, also one that is taken back: what was asked before says nothing after.
+  let edition = 0;
+  let saving = false;
   /** What the console enters: the key and the bucket. Checked at once; what fails is not kept. */
-  async function save({ key_id, key, bucket }) {
+  async function save(given) {
+    if (saving) throw new B2Error('IN_USE', 'the key and the bucket are being saved already', 409);
+    // A removal looks at the folder before it goes and after: all of it in one bucket.
+    if (removals.size > 0) throw new B2Error('IN_USE', `${[...removals.values()][0].at} is being removed just now: another key or bucket can be set when that is over`, 409);
+    saving = true;
+    try { return await saved_(given); } finally { saving = false; }
+  }
+  async function saved_({ key_id, key, bucket }) {
     const id = String(key_id ?? config.key_id ?? '').trim();
     const name = String(bucket ?? config.bucket ?? '').trim();
     if (!KEY_ID.test(id)) throw new B2Error('INVALID_ARGUMENT', 'the Key ID is 12 to 40 letters and digits (keyID in the B2 console)');
@@ -330,7 +346,10 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
     if (given === undefined && !secrets.has('key')) throw new B2Error('INVALID_ARGUMENT', 'the Application Key is needed');
     const before = { config, key: secrets.has('key') ? await secrets.get('key') : undefined };
     if (given !== undefined) await secrets.set('key', given);
-    saveConfig({ ...config, key_id: id, bucket: name, saved_at: iso() });
+    // What is known of another bucket says nothing of this one.
+    const { bucket_id: id_, bucket_info: info_, ...rest } = config;
+    saveConfig({ ...rest, ...(name === config.bucket && id_ !== undefined ? { bucket_id: id_, bucket_info: info_ } : {}), key_id: id, bucket: name, saved_at: iso() });
+    edition += 1;
     session = undefined;
     try {
       await check();
@@ -341,6 +360,7 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
         else secrets.drop('key');
       }
       saveConfig(before.config);
+      edition += 1;
       session = undefined;
       throw error;
     }
@@ -348,6 +368,7 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
     return view();
   }
   async function check() {
+    const asked = edition;
     const one = await signIn(true);
     const can = new Set(one.allowed.capabilities ?? []);
     const missing = NEEDED.filter((cap) => !can.has(cap));
@@ -355,6 +376,9 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
     const listed = await b2('b2_list_buckets', { bucketName: config.bucket, bucketTypes: ['all'] });
     const bucket = (listed.buckets ?? [])[0];
     if (bucket === undefined) throw new B2Error('NO_BUCKET', `there is no bucket ${config.bucket} for this key`, 404);
+    // The answer is about the bucket that was asked for: another one that was set meanwhile has another number,
+    // and so may the answer when it was set for a moment only.
+    if (asked !== edition) throw new B2Error('CHANGED', 'the bucket or its key was changed meanwhile: check again', 409);
     saveConfig({
       ...config,
       account_id: one.account,
@@ -458,12 +482,13 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
   }
 
   /** rclone here, with the operator's key in its environment only. */
+  /** `args`: what it is called with, or what gives it, asked right before it starts. */
   async function local(args, timeoutMs = 10 * 60_000, maxOut = 4_000_000, onLine = undefined) {
     const exe = await rcloneExe();
     if (!exe) throw new B2Error('RCLONE_MISSING', 'rclone is not installed on this computer', 409);
     const key = await secrets.get('key');
     const proxy = proxyFor('https://api.backblazeb2.com', env);
-    return runProgram(exe, args, {
+    return runProgram(exe, typeof args === 'function' ? args() : args, {
       timeoutMs,
       maxOut,
       onLine,
@@ -476,16 +501,59 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
   }
   const root = (path = '') => `AGORAB2:${config.bucket}${path ? `/${storePath(path)}` : ''}`;
 
-  /** Files below `path`: name, size, time, SHA-1 (B2 keeps no SHA-256). Bounded. */
-  async function list(path = '', { recursive = false, max = 500 } = {}) {
+  const TOO_LONG = 'the listing of the bucket is too long to read here: ask for a folder further down';
+  let saidSlow = 0;
+  /**
+   * Every file below a folder, asked of B2 itself: a second, where starting a program for it takes several.
+   * Undefined where it cannot be told for certain this way, and then that program is asked: a name it writes in
+   * another way, or no answer. None at all may mean that the path is one file: who needs to know asks it too.
+   */
+  async function filesBelow(path) {
+    const at = storePath(path);
+    if (at === '' || config.bucket_id === undefined) return undefined;
+    const prefix = `${at}/`;
+    const items = [];
+    try {
+      for (let from; ;) {
+        const part = await b2('b2_list_file_names', { bucketId: config.bucket_id, prefix, maxFileCount: 5000, ...(from === undefined ? {} : { startFileName: from }) });
+        if (!Array.isArray(part.files)) return undefined;
+        for (const one of part.files) {
+          const name = String(one.fileName);
+          // eslint-disable-next-line no-control-regex
+          if (!name.startsWith(prefix) || one.action !== 'upload' || !Number.isFinite(one.contentLength) || /[\\\u0000-\u001f\u007f\ufffd]|\/\/|\/\.{1,2}(\/|$)|\/$/.test(name)) return undefined;
+          // "unverified:" before it: whoever sent it said so, and B2 did not look. That is no check value.
+          const sum = [one.contentSha1, one.fileInfo?.large_file_sha1].map((each) => String(each ?? '').toLowerCase()).find((each) => /^[0-9a-f]{40}$/.test(each));
+          items.push({ path: name.slice(prefix.length), dir: false, size: one.contentLength, at: new Date(Number(one.fileInfo?.src_last_modified_millis) || one.uploadTimestamp).toISOString(), sha1: sum ?? null });
+        }
+        if (items.length > 600_000) throw new B2Error('B2_FAILED', TOO_LONG, 502);
+        if (!part.nextFileName) return items;
+        if (part.nextFileName === from) return undefined;
+        from = part.nextFileName;
+      }
+    } catch (error) {
+      if (error.message === TOO_LONG) throw error;
+      if (Date.now() - saidSlow > 3_600_000) { saidSlow = Date.now(); say(`[INFO] B2: a folder is listed the slow way: ${short(error.message, 160)}`); }
+      return undefined;
+    }
+  }
+
+  /** Whether a path is one file itself; undefined when that could not be told. */
+  async function isFile(at) {
+    try { return (await b2('b2_list_file_names', { bucketId: config.bucket_id, prefix: at, maxFileCount: 1 })).files[0]?.fileName === at; } catch { return undefined; }
+  }
+
+  /** What lies below `path`: name, size, time, SHA-1 (B2 keeps no SHA-256). Bounded. `only_files`: without the folders, and quicker. */
+  async function list(path = '', { recursive = false, only_files = false, max = 500, timeoutMs = 15 * 60_000 } = {}) {
     if (!set()) throw new B2Error('NOT_SET_UP', 'Backblaze B2 is not set up', 409);
-    const done = await local(['lsjson', root(path), '--hash', '--hash-type', 'sha1', ...(recursive ? ['-R', '--fast-list'] : []), '--max-depth', recursive ? '20' : '1'], 15 * 60_000, recursive ? 256_000_000 : 8_000_000);
+    const quick = recursive && only_files ? await filesBelow(path) : undefined;
+    if (quick?.length > 0) return { path: storePath(path), count: quick.length, items: quick.slice(0, max), ...(quick.length > max ? { more: quick.length - max } : {}) };
+    const done = await local(['lsjson', root(path), '--hash', '--hash-type', 'sha1', ...(recursive ? ['-R', '--fast-list'] : ['--max-depth', '1'])], timeoutMs, recursive ? 256_000_000 : 8_000_000);
     if (done.code !== 0) throw new B2Error('B2_FAILED', `the bucket could not be listed: ${short(done.stderr, 200)}`, 502);
     let items;
     try {
       items = JSON.parse(done.stdout || '[]');
     } catch {
-      throw new B2Error('B2_FAILED', 'the listing of the bucket is too long to read here: ask for a folder further down', 502);
+      throw new B2Error('B2_FAILED', TOO_LONG, 502);
     }
     return { path: storePath(path), count: items.length, items: items.slice(0, max).map((one) => ({ path: one.Path, dir: one.IsDir === true, ...(one.IsDir ? {} : { size: one.Size, at: one.ModTime, sha1: one.Hashes?.sha1 ?? null }) })), ...(items.length > max ? { more: items.length - max } : {}) };
   }
@@ -534,6 +602,7 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
   }
   /** Where a path is kept: in the bucket (counted), what AGORA sent there, and what others say (`others`). */
   let elsewhere = async () => [];
+  let waiting = async () => [];
   async function where(path) {
     const at = storePath(path);
     if (at === '') throw new B2Error('INVALID_ARGUMENT', 'where needs a path, as below MyDrive');
@@ -562,29 +631,200 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
       return [];
     }
   };
-  async function removeWaste(path, { yes = false, files: expected, by = 'session', note } = {}) {
+  /**
+   * Cancels uploads below one folder that began more than `olderThanMs` ago and were never
+   * finished; gives their number. By the numbers B2 gives them, one by one: what came out whole,
+   * older versions of it too, is not touched (rclone's own cleanup takes those along).
+   */
+  async function cancelUnfinished(folder, olderThanMs) {
+    // An age that is no number would take along what is being sent just now.
+    if (!Number.isFinite(olderThanMs) || olderThanMs < 0) throw new B2Error('INVALID_ARGUMENT', 'the age is a number of milliseconds');
+    if (!set()) return 0;
+    const namePrefix = `${storePath(folder)}/`;
+    let startFileId;
+    let gone = 0;
+    for (let page = 0; page < 200; page += 1) {
+      const found = await b2('b2_list_unfinished_large_files', { bucketId: config.bucket_id, namePrefix, maxFileCount: 100, ...(startFileId === undefined ? {} : { startFileId }) });
+      for (const one of found.files ?? []) {
+        if (!one.fileName.startsWith(namePrefix) || Date.now() - one.uploadTimestamp < olderThanMs) continue;
+        await b2('b2_cancel_large_file', { fileId: one.fileId });
+        gone += 1;
+      }
+      if (!found.nextFileId) break;
+      startFileId = found.nextFileId;
+    }
+    return gone;
+  }
+
+  /**
+   * What is asked before anything of the bucket goes for good (place-cloud.mjs, `removing`): whether it
+   * may go at all, every file of it, and which of them Drive does not hold. It throws a refusal. Every
+   * removal asks it, whoever orders it; `looked`: the register's own removal, which has asked all of it,
+   * with the one question left: whether what lies there is still what was looked at, file by file, and `sure`,
+   * which throws when it is not to go after all, asked as the very last thing.
+   * `operator`: said by the entrance that knows it, the console; `by` is a name for the record and no right.
+   * An error with `unsent` came before anything was asked to go.
+   */
+  let asking;
+  // What is being removed just now, by its path: {at, by, since, files?, sent, told}.
+  const removals = new Map();
+  // How the last removals of each folder ended, the newest last. The question how it went is the same call as the
+  // order: so an order needs a look at the folder first (`looks`: who saw which folder of which bucket, when, and the
+  // print of every file in it), uses it up, and takes away those files only. A removal that begins there ends every
+  // look at it, whoever orders it (`turns`). Whoever asks without one is told how it went, and nothing is begun.
+  let ends;
+  const looks = new Map();
+  const turns = new Map();
+  const begins = (at) => {
+    const folder = `${config.bucket}/${at}`;
+    turns.set(folder, (turns.get(folder) ?? 0) + 1);
+    for (const key of looks.keys()) if (key.startsWith(`${folder}\n`)) looks.delete(key);
+  };
+  const nameOf = (asked) => String(asked.by ?? 'session').slice(0, 80);
+  const whoOf = (asked) => String(asked.who ?? nameOf(asked));
+  const endsAt = (at) => { ends ??= (() => { try { return JSON.parse(readFileSync(files.ended, 'utf8')) ?? {}; } catch { return {}; } })(); const all = ends[`${config.bucket}/${at}`]; return Array.isArray(all) ? all : []; };
+  const ended = (at, who) => endsAt(at).findLast((each) => each.who === who) ?? endsAt(at).at(-1);
+  function wrote(one, how) {
+    // One that was refused at once, and nobody was told that it goes on, was no removal.
+    if (!one.sent && one.told !== true) return;
+    // The last of each who ordered one.
+    const all = [...endsAt(one.at).filter((each) => each.who !== one.who), { at: iso(), since: one.since, by: one.by, who: one.who, ...how }].slice(-20);
+    const key = `${config.bucket}/${one.at}`;
+    const { [key]: old, ...others } = ends;
+    ends = Object.fromEntries([...Object.entries(others).slice(-299), [key, all]]);
+    write(files.ended, ends);
+  }
+  async function removeWaste(path, asked = {}) {
+    if (saving) throw Object.assign(new B2Error('IN_USE', 'the key and the bucket are being saved just now: try again in a moment', 409), { unsent: true });
+    const under = { sent: false, by: nameOf(asked), who: whoOf(asked), since: iso() };
+    const at = storePath(path);
+    const other = [...removals.values()].find((one) => within(one.at, at) || within(at, one.at));
+    if (other !== undefined) throw new B2Error('IN_USE', `${await goingOn(other)}. Nothing else is done there meanwhile`, 409);
+    if (asked.yes === true && at !== '') { removals.set(at, Object.assign(under, { at })); begins(at); }
+    try {
+      const result = await removal(path, asked, under);
+      wrote(under, { result });
+      return result;
+    } catch (error) {
+      if (!under.sent) error.unsent = true;
+      if (at !== '') wrote(Object.assign(under, { at }), { error: { code: error.code ?? 'B2_FAILED', message: short(error.message, 400), status: error.status ?? 502 } });
+      throw error;
+    } finally { if (removals.get(at) === under) removals.delete(at); }
+  }
+  /** How far it is, in words. */
+  async function goingOn(one) {
+    const left = one.sent ? (await filesBelow(one.at).catch(() => undefined))?.length : undefined;
+    return `${one.at} is being ${one.sent ? 'removed' : 'looked at to be removed'} since ${one.since.slice(11, 16)} UTC by ${one.by}${left === undefined ? '' : `: ${left} of ${one.files} files are left`}`;
+  }
+  /**
+   * The same for a session, which would take a long silence for a failure and order it again: after a
+   * while it is told how far it is, and the work goes on. The same call then says how far it is, or how
+   * it ended, and begins nothing. A new look at the folder (a call without `yes`) is where a new order starts.
+   */
+  const ANSWER_MS = Number(env.ACM_B2_ANSWER_MS) > 0 ? Number(env.ACM_B2_ANSWER_MS) : 90_000;
+  async function removeTold(path, asked) {
+    const at = storePath(path);
+    const who = whoOf(asked);
+    const over = (last) => {
+      const when = `the removal by ${last.by} of ${last.since.slice(0, 16).replace('T', ' ')} UTC`;
+      if (last.error !== undefined) throw new B2Error(last.error.code, `${when}: ${last.error.message}. To order it anew look at the folder first: the same call without yes`, last.error.status);
+      return { ...last.result, note: `this is how ${when} ended, and nothing more was removed for this call. What lies there now is shown by the same call without yes` };
+    };
+    const told = async (one) => {
+      one.told = true;
+      const state = await goingOn(one);
+      // It may have ended while the files were counted.
+      if (removals.get(at) !== one) return over(ended(at, who));
+      return { removing: { path: `${config.bucket}/${one.at}`, since: one.since, by: one.by, state }, note: 'it goes on by itself: the same call says how far it is, and in the end how it went. It is no failure, and needs no second order' };
+    };
+    const before = removals.get(at);
+    if (before !== undefined) return told(before);
+    const look = `${config.bucket}/${at}\n${who}`;
+    const seen = looks.get(look);
+    const last = ended(at, who);
+    if (asked.yes !== true) {
+      const folder = `${config.bucket}/${at}`;
+      const asOf = [edition, turns.get(folder)];
+      let print;
+      const first = await removeWaste(path, { ...asked, shown: (each) => { print = each; } });
+      if (asOf[0] !== edition) throw new B2Error('CHANGED', 'another bucket or key was set while the folder was looked at: look again', 409);
+      if (asOf[1] !== turns.get(folder)) throw new B2Error('CHANGED', 'a removal began there while the folder was looked at: look again', 409);
+      looks.delete(look);
+      looks.set(look, { at: Date.now(), print });
+      for (const each of looks.keys()) { if (looks.size <= 1000) break; looks.delete(each); }
+      return last === undefined || seen?.at > Date.parse(last.at) ? first : { ...first, earlier: { by: last.by, since: last.since, ...(last.error === undefined ? { removed: last.result.removed?.files } : { failed: last.error.message }) } };
+    }
+    // What can be removed at all is said by the removal itself.
+    if (at.includes('/') && !(Date.now() - seen?.at < 86_400_000)) {
+      if (last !== undefined) return over(last);
+      throw new B2Error('LOOK_FIRST', 'look at the folder first: the same call without yes shows what would go, and the number of files to order it with', 409);
+    }
+    looks.delete(look);
+    const work = removeWaste(path, { ...asked, print: seen?.print });
+    const one = removals.get(at);
+    const turn = turns.get(`${config.bucket}/${at}`);
+    // Refused at once, with nothing sent and the folder as it was seen: the look still counts.
+    work.catch((error) => { if (error.unsent === true && error.code !== 'CHANGED' && one?.told !== true && look.startsWith(`${config.bucket}/`) && turn === turns.get(`${config.bucket}/${at}`) && !looks.has(look)) looks.set(look, seen); });
+    let limit;
+    const long = Symbol('long');
+    const first = await Promise.race([work, new Promise((done) => { limit = setTimeout(done, ANSWER_MS, long); })]).finally(() => clearTimeout(limit));
+    if (first !== long) return first;
+    work.catch((error) => say(`[WARN] B2: the removal of ${short(path, 200)}: ${short(error.message, 200)}`));
+    return one === undefined || removals.get(at) !== one ? work : told(one);
+  }
+  async function removal(path, { yes = false, files: expected, by = 'session', note, only_copy: alone, looked, sure = () => undefined, operator = false, shown, print }, under) {
     if (!set()) throw new B2Error('NOT_SET_UP', 'Backblaze B2 is not set up', 409);
     const at = storePath(path);
-    if (at.split('/').length < 2) throw new B2Error('INVALID_ARGUMENT', 'remove takes a folder at least two levels down (as WORK/runs/x): never the bucket or a folder at its top');
+    const bucket = config.bucket;
+    const where = root(at);
+    // How low a folder has to lie the register asked already (`low` in place-cloud.mjs): one that was written beside the top by mistake goes by a plan.
+    if (at === '' || (looked === undefined && at.split('/').length < 2)) throw new B2Error('INVALID_ARGUMENT', 'remove takes a folder at least two levels down (as WORK/runs/x): never the bucket or a folder at its top. One that lies there by mistake goes by place plan and clean');
     const busy = lent.find((one) => one.prefix === at || one.prefix.startsWith(`${at}/`) || at.startsWith(`${one.prefix}/`));
     if (busy !== undefined) throw new B2Error('IN_USE', `a key is lent for ${busy.prefix} (${busy.purpose}): work is writing or reading there`, 409);
-    const waits = await elsewhere(at).catch(() => []);
+    const waits = await waiting(at);
     if (waits.length > 0) throw new B2Error('ONLY_COPY', `${waits.length} item(s) at this path still wait to be copied to Drive from here`, 409);
-    const size = async () => {
-      const sized = await local(['size', root(at), '--json', '--fast-list'], 10 * 60_000);
+    const size = async (purged = false) => {
+      const quick = await filesBelow(at);
+      if (quick?.length > 0 || (purged && quick !== undefined && await isFile(at) === false)) return { files: quick.length, bytes: quick.reduce((sum, each) => sum + each.size, 0) };
+      const sized = await local(['size', where, '--json', '--fast-list'], 10 * 60_000);
       if (sized.code !== 0 && !/not found/i.test(sized.stderr)) throw new B2Error('B2_FAILED', `the folder could not be read: ${short(sized.stderr, 200)}`, 502);
       const value = sized.code === 0 ? JSON.parse(sized.stdout || '{}') : {};
       return { files: Number(value.count) || 0, bytes: Number(value.bytes) || 0 };
     };
     const now = await size();
-    if (now.files === 0) throw new B2Error('NOT_ON_B2', `B2 holds nothing at ${at}`, 404);
-    if (yes !== true) {
-      return { preview: { path: `${config.bucket}/${at}`, ...now, note: `removed for good, old versions too: it cannot be undone. Whether another place holds a copy is not checked here (b2_call where {path} says). To go on: the same call with yes true and files ${now.files}` } };
+    if (now.files === 0) {
+      const last = removedLog().findLast((one) => one.path === at);
+      throw new B2Error('NOT_ON_B2', `B2 holds nothing at ${at}${last === undefined || last.left > 0 ? '' : ` any more: ${last.by} removed ${last.files} files there at ${last.at}`}`, 404);
     }
-    if (Number(expected) !== now.files) throw new B2Error('CHANGED', `the folder holds ${now.files} files, and files says ${expected ?? 'nothing'}: give the number the preview shows`, 409);
-    const gone = await local(['purge', root(at)], 60 * 60_000);
-    const left = await size();
-    const entry = { at: iso(), path: at, by: String(by).slice(0, 80), ...now, ...(note ? { note: short(note, 200) } : {}), ...(left.files > 0 ? { left: left.files } : {}) };
+    under.files = now.files;
+    if (yes === true && Number(expected) !== now.files) throw new B2Error('CHANGED', `the folder holds ${now.files} files, and files says ${expected ?? 'nothing'}: give the number the preview shows`, 409);
+    let same = looked;
+    let last = sure;
+    let over = () => undefined;
+    if (same === undefined) {
+      if (asking === undefined) throw new B2Error('NOT_READY', 'whether it may go cannot be asked now (the register of folders is not running), so nothing was removed', 503);
+      const found = await asking(at, { yes: yes === true, only_copy: alone, operator });
+      ({ same, over = over, sure: last = last } = found);
+      // Counted here, and read file by file there: one that came in between was in no preview.
+      if (yes === true && found.count !== undefined && found.count !== now.files) { over(); throw new B2Error('CHANGED', `the folder held ${now.files} files and then ${found.count}: something is being written there, so nothing was removed`, 409); }
+      if (yes === true && print !== undefined && found.print !== print) { over(); throw new B2Error('CHANGED', 'what lies there is not what was looked at, so nothing was removed: look again', 409); }
+      if (yes !== true) {
+        shown?.(found.print);
+        const only = found.unread === true ? { unread: true } : found.only_copy > 0 ? { only_copy: found.only_copy } : {};
+        return { preview: { path: `${config.bucket}/${at}`, ...now, ...only, note: `removed for good, old versions too: it cannot be undone. ${found.note} To go on: the same call with yes true and files ${now.files}${found.unread === true ? '' : found.only_copy > 0 ? `, and only_copy ${found.only_copy}` : ''}` } };
+      }
+    }
+    let gone;
+    let left;
+    try {
+      // What was looked at is what goes: every file of it as it was then, and nothing that came in meanwhile.
+      if (await same?.() !== true) throw new B2Error('CHANGED', 'the folder changed while it was looked at, so nothing was removed', 409);
+      if (config.bucket !== bucket) throw new B2Error('CHANGED', 'another bucket was set while the folder was looked at, so nothing was removed', 409);
+      // Each file is a request of its own: many at once, for it is B2 that works on them and not this computer.
+      gone = await local(() => { last(); under.sent = true; return ['purge', where, '--transfers', '16', '--checkers', '16']; }, 6 * 60 * 60_000);
+      left = await size(gone.code === 0);
+    } finally { over(); }
+    const entry = { at: iso(), path: at, by: String(by).slice(0, 80), ...now, ...(note ? { note: short(note, 200) } : {}), ...(alone === undefined ? {} : { only_copy: short(alone, 20) }), ...(left.files > 0 ? { left: left.files } : {}) };
     const removed = removedLog();
     write(files.removed, [...removed, entry].slice(-500));
     say(`[INFO] B2: ${by} removed ${at} (${now.files} files, ${now.bytes} bytes)${left.files > 0 ? `; ${left.files} files are still there` : ''}`);
@@ -756,7 +996,7 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
         if (there.b2.state !== 'there') throw new B2Error('NOT_ON_B2', `B2 holds nothing at ${there.path}`, 404);
         return { status: 200, ok: true, result: { ...(await toDrive({ path: given.path, owner: who.result, by: who.result?.window ?? who.result?.label ?? 'session' })), files: there.b2.files, bytes: there.b2.bytes } };
       }
-      if (op === 'remove') return { status: 200, ok: true, result: await removeWaste(given.path, { yes: given.yes, files: given.files, note: given.note, by: who.result?.window ?? who.result?.label ?? 'session' }) };
+      if (op === 'remove') return { status: 200, ok: true, result: await removeTold(given.path, { yes: given.yes, files: given.files, note: given.note, only_copy: given.only_copy, by: who.result?.window ?? who.result?.label ?? 'session', who: `${who.result?.session_id ?? ''} ${who.result?.window ?? ''}` }) };
       throw new B2Error('INVALID_ARGUMENT', 'op is status, list, where, to_drive, stores or remove');
     } catch (error) {
       return { status: error.status ?? 500, ok: false, error: { code: error.code ?? 'INTERNAL', message: short(error.message, 300), details: error.details ?? {} } };
@@ -774,7 +1014,7 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
       'POST /list': () => list(body.path ?? '', { max: 300 }),
       'POST /keys/sweep': async () => { await sweep(); return view({ uploads: 60, full: true }); },
       // The operator removes waste from the bucket: shown first, then with the number of files that was shown.
-      'POST /waste': () => removeWaste(body.path, { yes: body.yes, files: body.files, note: body.note, by: 'operator' }),
+      'POST /waste': () => removeWaste(body.path, { yes: body.yes, files: body.files, note: body.note, only_copy: body.only_copy, by: 'operator', operator: true }),
       // The operator sends a folder of the bucket to Drive as well (important data).
       'POST /to_drive': async () => {
         if (toDrive === undefined) throw new B2Error('NOT_SET_UP', 'from B2 to Drive is not served here', 409);
@@ -799,6 +1039,11 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
       return view();
     },
     lend,
+    /** For the register of working places: rclone with the operator's key (it copies a backup there and reads it back), and the removal b2_call remove makes, with its rules. */
+    local,
+    removeWaste,
+    beforeRemoving: (work) => { asking = work; },
+    cancelUnfinished,
     /** The keys lent for a piece of work that are still out (one that runs on after this service stopped has its key). */
     lentFor: (purpose) => lent.filter((one) => one.purpose === String(purpose).slice(0, 120)).map((one) => one.id),
     /** What is lent now: id, what for and since when; never a key. */
@@ -810,9 +1055,12 @@ export function startB2({ dataDir, env = process.env, say = () => undefined, cal
     verify,
     read: readText,
     where,
-    others(fn) {
+    others(fn, queued = fn) {
       elsewhere = fn;
+      waiting = queued;
     },
+    /** What still waits to be copied to Drive from a folder: it does not go before. */
+    waits: async (path) => waiting(storePath(path)),
     /** How what is on B2 gets to Drive as well (the supercomputer's upload server does it). */
     toDriveWith(fn) {
       toDrive = fn;

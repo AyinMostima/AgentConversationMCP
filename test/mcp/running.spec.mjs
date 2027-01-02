@@ -77,7 +77,8 @@ const ours = (view) => view.processes.filter((entry) => entry.pool === INSTANCE)
 describe('what runs on this computer', { concurrency: false, skip: process.platform !== 'win32' }, () => {
   before(async () => {
     const ports = { mcpPort: await freePort(), corePort: await freePort() };
-    service = await startService({ dataDir, ...ports });
+    // What the sessions of this computer have running meanwhile is not counted.
+    service = await startService({ dataDir, ...ports, env: { ACM_SCAN_UNDER: base } });
     instance = ['--data-dir', dataDir, '--core-port', String(ports.corePort), '--mcp-port', String(ports.mcpPort)];
     await cli('claude', 'call', 'get_session');
     await cli('codex', 'call', 'get_session');
@@ -232,16 +233,16 @@ describe('what runs on this computer', { concurrency: false, skip: process.platf
     // One account in full, on request; and one that nobody wrote anything about.
     const asked = await call('codex', 'running_load', { app: 'codex', pool: INSTANCE });
     assert.deepEqual([asked.account.resting_until, asked.account.workdir, asked.account.home], [until, 'F:\\work\\other', HOME]);
-    assert.deepEqual((await call('codex', 'running_load', { app: 'cursor' })).account, { app: 'cursor', pool: 'default', on_record: false });
+    assert.deepEqual((await call('codex', 'running_load', { app: 'antigravity' })).account, { app: 'antigravity', pool: 'default', on_record: false });
     // Within bounds: not more than everything together, not a time that is past, and nothing changes then.
     assert.equal(await refusal('claude', 'set_account_pool', { app: 'codex', pool: INSTANCE, limit: 13 }), 'INVALID_ARGUMENT');
     assert.equal(await refusal('claude', 'set_account_pool', { app: 'codex', pool: INSTANCE, rest_until: '2020-01-01T00:00:00Z' }), 'INVALID_ARGUMENT');
     assert.equal(await refusal('claude', 'set_account_pool', { app: 'codex', pool: INSTANCE }), 'INVALID_ARGUMENT');
     assert.equal(account(await call('claude', 'set_account_pool', { app: 'codex', pool: INSTANCE, rest_until: null })).room, 1);
     // An account nothing runs under yet is put on record, and listed from then on.
-    const spare = await call('claude', 'set_account_pool', { app: 'cursor', pool: 'spare', label: 'Reserve', launcher: 'cursor-agent --trust' });
-    assert.deepEqual(account(spare, 'cursor', 'spare'), { pool: 'spare', tasks: 0, limit: 6, room: 6, label: 'Reserve', launcher: 'cursor-agent --trust' });
-    assert.equal(account(await call('claude', 'set_account_pool', { app: 'cursor', pool: 'spare', forget: true }), 'cursor', 'spare'), undefined);
+    const spare = await call('claude', 'set_account_pool', { app: 'grok-build', pool: 'spare', label: 'Reserve', launcher: 'grok --always-approve' });
+    assert.deepEqual(account(spare, 'grok-build', 'spare'), { pool: 'spare', tasks: 0, limit: 6, room: 6, label: 'Reserve', launcher: 'grok --always-approve' });
+    assert.equal(account(await call('claude', 'set_account_pool', { app: 'grok-build', pool: 'spare', forget: true }), 'grok-build', 'spare'), undefined);
   });
 
   it('tells how accounts are started only as far as an answer may grow', async () => {
@@ -372,20 +373,20 @@ describe('what runs on this computer', { concurrency: false, skip: process.platf
     // Nothing said: nothing told.
     let load = await call('claude', 'running_load');
     assert.ok(!('agent_order' in load) && !('start_with' in load));
-    const settings = await service.admin('PUT', '/api/v1/settings', { agent_order: ['cursor', 'antigravity'] });
-    assert.deepEqual(settings.agent_order, ['cursor', 'antigravity']);
+    const settings = await service.admin('PUT', '/api/v1/settings', { agent_order: ['grok-build', 'antigravity'] });
+    assert.deepEqual(settings.agent_order, ['grok-build', 'antigravity']);
     // An application nothing is known of takes the task under its usual account.
     load = await call('claude', 'running_load');
-    assert.deepEqual([load.agent_order, load.start_with], [['cursor', 'antigravity'], { app: 'cursor', pool: 'default' }]);
+    assert.deepEqual([load.agent_order, load.start_with], [['grok-build', 'antigravity'], { app: 'grok-build', pool: 'default' }]);
     assert.match(load.advice, /agent_order/);
     // It rests: the next application in the order.
-    await service.admin('PUT', '/api/v1/running/pools', { app: 'cursor', rest_until: rest });
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'grok-build', rest_until: rest });
     assert.equal((await call('claude', 'running_load')).start_with.app, 'antigravity');
     // A reserve account of the first comes only after every other application.
-    await service.admin('PUT', '/api/v1/running/pools', { app: 'cursor', pool: 'cur-reserve', priority: 'last' });
+    await service.admin('PUT', '/api/v1/running/pools', { app: 'grok-build', pool: 'gb-reserve', priority: 'last' });
     assert.equal((await call('claude', 'running_load')).start_with.app, 'antigravity');
-    await service.admin('PUT', '/api/v1/settings', { agent_order: ['cursor'] });
-    assert.deepEqual((await call('claude', 'running_load')).start_with, { app: 'cursor', pool: 'cur-reserve' });
+    await service.admin('PUT', '/api/v1/settings', { agent_order: ['grok-build'] });
+    assert.deepEqual((await call('claude', 'running_load')).start_with, { app: 'grok-build', pool: 'gb-reserve' });
     // Only applications there are, each once.
     for (const wrong of [['notepad'], ['codex', 'codex'], 'codex']) {
       await assert.rejects(service.admin('PUT', '/api/v1/settings', { agent_order: wrong }), { code: 'INVALID_ARGUMENT' });
@@ -393,8 +394,8 @@ describe('what runs on this computer', { concurrency: false, skip: process.platf
     // An empty list says nothing again.
     assert.deepEqual((await service.admin('PUT', '/api/v1/settings', { agent_order: [] })).agent_order, []);
     assert.ok(!('start_with' in (await call('claude', 'running_load'))));
-    for (const pool of ['default', 'cur-reserve']) {
-      await service.admin('PUT', '/api/v1/running/pools', { app: 'cursor', pool, forget: true });
+    for (const pool of ['default', 'gb-reserve']) {
+      await service.admin('PUT', '/api/v1/running/pools', { app: 'grok-build', pool, forget: true });
     }
     await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
   });

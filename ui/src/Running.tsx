@@ -3,16 +3,17 @@
 // move), and for every connected application its windows, when it was last
 // heard from and what went wrong lately. Read again every few seconds while the
 // page is in view.
+import { ProgramsCard } from './Programs';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import type { AccountPoolChange, AccountsChecked, OldInstance, OldInstanceCleared, RunningLoad, RunningPool, RunningProcess, RunningSession, RunningView as Running, ToolAccount } from './api';
+import type { AccountPoolChange, AccountQuota, AccountsChecked, OldInstance, RunningLoad, RunningPool, RunningProcess, RunningSession, RunningView as Running, ToolAccount } from './api';
 import { ConfirmDialog, useConsole } from './App';
 import { ActionButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, formatFullTime, formatTime, useBusy } from './format';
 import { useI18n, type Messages } from './i18n';
 
 const REFRESH_MS = 5000;
 // An application as the scan names it, and the provider its face and name are kept under.
-const PROVIDER_OF_APP: Record<string, string> = { claude: 'anthropic', codex: 'openai', antigravity: 'google', 'grok-build': 'xai-build', cursor: 'cursor' };
-const APP_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'grok-build': 'Grok Build', cursor: 'Cursor' };
+const PROVIDER_OF_APP: Record<string, string> = { claude: 'anthropic', codex: 'openai', antigravity: 'google', 'grok-build': 'xai-build' };
+const APP_NAME: Record<string, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', 'grok-build': 'Grok Build' };
 const APP_OF_PROVIDER: Record<string, string> = Object.fromEntries(Object.entries(PROVIDER_OF_APP).map(([app, provider]) => [provider, app]));
 const ACTIVITY_TONE: Record<string, string> = { working: 'ok', new: 'muted', waiting: 'muted', quiet: 'warn', stalled: 'danger' };
 // Shown first: what needs a look.
@@ -205,7 +206,7 @@ function Limits({ load, onChanged }: { load: RunningLoad; onChanged: () => void 
 type Account = RunningPool & { app: string; tool?: ToolAccount[]; main?: string | null; next?: boolean; order?: string[] };
 const RANK = { first: 0, normal: 1, last: 2 } as const;
 const rankOf = (account: RunningPool) => RANK[account.priority ?? 'normal'];
-const ACCOUNT_APPS = ['claude', 'codex', 'antigravity', 'grok-build', 'cursor'];
+const ACCOUNT_APPS = ['claude', 'codex', 'antigravity', 'grok-build'];
 const ACCOUNT_TEXTS = ['label', 'home', 'launcher', 'workdir', 'note'] as const;
 
 /** A time as a date-and-time field takes it, in the browser's own zone. */
@@ -562,6 +563,15 @@ function Unused({ items, onChanged }: { items: UnusedItem[]; onChanged: () => vo
   );
 }
 
+/** An account's quota in full: what is left of which window, when it starts anew, and whether it can be reset before. */
+function quotaInFull(quota: AccountQuota, t: ReturnType<typeof useI18n>['t']): string {
+  return [
+    `${quota.window_minutes !== undefined ? `${t.running.quotaWindow(quota.window_minutes)} ` : ''}${t.running.accountLeft(quota.left_percent)}`,
+    quota.resets_at ? t.running.accountResets(formatFullTime(quota.resets_at, t.dateLocale)) : undefined,
+    quota.reset_credits !== undefined ? t.running.quotaCredits(quota.reset_credits) : undefined,
+  ].filter((part) => part !== undefined).join(' · ');
+}
+
 /** How much of an account is left, as its vendor counts it: the figure, and for a quota window a bar with a mark where what is kept begins. */
 function QuotaLeft({ account }: { account: RunningPool }) {
   const { t } = useI18n();
@@ -571,7 +581,7 @@ function QuotaLeft({ account }: { account: RunningPool }) {
     const low = left <= Math.max(10, keep?.percent ?? 0);
     return (
       <>
-        <span className={`small run-account-left ${low ? 'is-low' : ''}`} title={account.quota.told_at !== undefined ? t.running.quotaTold(formatFullTime(account.quota.told_at, t.dateLocale)) : undefined}>
+        <span className={`small run-account-left ${low ? 'is-low' : ''}`} title={account.quota.told_at !== undefined ? t.running.quotaTold(formatFullTime(account.quota.told_at, t.dateLocale)) : quotaInFull(account.quota, t)}>
           {t.running.accountLeft(left)}{account.quota.told_at !== undefined && '*'}
           {keep?.percent !== undefined && keep.percent > 0 && <span className="muted"> · {t.running.keepShort(`${keep.percent}%`)}</span>}
         </span>
@@ -629,12 +639,11 @@ const gigabytes = (bytes: number) => (bytes >= 1e8 ? `${(bytes / 1024 ** 3).toFi
 
 /** Clears old instances away: which ones, what they hold, and whether their session records move to the one in use. */
 function OldInstances({ mcpUrl, onClose, onChanged }: { mcpUrl: string; onClose: () => void; onChanged: () => void }) {
-  const { api, run } = useConsole();
+  const { api, notify, run } = useConsole();
   const { t } = useI18n();
   const [list, setList] = useState<OldInstance[] | null>(null);
   const [left, setLeft] = useState<Set<string>>(new Set());
   const [keep, setKeep] = useState(true);
-  const [failed, setFailed] = useState<OldInstanceCleared[]>([]);
   useEffect(() => {
     let here = true;
     void run(() => api.oldInstances(mcpUrl), undefined).then((found) => {
@@ -644,16 +653,18 @@ function OldInstances({ mcpUrl, onClose, onChanged }: { mcpUrl: string; onClose:
   }, []);
   const chosen = (list ?? []).filter((one) => !one.in_use && !left.has(one.pool));
   const sum = (field: 'bytes' | 'session_bytes' | 'sessions') => chosen.reduce((total, one) => total + one[field], 0);
-  const clear = async () => {
+  // The dialog closes at once; what became of each is said when it is over.
+  const clear = () => {
     if (chosen.length === 0) return false;
-    const done = await run(() => api.clearOldInstances(mcpUrl, chosen.map((one) => one.pool), keep), undefined);
-    onChanged();
-    if (done === undefined) return false;
-    const bad = done.filter((one) => !one.ok);
-    if (bad.length === 0) return true;
-    setFailed(bad);
-    setList((all) => (all ?? []).filter((one) => !done.some((gone) => gone.ok && gone.pool === one.pool)));
-    return false;
+    notify('ok', t.running.oldBegun(chosen.length));
+    void run(() => api.clearOldInstances(mcpUrl, chosen.map((one) => one.pool), keep), undefined).then((done) => {
+      onChanged();
+      if (done === undefined) return;
+      const bad = done.filter((one) => !one.ok);
+      if (bad.length < done.length) notify('ok', t.running.oldDone(done.length - bad.length));
+      if (bad.length > 0) notify('danger', bad.map((one) => t.running.oldFailed(one.pool, one.code === 'IN_USE' ? t.running.oldInUse : one.error ?? '')).join(' '));
+    });
+    return true;
   };
   return (
     <ConfirmDialog title={t.running.oldTitle} message={t.running.oldMessage} confirmLabel={list === null ? t.running.oldLooking : t.running.oldConfirm(chosen.length, gigabytes(keep ? sum('bytes') - sum('session_bytes') : sum('bytes')))} onClose={onClose} onConfirm={clear}>
@@ -687,7 +698,6 @@ function OldInstances({ mcpUrl, onClose, onChanged }: { mcpUrl: string; onClose:
           <span>{t.running.oldKeep}<span className="muted small"> {keep ? t.running.oldKeepOn : t.running.oldKeepOff(sum('sessions'))}</span></span>
         </span>
       )}
-      {failed.map((one) => <p key={one.pool} className="small run-link-problem">{t.running.oldFailed(one.pool, one.code === 'IN_USE' ? t.running.oldInUse : one.error ?? '')}</p>)}
     </ConfirmDialog>
   );
 }
@@ -707,7 +717,7 @@ function AccountGroup({ group, perAccount, keep, onChanged }: { group: Account[]
   const names = group.map((entry) => (entry.pool === 'default' ? t.running.poolDefault : entry.pool)).join(' · ');
   const linked = [
     first.plan,
-    first.quota !== undefined ? `${t.running.accountLeft(first.quota.left_percent)}${first.quota.resets_at ? ` · ${t.running.accountResets(formatFullTime(first.quota.resets_at, t.dateLocale))}` : ''}` : undefined,
+    first.quota !== undefined ? quotaInFull(first.quota, t) : undefined,
     first.balance !== undefined ? t.running.accountBalance(first.balance) : undefined,
     first.weight !== undefined ? t.running.weightShort(first.weight) : undefined,
   ].filter((part): part is string => part !== undefined && part !== '');
@@ -762,7 +772,7 @@ function AccountRow({ account, perAccount, keep, onChanged, folder = false, repl
   const linked = [
     account.account,
     account.plan,
-    account.quota !== undefined ? `${t.running.accountLeft(account.quota.left_percent)}${account.quota.resets_at ? ` · ${t.running.accountResets(formatFullTime(account.quota.resets_at, t.dateLocale))}` : ''}${account.quota.told_at !== undefined ? ` · ${t.running.quotaTold(formatFullTime(account.quota.told_at, t.dateLocale))}` : ''}` : undefined,
+    account.quota !== undefined ? `${quotaInFull(account.quota, t)}${account.quota.told_at !== undefined ? ` · ${t.running.quotaTold(formatFullTime(account.quota.told_at, t.dateLocale))}` : ''}` : undefined,
     account.weight !== undefined ? t.running.weightShort(account.weight) : undefined,
     account.balance !== undefined ? t.running.accountBalance(account.balance) : undefined,
     account.shares_account_with !== undefined ? t.running.accountShared(account.shares_account_with.join(', ')) : undefined,
@@ -1295,6 +1305,8 @@ export function RunningView() {
             })}
           </ul>
         </section>
+
+        <ProgramsCard />
 
         <Accounts load={view.load} onChanged={() => setAsked((value) => value + 1)} />
 

@@ -22,10 +22,12 @@
 //   node scripts/acm-admin.mjs get|post|put <path> [json | @file]
 //
 // Options: --data-dir DIR (default %USERPROFILE%\.acm), --core-port N (default 8766), --mcp-port N (default 8765).
+import '../src/mcp/loopback.mjs';
 import { spawn } from 'node:child_process';
 import { mkdirSync, openSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { turnLog } from '../src/mcp/log-file.mjs';
 import { resolveDataDir } from '../src/mcp/paths.mjs';
 
 const argv = process.argv.slice(2);
@@ -58,7 +60,6 @@ const PRESETS = {
   antigravity: { agent_id: 'agt_antigravity', provider: 'google', client_kind: 'antigravity', display_name: 'Antigravity' },
   grok: { agent_id: 'agt_grok', provider: 'xai', client_kind: 'grok-bot', display_name: 'Grok Bot' },
   'grok-build': { agent_id: 'agt_grok_build', provider: 'xai-build', client_kind: 'grok-build', display_name: 'Grok Build' },
-  cursor: { agent_id: 'agt_cursor', provider: 'cursor', client_kind: 'cursor', display_name: 'Cursor' },
 };
 
 function adminToken() {
@@ -154,7 +155,7 @@ async function ensureService() {
   }
   const logFile = join(dataDir, 'logs', 'service.log');
   mkdirSync(dirname(logFile), { recursive: true });
-  const log = openSync(logFile, 'a');
+  const log = openSync(turnLog(logFile), 'a');
   spawn(process.execPath, [join(repoRoot, 'src', 'mcp', 'server.mjs'), '--data-dir', dataDir, '--mcp-port', mcpPort, '--core-port', corePort], {
     cwd: repoRoot,
     detached: true,

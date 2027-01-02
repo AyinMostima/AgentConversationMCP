@@ -140,6 +140,8 @@ public:
         std::string key;                   // the same for every folder that runs under one account
         std::optional<std::int64_t> left;  // percent left of the quota window that is tightest
         std::string resets_at;             // when that window starts anew
+        std::int64_t window_minutes = 0;   // how long that window is; 0 where the tool does not say
+        std::int64_t reset_credits = 0;    // how often its quota can be reset at once, by the operator in the tool
         std::string balance;               // what is left on a prepaid key, as the tool says it
         bool current = false;              // the one the tool itself has selected for the application
         std::string problem;               // why there is no reading of its quota: "failed", "stale" or "old"
@@ -149,7 +151,7 @@ public:
         std::string sign_in_until;         // its sign-in is an outdated copy, which serves until then
     };
     // Gateway: {source, accounts: [{app, pool, home?, key?, ...}], known: [{app, key, account?,
-    // plan?, left?, resets_at?, balance?, current?}], problem?}. `known` is every account the
+    // plan?, left?, resets_at?, window_minutes?, reset_credits?, balance?, current?}], problem?}. `known` is every account the
     // tool manages; `accounts` says which of its folders runs under which of them (an entry
     // may carry the same fields itself, for an account that is not among the known ones).
     // Replaces what was told before. A folder that is new is put on record. For an
@@ -157,6 +159,8 @@ public:
     // somebody wrote something down about it. Returns link_state(). Must be called inside
     // the caller's open transaction.
     json link(const json& args);
+    // {left_percent, resets_at, window_minutes?, reset_credits?} of a reading that has `left`.
+    static json quota_view(const Linked& linked);
     // What the tool says about the account of a folder; for "default", about the account
     // the operator said the usual one is.
     std::optional<Linked> linked(std::string_view app, std::string_view pool);

@@ -96,8 +96,12 @@ public:
     static constexpr std::int64_t kMaxFailures = 3;
     static constexpr std::int64_t kLostSeconds = 900;
 
-    Delivery(Database& database, EventLog& events, Clock clock)
-        : database_(database), events_(events), clock_(clock), windows_(database, events, clock) {}
+    // The names of the programs running on this computer, in small letters.
+    using Programs = std::function<std::set<std::string>()>;
+    static std::set<std::string> running_programs();
+
+    Delivery(Database& database, EventLog& events, Clock clock, Programs programs = running_programs)
+        : database_(database), events_(events), clock_(clock), windows_(database, events, clock), programs_(std::move(programs)) {}
 
     // Hook program: {event, client?, client_session?, cwd?, watch_id?, fresh?, peek?}.
     // Returns {window, count, urgent, more, text, messages, superseded}. `text`
@@ -170,6 +174,8 @@ private:
     // that another session sent to everybody interrupts nobody: it waits for each
     // window's next prompt.
     std::vector<Pending> interrupting(std::string_view session_id, std::string_view window_id, std::int64_t floor);
+    /** The window that takes what is for the session as such; empty when it has none. */
+    std::string front_window(std::string_view session_id);
     std::int64_t last_rowid();
     static std::string compose(const std::vector<Pending>& listed, std::int64_t more, std::string_view route,
                                std::string_view window_name);
@@ -179,6 +185,7 @@ private:
     EventLog& events_;
     Clock clock_;
     Windows windows_;
+    Programs programs_;
 };
 
 }  // namespace acm

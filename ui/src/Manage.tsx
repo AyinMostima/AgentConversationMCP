@@ -404,7 +404,7 @@ function MessagesTab() {
                 <td className="num muted small">{message.sequence}</td>
                 <td>
                   <div className="bulk-message">
-                    <span className="bulk-who">{message.sender.kind === 'operator' ? t.common.operator : message.from_window?.name ?? message.sender.label ?? message.sender.display_name}</span>
+                    <span className="bulk-who">{message.sender.kind === 'operator' ? t.common.operator : message.sender.kind === 'service' ? t.common.service : message.from_window?.name ?? message.sender.label ?? message.sender.display_name}</span>
                     {message.urgent && <span className="tag">{t.overview.urgent}</span>}
                     {message.context !== null && <span className="tag">{t.workspace.contextLabel[message.context]}</span>}
                     <span className="bulk-snippet">{message.body.replace(/\s+/g, ' ').slice(0, 160)}</span>

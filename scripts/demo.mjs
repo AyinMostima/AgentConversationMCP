@@ -10,7 +10,7 @@
 // All demo files stay under .data/demo and can be deleted at any time.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -257,8 +257,133 @@ const COPY = {
   },
 }[lang];
 
+// ---- who wrote where, for the page of folders: read by the service when it starts -----------
+if (fresh) {
+  const box = join(dataDir, 'places');
+  mkdirSync(join(box, 'ledger'), { recursive: true });
+  mkdirSync(join(dataDir, 'exec'), { recursive: true });
+  const pad = (value) => String(value).padStart(2, '0');
+  const hoursAgo = (count) => new Date(Date.now() - count * 3_600_000);
+  const dayName = (at) => `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+  const days = new Map();
+  const wrote = (who, path, hours, counts, via, subs = []) => {
+    for (const ago of hours) {
+      const at = hoursAgo(ago);
+      const day = days.get(dayName(at)) ?? days.set(dayName(at), { rows: new Map(), made: {}, free: {} }).get(dayName(at));
+      const folder = path.replaceAll('\\', '/').toLowerCase();
+      const id = [who.client, who.session, '', folder].join('|');
+      const row = day.rows.get(id) ?? { id, ...who, folder, path, hours: {}, via: {}, subs };
+      row.hours[at.getHours()] = (row.hours[at.getHours()] ?? 0) + 1 + ((ago * 7) % 5);
+      for (const [name, count] of Object.entries(counts)) row[name] = (row[name] ?? 0) + count;
+      for (const name of via) row.via[name] = (row.via[name] ?? 0) + 1;
+      const iso = at.toISOString();
+      if (row.first === undefined || iso < row.first) row.first = iso;
+      if (row.last === undefined || iso > row.last) row.last = iso;
+      day.rows.set(id, row);
+    }
+  };
+  const lead = { client: 'claude', session: 'demo-claude-1', window: 'claude' };
+  const builder = { client: 'codex', session: 'demo-codex-1', window: 'codex' };
+  const checker = { client: 'antigravity', session: 'demo-agy-1', window: 'checker' };
+  wrote(lead, 'D:\\work\\sensors\\clean-v3', [0.2, 1, 2, 3, 5, 6, 9, 27, 30, 52, 75, 76], { writes: 9, makes: 1 }, ['Write', 'python'], ['sub-1', 'sub-2']);
+  wrote(lead, 'D:\\work\\report\\figures', [2, 3, 28, 53], { writes: 4, runs: 1 }, ['python']);
+  wrote(builder, 'D:\\work\\sensors\\clean-v3\\review', [0.5, 1, 4, 5, 29, 100], { writes: 6, removes: 1 }, ['apply_patch']);
+  wrote(builder, 'D:\\work\\sensors\\clean-v3\\tables', [1, 4], { writes: 3 }, ['apply_patch', 'node']);
+  wrote(builder, 'D:\\scratch\\bench', [4, 5], { writes: 2, makes: 1, runs: 2 }, ['cmake']);
+  wrote(checker, 'D:\\data\\sensors-2025', [6, 7, 31, 54], { writes: 1 }, ['write_to_file']);
+  // Two folders that were made and left: a renamed copy and one nobody registered.
+  for (const name of ['clean_backup_0712', 'tmp_plots']) {
+    const left = join(projectRoot, 'left', name);
+    mkdirSync(left, { recursive: true });
+    writeFileSync(join(left, 'notes.txt'), 'left over\n');
+    const at = hoursAgo(30);
+    (days.get(dayName(at)) ?? days.set(dayName(at), { rows: new Map(), made: {}, free: {} }).get(dayName(at))).made[left.replaceAll('\\', '/').toLowerCase()] = { at: at.toISOString(), client: 'codex', session: 'demo-codex-1', window: 'codex', via: 'robocopy' };
+  }
+  for (let ago = 13; ago >= 0; ago -= 1) {
+    const name = dayName(hoursAgo(ago * 24));
+    const day = days.get(name) ?? days.set(name, { rows: new Map(), made: {}, free: {} }).get(name);
+    day.free = { 'C:': 96 - ago * 1.4, 'F:': 410 - ((ago * 37) % 90) };
+    if (day.rows.size === 0) wrote(lead, 'D:\\work\\sensors\\clean-v3', [ago * 24 + 0.1], { writes: 6 + ((ago * 11) % 17) }, ['Write']);
+  }
+  for (const [day, kept] of days) writeFileSync(join(box, 'ledger', `${day}.json`), JSON.stringify({ day, rows: [...kept.rows.values()], made: kept.made, free: kept.free, done: [] }));
+  const job = (name, ago, more) => ({ run_id: `exec-demo-${name}`, name, target: 'hpc:pi@demo', state: 'done', exit: 0, started_at: hoursAgo(ago).toISOString(), ended_at: hoursAgo(ago - 1).toISOString(), run_dir: `/lustre/home/demo/agora/work/exec-demo-${name}`, owner: { window: 'claude' }, settled: true, ...more });
+  writeFileSync(join(dataDir, 'exec', 'jobs.json'), JSON.stringify([
+    job('clean-july', 6, { results: 'b2:demo/20_CORE/sensors/clean-july', check: { verified: true, kept_at: 'b2:demo/20_CORE/sensors/clean-july' }, cleanup: { removed: true } }),
+    job('fit-trial', 20, { exit: 2, state: 'failed', results: 'b2:demo/50_RUNS/sensors/fit-trial' }),
+  ]));
+  writeFileSync(join(box, 'tasks.json'), JSON.stringify({ at: new Date().toISOString(), tasks: [['\\Sensors nightly import', ['d:/work/sensors/clean-v3/import.ps1']]] }));
+}
+
+// ---- how full the folders are, and programs that have been seen for a while -----------------
+if (fresh) {
+  const GB = 1024 ** 3;
+  const box = join(dataDir, 'places');
+  mkdirSync(join(box, 'survey'), { recursive: true });
+  const at = (hours) => Math.floor((Date.now() - hours * 3_600_000) / 1000);
+  const node = (n, size, f, hours, k = []) => ({ n, b: Math.round(size * GB), o: 0, f, d: k.length, t: at(hours), ...(k.length > 0 ? { k } : {}) });
+  const counted = (path, ago, tree, before) => {
+    const key = path.replaceAll('\\', '/').toLowerCase().replace(/\/$/, '');
+    writeFileSync(join(box, 'survey', `${createHash('sha1').update(key).digest('hex').slice(0, 16)}.json`), JSON.stringify({ key, at: Date.now() - ago * 3_600_000, took: 2400, tree, denied: [], before: { at: Date.now() - (ago + 168) * 3_600_000, bytes: Math.round(before * GB) } }));
+  };
+  counted('D:\\work', 3, node('', 71.6, 26_900, 0.2, [
+    node('sensors', 52.1, 17_400, 0.2, [node('clean-v3', 2.4, 812, 0.2), node('clean-v2', 1.8, 700, 480), node('raw', 47.9, 15_888, 90)]), node('report', 19.5, 9_500, 2, [node('old-copy', 11.7, 9_120, 900), node('figures', 5.1, 260, 2), node('tables', 2.7, 120, 30)]),
+  ]), 58.3);
+  counted(projectRoot, 20, node('', 0.01, 24, 20, [node('left', 0.005, 2, 30)]), 0.01);
+  // The same numbers as scripts/demo-tools.mjs gives them.
+  const day = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+  const id = (pid, hours = 3) => `${pid}:${day - hours * 3_600_000 + pid}`;
+  const minutes = Array.from({ length: 30 }, (_, n) => Date.now() - (30 - n) * 60_000);
+  writeFileSync(join(box, 'programs.json'), JSON.stringify({
+    still: Object.fromEntries([[id(250, 30), 9], [id(260, 52), 20], [id(270, 41), 31]].map(([name, hours]) => [name, { at: Date.now() - hours * 3_600_000, cpu_ms: 8200, moved: 4_000_000 }])),
+    points: { [id(210)]: minutes.map((each, n) => [each, 42 + ((n * 7) % 15), 0]), [id(220)]: minutes.map((each, n) => [each, 5 + (n % 4), 60 + ((n * 11) % 27)]), [id(230)]: minutes.map((each, n) => [each, 1 + (n % 5), 0]) },
+    meter: minutes.map((each, n) => [each, 58 + ((n * 13) % 24), 64 + ((n * 7) % 25), (33 + (n % 6)) * GB]), told: {}, spared: {},
+  }));
+}
+
 // ---- service ---------------------------------------------------------------
-const service = spawn(process.execPath, [join(repoRoot, 'src', 'mcp', 'server.mjs'), '--data-dir', dataDir, '--mcp-port', mcpPort, '--core-port', corePort], { stdio: 'inherit' });
+// ---- old conversations: a home folder of the demo's own, with sizes written larger than the files -----------
+const oldHome = join(dataDir, 'home');
+if (fresh) {
+  const day = 86_400_000;
+  const items = [];
+  let count = 0;
+  const number = () => `00000000-0000-4000-8000-${String(count += 1).padStart(12, '0')}`;
+  const put = (path, age) => { const at = join(oldHome, path); mkdirSync(join(at, '..'), { recursive: true }); writeFileSync(at, 'demo'); const when = new Date(Date.now() - age * day); utimesSync(at, when, when); return statSync(at).mtimeMs; };
+  const add = (g, path, size, age, more = {}) => {
+    const inner = /\.\w+$/.test(path) ? path : join(path, 'summary.json');
+    const seen = put(inner, age);
+    items.push({ g, id: number(), path: join(oldHome, path), paths: [join(oldHome, path)], bytes: Math.round(size * 1024 ** 3), files: 1, seen, last: seen, ...more });
+  };
+  const talks = lang === 'zh' ? ['传感器数据清洗方案', '七月报告图表', '部署脚本排错', '会议纪要整理', '字段命名讨论', '接口测试'] : ['Plan for cleaning the readings', 'Charts for the July report', 'Fixing the deploy script', 'Meeting notes', 'Naming the fields', 'Trying the API'];
+  for (let n = 0; n < 34; n += 1) {
+    const age = 3 + ((n * 23) % 190);
+    add('claude-tasks', `.claude/projects/D--work-sensors/${number()}/subagents/agent-demo${n}.jsonl`, 0.02 + (n % 7) * 0.05, age, { cwd: 'D:\\work\\sensors' });
+    add('codex-tasks', `.codex/sessions/2026/${String(1 + (n % 12)).padStart(2, '0')}/01/rollout-2026-01-01T00-00-00-${number()}.jsonl`, 0.1 + (n % 9) * 0.17, age, { cwd: n % 2 === 0 ? 'D:\\work\\sensors' : 'D:\\work\\report' });
+    if (n % 2 === 0) add('agy-tasks', `.gemini/antigravity-cli/conversations/${number()}.db`, 0.05 + (n % 5) * 0.12, age);
+    if (n % 3 === 0) add('grok-tasks', `.grok/sessions/D%3A/${number()}`, 0.01 + (n % 4) * 0.02, age, { cwd: 'D:\\work\\report' });
+    if (n % 2 === 1) add('claude-talks', `.claude/projects/D--work-report/${number()}.jsonl`, 0.1 + (n % 6) * 0.14, age + 30, { title: talks[n % 6], cwd: 'D:\\work\\report', ...(n === 5 ? { open: true } : {}) });
+    if (n % 4 === 1) add('codex-talks', `.codex/sessions/2026/02/02/rollout-2026-02-02T00-00-00-${number()}.jsonl`, 0.05 + (n % 5) * 0.06, age + 30, { title: talks[(n + 2) % 6], cwd: 'D:\\work\\sensors', ...(n === 9 ? { pin: true } : {}) });
+    if (n % 5 === 1) add('agy-talks', `.gemini/antigravity/conversations/${number()}.db`, 0.2 + (n % 3) * 0.4, age + 30, { title: talks[(n + 4) % 6] });
+  }
+  for (const [path, size, title] of [['AppData/Local/pip/cache', 1.9, 'pip'], ['AppData/Local/npm-cache/_cacache', 0.8, 'npm']]) add('caches', path, size, 4, { title });
+  // Logs of the programs, one entry for each day of each program, as the look finds them.
+  const logDirs = { Claude: '.claude/debug', Codex: '.codex/log', Grok: '.grok/logs', Antigravity: '.gemini/antigravity-cli/log', npm: 'AppData/Local/npm-cache/_logs' };
+  for (const [n, [what, age, size]] of [['Claude', 1, 0.04], ['Codex', 2, 0.31], ['Codex', 9, 0.22], ['Claude', 17, 0.12], ['Codex', 19, 0.64], ['Grok', 21, 0.03], ['Antigravity', 26, 0.09], ['npm', 33, 0.02], ['Codex', 41, 0.48], ['Claude', 58, 0.07]].entries()) {
+    const seen = put(`${logDirs[what]}/demo-${n}.log`, age);
+    const dayOf = new Date(seen).toISOString().slice(0, 10);
+    const dir = join(oldHome, logDirs[what]);
+    items.push({ g: 'logs', id: `${what} ${dayOf}`, path: join(dir, `(${dayOf})`), paths: [dir], day: dayOf, title: what, bytes: Math.round(size * 1024 ** 3), files: 1 + (n % 4), seen, last: seen });
+  }
+  const box = join(dataDir, 'places', 'old');
+  mkdirSync(box, { recursive: true });
+  // One group is cleared by itself; it was, a few hours ago, so that nothing goes while the demo is looked at.
+  writeFileSync(join(box, 'did.json'), JSON.stringify({ 'grok-tasks': Date.now() - 3 * 3_600_000 }));
+  writeFileSync(join(box, 'list.json'), JSON.stringify({ at: new Date(Date.now() - 50 * 60_000).toISOString(), items, unclear: {}, faults: [] }));
+  writeFileSync(join(box, 'asked.json'), JSON.stringify({ 'agy-tasks': { by: 'checker', at: new Date(Date.now() - 2 * 3_600_000).toISOString(), items: 9, gb: 2.3 } }));
+  writeFileSync(join(box, 'runs.json'), JSON.stringify([{ run: 'old_20260101T000000', at: new Date(Date.now() - 9 * day).toISOString(), by: 'operator', groups: ['codex-tasks'], removed: 1284, gb: 12.6, stays: { 'used again': 3 } }]));
+}
+
+const service = spawn(process.execPath, [join(repoRoot, 'src', 'mcp', 'server.mjs'), '--data-dir', dataDir, '--mcp-port', mcpPort, '--core-port', corePort], { stdio: 'inherit', env: { ...process.env, ACM_OLD_HOME: oldHome, ACM_DEMO_TOOLS: join(repoRoot, 'scripts', 'demo-tools.mjs'), ACM_DEMO_DIR: dataDir, ACM_CORE_EXE: process.env.ACM_CORE_EXE ?? join(repoRoot, 'build', 'windows-dev', 'RelWithDebInfo', 'acm-core.exe') } });
 service.on('exit', (code) => process.exit(code ?? 0));
 for (let attempt = 0; ; attempt += 1) {
   try {
@@ -449,6 +574,28 @@ async function seed() {
   await admin('PUT', '/api/v1/settings', { agent_channels: false });
   await tool(clients.codex1, 'propose_conversation', { task_code: 'DATA-016', title: COPY.propTitle, goal: COPY.propGoal, member_session_ids: [sessions.claude] });
 
+  // The demo's own two projects: nothing of this computer is read. What was left behind is only told, so that the page has something to show.
+  await admin('POST', '/api/v1/places/policy', { policy: { imported: Array.from({ length: 64 }, (_, at) => ({ path: `drive:DRIVE/10_RAW/${at < 2 ? 'moved_away' : 'inputs'}/part_${String(at + 1).padStart(2, '0')}`, level: at % 3 === 0 ? 'final' : 'keep', note: 'input data' })), areas: [{ path: projectRoot, mode: 'write' }, { path: 'F:\\archive', mode: 'read' }], space: { 'D:': 80, 'F:': 200 }, programs: { idle: 'tell' }, old: { 'grok-tasks': { by: 'auto' } }, work_roots: ['D:\\work'], projects: [{ name: 'sensors', path: 'D:\\work\\sensors' }, { name: 'report', path: 'D:\\work\\report' }], read_too: [] } });
+  // Working folders: one in use, one done, one overdue, one nobody claims, one that only the operator may let go.
+  const folder = (fields) => admin('POST', '/api/v1/places/add', { store: 'local', ...fields, location_key: fields.location.replaceAll('\\', '/').toLowerCase() });
+  const day = 86_400_000;
+  const owner = { session_id: sessions.claude, name: 'claude' };
+  const gb = (count) => Math.round(count * 1024 ** 3);
+  await folder({ location: 'D:\\work\\sensors\\clean-v3', kind: 'work', state: 'open', project: 'sensors', purpose: COPY.goal.slice(0, 60), owner, bytes: gb(2.4), files: 812, expires_at: new Date(Date.now() + 9 * day).toISOString() });
+  await folder({ location: 'D:\\work\\sensors\\clean-v3\\review', kind: 'work', state: 'open', project: 'sensors', owner: { session_id: sessions.codex1, name: 'codex' }, bytes: gb(0.2), files: 40 });
+  await folder({ location: 'D:\\work\\report\\figures', kind: 'trial', state: 'open', project: 'report', owner, bytes: gb(5.1), files: 260, expires_at: new Date(Date.now() - 2 * day).toISOString() });
+  // Over for a while: a folder here and a run on the supercomputer.
+  await folder({ location: 'D:\\work\\sensors\\clean-v2', kind: 'work', state: 'closed', closed_at: new Date(Date.now() - 20 * day).toISOString(), project: 'sensors', purpose: 'clean-v2', owner, bytes: gb(1.8), files: 700 });
+  await admin('POST', '/api/v1/places/add', { store: 'hpc', location: 'hpc:pi:/work/demo/agora/work/exec-demo-7', location_key: 'hpc:pi:/work/demo/agora/work/exec-demo-7', kind: 'trial', state: 'closed', closed_at: new Date(Date.now() - 12 * day).toISOString(), project: 'sensors', purpose: 'fit-july', owner, bytes: gb(3.4), files: 96, data: { run: 'exec-demo-7' } });
+  await folder({ location: 'D:\\work\\report\\old-copy', kind: 'work', state: 'open', project: 'report', bytes: gb(11.7), files: 9120 });
+  await folder({ location: 'D:\\data\\sensors-2025', kind: 'work', state: 'asking', transition: true, project: 'sensors', bytes: gb(48.3), files: 15200, data: { ask: { plan_id: 'pln_0000000000', by: 'claude', at: new Date().toISOString(), why: ['it was there before it was registered', '14 file(s), 1.2 GB, are only here'] } } });
+
+  // More that waits for the operator, and two requests to change the settings.
+  const waiting = [['sensors', 'runs\\sweep-0614', 21.4, 3120], ['sensors', 'runs\\sweep-0702', 14.9, 2208], ['report', 'drafts-before-review', 3.2, 410], ['report', 'figures-2025', 8.8, 690], ['', 'tmp-export', 0.9, 37]];
+  for (const [project, name, size, files] of waiting) await folder({ location: `D:\\work\\${project === '' ? name : `${project}\\${name}`}`, kind: 'work', state: 'asking', transition: true, ...(project === '' ? {} : { project }), bytes: gb(size), files, data: { ask: { plan_id: 'pln_0000000000', by: 'codex', at: new Date().toISOString(), why: ['nobody is registered for it', 'its files lie nowhere else'] } } });
+  await tool(clients.codex1, 'place', { op: 'config', args: { set: { days: { work: 30 } }, reason: lang === 'zh' ? '拟合要跑三周，14 天到期太早' : 'The fit runs for three weeks; 14 days are over too soon' } });
+  await tool(clients.codex1, 'place', { op: 'config', args: { set: { rules: { root: 'warn' } }, reason: lang === 'zh' ? '需要在 D 盘根目录放一个共享入口' : 'A shared entry is needed in the root of D' } });
+
   for (const client of Object.values(clients)) {
     await client.close().catch(() => undefined);
   }
@@ -463,7 +610,7 @@ if (state.projects.length === 0) {
   console.log('[OK] demo data already present; run with --fresh to recreate it');
 }
 console.log(`[OK] open the console: ${coreUrl}/#token=${adminToken}`);
-console.log('[OK] stop it from another terminal with: node scripts/acm-admin.mjs stop --data-dir .data/demo');
+console.log(`[OK] stop it from another terminal with: node scripts/acm-admin.mjs stop --data-dir .data/demo --mcp-port ${mcpPort} --core-port ${corePort}`);
 
 async function shutdown() {
   await fetch(`http://127.0.0.1:${mcpPort}/shutdown`, { method: 'POST', headers: { 'x-acm-admin-token': adminToken } }).catch(() => service.kill());

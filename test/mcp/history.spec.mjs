@@ -171,6 +171,11 @@ describe('the model behind a message, and what one sender wrote', { concurrency:
     assert.equal(console_.total, 1);
     assert.equal(console_.messages[0].body, 'From the console.');
     assert.equal(console_.messages[0].sender.kind, 'operator');
+    // A notice of the service itself is told apart, for the console, the statistics and the sessions.
+    const notice = await service.admin('POST', `/api/v1/conversations/${lobby}/messages`, { body: '[hpc] A copy ended.', idempotency_key: 'hpc-cp_1-done' });
+    assert.equal(notice.sender.kind, 'service');
+    assert.equal((await service.admin('GET', '/api/v1/agents/operator/messages')).total, 1);
+    assert.deepEqual((await service.admin('GET', '/api/v1/agents/service/messages')).messages.map((message) => message.body), ['[hpc] A copy ended.']);
     // Nobody: an empty list, not an error.
     assert.equal((await service.admin('GET', '/api/v1/agents/agt_nobody/messages')).total, 0);
   });

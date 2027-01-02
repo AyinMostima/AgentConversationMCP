@@ -20,7 +20,7 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const installer = join(repoRoot, 'connectors', 'colab-playground', 'install.mjs');
 const base = mkdtempSync(join(tmpdir(), `colab-install-${randomBytes(4).toString('hex')}-`));
 const home = join(base, 'home');
-const FILE_CLIENTS = ['codex', 'antigravity', 'grok-build', 'cursor'];
+const FILE_CLIENTS = ['codex', 'antigravity', 'grok-build'];
 
 async function install(...args) {
   const { stdout } = await promisify(execFile)(process.execPath, [installer, '--home', home, ...args]);
@@ -38,7 +38,7 @@ describe('Colab Playground connector installer', { concurrency: false }, () => {
   it('skips a client that was never run here', async () => {
     mkdirSync(home, { recursive: true });
     const out = await install(...FILE_CLIENTS);
-    assert.equal((out.match(/\[SKIP\]/g) ?? []).length, 4);
+    assert.equal((out.match(/\[SKIP\]/g) ?? []).length, 3);
     assert.deepEqual(readdirSync(home), []);
   });
 
@@ -46,31 +46,30 @@ describe('Colab Playground connector installer', { concurrency: false }, () => {
     mkdirSync(join(home, '.codex'), { recursive: true });
     mkdirSync(join(home, '.gemini', 'config'), { recursive: true });
     mkdirSync(join(home, '.grok'), { recursive: true });
-    mkdirSync(join(home, '.cursor'), { recursive: true });
     writeFileSync(join(home, '.codex', 'config.toml'), codexBefore);
-    writeFileSync(join(home, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: { other: otherServer } }, null, 2));
+    writeFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { other: otherServer } }, null, 2));
     const out = await install(...FILE_CLIENTS);
-    assert.equal((out.match(/\[OK\]/g) ?? []).length, 4, out);
+    assert.equal((out.match(/\[OK\]/g) ?? []).length, 3, out);
 
     const codex = readFileSync(join(home, '.codex', 'config.toml'), 'utf8');
     assert.ok(codex.startsWith(codexBefore.trimEnd()), 'what was there is kept, the acm entry included');
     assert.match(codex, /\[mcp_servers\.colab-playground\]\ncommand = '[^']+'\nargs = \[\n {2}'[^']*connectors[\\/]colab-playground[\\/]server\.mjs',\n\]/);
     assert.match(readFileSync(join(home, '.grok', 'config.toml'), 'utf8'), /^\[mcp_servers\.colab-playground\]/);
-    for (const file of [join(home, '.gemini', 'config', 'mcp_config.json'), join(home, '.cursor', 'mcp.json')]) {
+    for (const file of [join(home, '.gemini', 'config', 'mcp_config.json')]) {
       const entry = JSON.parse(readFileSync(file, 'utf8')).mcpServers['colab-playground'];
       assert.equal(entry.command, process.execPath);
       assert.deepEqual(entry.args, [join(repoRoot, 'connectors', 'colab-playground', 'server.mjs')]);
       // No client's name and no credential: copied into another application's settings it is still right.
       assert.ok(!/--client|token|secret/i.test(JSON.stringify(entry)));
     }
-    assert.deepEqual(JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers.other, otherServer);
+    assert.deepEqual(JSON.parse(readFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers.other, otherServer);
     // The file that was changed has a backup; the ones that were created have none.
     assert.equal(readdirSync(join(home, '.codex')).filter((name) => name.includes('.bak-colab-')).length, 1);
     assert.equal(readdirSync(join(home, '.grok')).filter((name) => name.includes('.bak-colab-')).length, 0);
   });
 
   it('starts as a working MCP server from the installed entry', async () => {
-    const entry = JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers['colab-playground'];
+    const entry = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers['colab-playground'];
     // In a user folder where the app is not installed and none is looked for elsewhere.
     const env = { SystemRoot: process.env.SystemRoot ?? '', PATH: process.env.PATH ?? '', USERPROFILE: join(base, 'nobody'), HOME: join(base, 'nobody'), COLAB_PLAYGROUND_EXE: join(base, 'nobody', 'colab-playground.exe') };
     const agent = new Client({ name: 'installed-entry', version: '0' });
@@ -86,11 +85,10 @@ describe('Colab Playground connector installer', { concurrency: false }, () => {
   });
 
   it('changes nothing when run again, and removes only its own entry', async () => {
-    assert.equal(((await install(...FILE_CLIENTS)).match(/unchanged/g) ?? []).length, 4);
+    assert.equal(((await install(...FILE_CLIENTS)).match(/unchanged/g) ?? []).length, 3);
     await install('--remove', ...FILE_CLIENTS);
     assert.equal(readFileSync(join(home, '.codex', 'config.toml'), 'utf8').trimEnd(), codexBefore.trimEnd());
-    assert.deepEqual(JSON.parse(readFileSync(join(home, '.cursor', 'mcp.json'), 'utf8')).mcpServers, { other: otherServer });
-    assert.deepEqual(JSON.parse(readFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers, {});
+    assert.deepEqual(JSON.parse(readFileSync(join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers, { other: otherServer });
     assert.ok(existsSync(join(home, '.grok', 'config.toml')));
     assert.ok(!readFileSync(join(home, '.grok', 'config.toml'), 'utf8').includes('colab-playground'));
   });

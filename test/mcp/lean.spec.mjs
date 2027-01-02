@@ -38,7 +38,7 @@ const TOOL_LIST_BYTES = 39600;
 // The tool list as of this contract number. A client keeps the list it was given until its bridge tells it the
 // number changed: a tool added, removed or changed without a new number is one no running session ever sees.
 // When this fails: raise TOOL_CONTRACT (src/mcp/tools.mjs) and kToolContract (src/core/control_service.hpp), then put both here.
-const TOOL_LIST_AS_OF = { contract: 24, digest: '5bd696587370e389' };
+const TOOL_LIST_AS_OF = { contract: 27, digest: 'fd696bc59e28f6fc' };
 const DESCRIPTION_BYTES = 1100;
 
 const runId = randomBytes(4).toString('hex');
@@ -100,7 +100,7 @@ describe('what a session is handed stays lean', { concurrency: false }, () => {
       assert.ok(instructions.includes(word), `the instructions name ${word}`);
     }
     const { tools } = await codex.listTools();
-    assert.equal(tools.length, 38);
+    assert.equal(tools.length, 39);
     assert.ok(bytes(tools) <= TOOL_LIST_BYTES, `the tool list is ${bytes(tools)} bytes`);
     for (const listed of tools) {
       assert.ok(listed.description.length > 20 && bytes(listed.description) <= DESCRIPTION_BYTES, `${listed.name}: ${bytes(listed.description)} bytes of description`);

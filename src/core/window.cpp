@@ -254,12 +254,22 @@ json Windows::rename(const Session& session, const Window& window, const json& a
 
 std::vector<std::string> Windows::waiting_ids(std::string_view session_id, std::string_view window_id,
                                               std::int64_t limit, std::int64_t waited_seconds) {
+    // Nothing older than this is asked for, whoever asks: told once more by itself, so that only
+    // that part of a conversation is read and not all of it.
+    const std::string lately = to_rfc3339(clock_() - std::chrono::seconds(kWaitingSeconds));
+    const std::string owed = to_rfc3339(clock_() - std::chrono::seconds(kOwedSeconds));
+    std::string oldest = lately;
+    if (Statement since = database_.query("SELECT result_required_since FROM agent_sessions WHERE session_id = ?", session_id); since.step()) {
+        if (const auto at = since.optional_text(0)) {
+            oldest = std::min(lately, std::max(*at, owed));
+        }
+    }
     Statement rows = database_.query(
         "SELECT m.message_id FROM messages m "
         "JOIN conversations c ON c.conversation_id = m.conversation_id AND c.status = 'open' "
         "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.session_id = ?1 "
         "WHERE cm.removed_at IS NULL AND cm.can_read = 1 "
-        "AND m.kind IN ('message', 'handoff', 'decision') AND m.context >= 0 "
+        "AND m.created_at >= ?7 AND m.kind IN ('message', 'handoff', 'decision') AND m.context >= 0 "
         // What a session that owes results was asked since it does stays open for longer.
         "AND m.created_at >= CASE WHEN m.created_at >= COALESCE((SELECT result_required_since FROM agent_sessions "
         "                         WHERE session_id = ?1), '9999') THEN ?6 ELSE ?3 END "
@@ -296,9 +306,7 @@ std::vector<std::string> Windows::waiting_ids(std::string_view session_id, std::
         "                     OR o.author_window_id = ?2 "
         "                     OR (o.author_window_id IS NULL AND COALESCE(m.sender_session_id, '') <> ?1)))) "
         "ORDER BY m.rowid DESC LIMIT ?4",
-        session_id, window_id, to_rfc3339(clock_() - std::chrono::seconds(kWaitingSeconds)), limit,
-        to_rfc3339(clock_() - std::chrono::seconds(waited_seconds)),
-        to_rfc3339(clock_() - std::chrono::seconds(kOwedSeconds)));
+        session_id, window_id, lately, limit, to_rfc3339(clock_() - std::chrono::seconds(waited_seconds)), owed, oldest);
     std::vector<std::string> ids;
     while (rows.step()) {
         ids.push_back(rows.text(0));

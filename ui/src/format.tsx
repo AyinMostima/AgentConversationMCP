@@ -5,11 +5,11 @@ import type { Conversation, ReceiptStatus, SessionStatus } from './api';
 import { useI18n, type Messages } from './i18n';
 
 /** Maps a provider identifier to its desktop client dispatcher name. */
-export const CLIENT_OF_PROVIDER: Record<string, string> = { openai: 'codex', google: 'antigravity', anthropic: 'claude', 'xai-build': 'grok-build', cursor: 'cursor' };
+export const CLIENT_OF_PROVIDER: Record<string, string> = { openai: 'codex', google: 'antigravity', anthropic: 'claude', 'xai-build': 'grok-build' };
 
 /** Human-readable client label for quota and route diagnostics. */
 export function clientDisplayName(client: string): string {
-  return ({ codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude', 'grok-build': 'Grok Build', cursor: 'Cursor' } as Record<string, string>)[client] ?? client;
+  return ({ codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude', 'grok-build': 'Grok Build' } as Record<string, string>)[client] ?? client;
 }
 
 /** Display title for a conversation, including lobby and direct threads. */
@@ -65,12 +65,17 @@ const PROVIDERS: Record<string, { name: string; mark: string; tone: string }> = 
   xai: { name: 'Grok', mark: 'G', tone: 'plum' },
   // Grok Build is xAI's as well; it is a client of its own here, with a face of its own.
   'xai-build': { name: 'Grok Build', mark: 'B', tone: 'gold' },
-  cursor: { name: 'Cursor', mark: 'U', tone: 'cyan' },
 };
+
+/** What stands for this service itself where a provider is asked for: it writes notices of its own. */
+export const SERVICE = 'agora';
 
 export function providerInfo(provider: string | null, t: Messages): { name: string; mark: string; tone: string } {
   if (provider === null) {
     return { name: t.common.operator, mark: t.common.operatorMark, tone: 'accent' };
+  }
+  if (provider === SERVICE) {
+    return { name: t.common.service, mark: 'AG', tone: 'accent' };
   }
   return PROVIDERS[provider] ?? { name: provider, mark: provider.slice(0, 1).toUpperCase(), tone: 'ink' };
 }
@@ -79,7 +84,7 @@ export function providerInfo(provider: string | null, t: Messages): { name: stri
 // (ui/public/avatars: the operator's own drawings, unchanged). The operator can
 // put another picture in the place of each, or switch faces off; anything
 // without a picture keeps its monogram.
-const AVATARS: Record<string, string> = { anthropic: 'claude', openai: 'codex', google: 'antigravity', xai: 'grok', 'xai-build': 'grok-build', cursor: 'cursor', operator: 'operator' };
+const AVATARS: Record<string, string> = { anthropic: 'claude', openai: 'codex', google: 'antigravity', xai: 'grok', 'xai-build': 'grok-build', operator: 'operator' };
 
 /** Whether faces are shown, and which of them the operator replaced (slot to version). */
 export interface AvatarState {
@@ -93,6 +98,9 @@ export const avatarSlot = (provider: string | null): string => (provider === nul
 
 /** Where the face of a slot comes from, or undefined when it has none. */
 export function avatarSource(slot: string, state: AvatarState): string | undefined {
+  if (slot === SERVICE) {
+    return '/logo.svg';
+  }
   const version = state.custom[slot];
   if (version !== undefined) {
     return `/avatars/custom/${slot}?v=${encodeURIComponent(version)}`;
@@ -200,10 +208,10 @@ export function useBusy(): [boolean, <T>(work: Promise<T>) => Promise<T>] {
 }
 
 /** Button that disables itself and displays a spinner while its async action runs. */
-export function ActionButton({ onAction, className = 'btn', disabled = false, title, children }: { onAction: () => unknown; className?: string; disabled?: boolean; title?: string; children: ReactNode }) {
+export function ActionButton({ onAction, className = 'btn', disabled = false, title, label, children }: { onAction: () => unknown; className?: string; disabled?: boolean; title?: string; /** Said in place of what it shows, where several look alike. */ label?: string; children: ReactNode }) {
   const [busy, track] = useBusy();
   return (
-    <button type="button" className={`${className} ${busy ? 'is-busy' : ''}`} disabled={disabled || busy} aria-busy={busy} title={title} onClick={() => void track(Promise.resolve(onAction()))}>
+    <button type="button" className={`${className} ${busy ? 'is-busy' : ''}`} disabled={disabled || busy} aria-busy={busy} title={title} aria-label={label} onClick={() => void track(Promise.resolve(onAction()))}>
       {children}
     </button>
   );

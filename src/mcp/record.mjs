@@ -10,14 +10,71 @@
 //
 // Only the model name and the time of the entry are taken; nothing else of the
 // conversation is kept, and nothing leaves this machine.
-import { closeSync, existsSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 // How much of the end of a record is read unless the caller allows more, and in
 // pieces of what size.
 const RECORD_TAIL_BYTES = 4 * 1024 * 1024;
-const PIECE_BYTES = 4 * 1024 * 1024;
+const PIECE_BYTES = 1024 * 1024;
+// When the folders of Codex were walked last, kept with what was found.
+const WALKED = Symbol('walked');
+
+/** What is asked for and told while a record is read from its end backwards: yields {length, position}, takes the piece. */
+function* modelIn(size, maxBytes) {
+  let end = size;
+  let model;
+  let since;
+  // The beginning of the piece read before this one: the rest of a line that starts in this one.
+  let carry = Buffer.alloc(0);
+  for (let read = 0; end > 0 && read < maxBytes; ) {
+    const length = Math.min(end, PIECE_BYTES);
+    const piece = yield { length, position: end - length };
+    // Unreadable half way: what was learnt so far stands, without a bound.
+    if (piece === undefined) break;
+    end -= length;
+    read += length;
+    let whole = Buffer.concat([piece, carry]);
+    if (end > 0) {
+      // Its first line began earlier: it waits for the piece before.
+      const first = whole.indexOf(0x0a);
+      if (first === -1) {
+        carry = whole;
+        continue;
+      }
+      carry = whole.subarray(0, first);
+      whole = whole.subarray(first + 1);
+    }
+    const lines = whole.toString('utf8').split('\n');
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      // Leave any spaces around the colon to the JSON parser.
+      if (!lines[index].includes('"model"') && !lines[index].includes('"model_id"')) {
+        continue;
+      }
+      let entry;
+      try {
+        entry = JSON.parse(lines[index]);
+      } catch {
+        continue;
+      }
+      const found = entry?.type === 'assistant' ? (entry.message?.model ?? entry.model_id) : entry?.type === 'turn_context' ? entry.payload?.model : undefined;
+      if (typeof found !== 'string' || found === '' || found.startsWith('<')) {
+        continue;
+      }
+      if (model === undefined) {
+        model = found.slice(0, 250);
+      }
+      if (found.slice(0, 250) !== model) {
+        // Another model before this point: the present one began with the entry met last.
+        return since === undefined ? { model } : { model, since };
+      }
+      since = typeof entry.timestamp === 'string' ? entry.timestamp.slice(0, 40) : undefined;
+    }
+  }
+  return model === undefined ? {} : { model };
+}
 
 /**
  * {model, since} for the record at `path`, read from its end backwards, at most
@@ -30,67 +87,53 @@ export function recordedModel(path, { maxBytes = RECORD_TAIL_BYTES } = {}) {
     return {};
   }
   let file;
-  let end;
   try {
-    end = statSync(path).size;
     file = openSync(path, 'r');
   } catch {
     return {};
   }
-  let model;
-  let since;
   try {
-    // The beginning of the piece read before this one: the rest of a line that starts in this one.
-    let carry = Buffer.alloc(0);
-    for (let read = 0; end > 0 && read < maxBytes; ) {
-      const length = Math.min(end, PIECE_BYTES);
-      const piece = Buffer.alloc(length);
-      readSync(file, piece, 0, length, end - length);
-      end -= length;
-      read += length;
-      let whole = Buffer.concat([piece, carry]);
-      if (end > 0) {
-        // Its first line began earlier: it waits for the piece before.
-        const first = whole.indexOf(0x0a);
-        if (first === -1) {
-          carry = whole;
-          continue;
-        }
-        carry = whole.subarray(0, first);
-        whole = whole.subarray(first + 1);
-      }
-      const lines = whole.toString('utf8').split('\n');
-      for (let index = lines.length - 1; index >= 0; index -= 1) {
-        // Leave any spaces around the colon to the JSON parser.
-        if (!lines[index].includes('"model"') && !lines[index].includes('"model_id"')) {
-          continue;
-        }
-        let entry;
-        try {
-          entry = JSON.parse(lines[index]);
-        } catch {
-          continue;
-        }
-        const found = entry?.type === 'assistant' ? (entry.message?.model ?? entry.model_id) : entry?.type === 'turn_context' ? entry.payload?.model : undefined;
-        if (typeof found !== 'string' || found === '' || found.startsWith('<')) {
-          continue;
-        }
-        if (model === undefined) {
-          model = found.slice(0, 250);
-        }
-        if (found.slice(0, 250) !== model) {
-          // Another model before this point: the present one began with the entry met last.
-          return since === undefined ? { model } : { model, since };
-        }
-        since = typeof entry.timestamp === 'string' ? entry.timestamp.slice(0, 40) : undefined;
-      }
+    const look = modelIn(fstatSync(file).size, maxBytes);
+    let step = look.next();
+    while (!step.done) {
+      const piece = Buffer.alloc(step.value.length);
+      let whole = piece;
+      try { readSync(file, piece, 0, piece.length, step.value.position); } catch { whole = undefined; }
+      step = look.next(whole);
     }
+    return step.value;
   } catch {
-    // Unreadable half way: what was learnt so far stands, without a bound.
+    return {};
   } finally {
     closeSync(file);
   }
-  return model === undefined ? {} : { model };
+}
+
+/** The same for the service, which has others to answer meanwhile: piece by piece, with a pause between. Tells `bytes` read. */
+export async function recordedModelSoon(path, { maxBytes = RECORD_TAIL_BYTES } = {}) {
+  if (typeof path !== 'string' || path === '') {
+    return { bytes: 0 };
+  }
+  let file;
+  let bytes = 0;
+  try {
+    file = await open(path, 'r');
+    const look = modelIn((await file.stat()).size, maxBytes);
+    let step = look.next();
+    while (!step.done) {
+      const piece = Buffer.alloc(step.value.length);
+      let whole = piece;
+      try { await file.read(piece, 0, piece.length, step.value.position); } catch { whole = undefined; }
+      bytes += piece.length;
+      step = look.next(whole);
+      await new Promise((done) => { setTimeout(done, 5); });
+    }
+    return { ...step.value, bytes };
+  } catch {
+    return { bytes };
+  } finally {
+    await file?.close();
+  }
 }
 
 /**
@@ -134,7 +177,9 @@ export function recordPath(client, clientSession, { env = process.env, index = n
   }
   if (client === 'codex') {
     const key = `codex:${clientSession}`;
-    if (!index.has(key)) {
+    // One that was not there a moment ago is not looked for again in all the folders for each conversation.
+    if (!index.has(key) && !(Date.now() - (index.get(WALKED) ?? 0) < 5 * 60_000)) {
+      index.set(WALKED, Date.now());
       const sessions = join(env.CODEX_HOME && env.CODEX_HOME !== '' ? env.CODEX_HOME : join(home, '.codex'), 'sessions');
       const walk = (directory) => {
         let entries;

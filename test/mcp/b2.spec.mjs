@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { folderSizes, judgeReceipt, judgeSums, parseSums, startB2, storePath, sumsScript } from '../../src/mcp/b2.mjs';
@@ -14,6 +14,10 @@ const KEY = 'K004abcdefghijklmnopqrstuvwxyz0123';
 function fakeB2({ capabilities = ['listBuckets', 'listFiles', 'readFiles', 'writeFiles', 'writeKeys', 'deleteKeys', 'deleteFiles'] } = {}) {
   const seen = [];
   const keys = new Map();
+  const started = [];
+  const cancelled = [];
+  // What b2_list_file_names gives; without `list` it knows no such call.
+  const files = {};
   const call = async (url, { method, headers, body }) => {
     const name = new URL(url).pathname.split('/').pop();
     const json = body ? JSON.parse(body) : {};
@@ -24,8 +28,11 @@ function fakeB2({ capabilities = ['listBuckets', 'listFiles', 'readFiles', 'writ
       return { status: 200, text: JSON.stringify({ accountId: 'acc1', authorizationToken: 'tok1', apiInfo: { storageApi: { apiUrl: 'https://api004.example.test', s3ApiUrl: 'https://s3.us-west-004.backblazeb2.com', allowed: { capabilities } } } }) };
     }
     if (headers.authorization !== 'tok1') return { status: 401, text: JSON.stringify({ code: 'bad_auth_token' }) };
+    // As the real one does: a field a call does not know is refused, and the account is such a field for most of them.
+    const wants = name === 'b2_list_buckets' || name === 'b2_create_key';
+    if (wants !== (json.accountId === 'acc1')) return { status: 400, text: JSON.stringify({ code: 'bad_request', message: wants ? 'required field accountId is missing' : 'unknown field: accountId' }) };
     if (name === 'b2_list_buckets') {
-      return { status: 200, text: JSON.stringify({ buckets: json.bucketName === 'labdata' ? [{ bucketId: 'f4a9b', bucketName: 'labdata', bucketType: 'allPrivate', defaultServerSideEncryption: { isClientAuthorizedToRead: true, value: { mode: 'SSE-B2', algorithm: 'AES256' } }, lifecycleRules: [{ fileNamePrefix: '', daysFromHidingToDeleting: 1, daysFromUploadingToHiding: null }], fileLockConfiguration: { value: { isFileLockEnabled: false } }, revision: 2 }] : [] }) };
+      return { status: 200, text: JSON.stringify({ buckets: /^(labdata|otherone)$/.test(json.bucketName) ? [{ bucketId: json.bucketName === 'labdata' ? 'f4a9b' : 'f4a9c', bucketName: json.bucketName, bucketType: 'allPrivate', defaultServerSideEncryption: { isClientAuthorizedToRead: true, value: { mode: 'SSE-B2', algorithm: 'AES256' } }, lifecycleRules: [{ fileNamePrefix: '', daysFromHidingToDeleting: 1, daysFromUploadingToHiding: null }], fileLockConfiguration: { value: { isFileLockEnabled: false } }, revision: 2 }] : [] }) };
     }
     if (name === 'b2_create_key') {
       const id = `lent${keys.size + 1}`;
@@ -36,10 +43,39 @@ function fakeB2({ capabilities = ['listBuckets', 'listFiles', 'readFiles', 'writ
       keys.delete(json.applicationKeyId);
       return { status: 200, text: '{}' };
     }
+    if (name === 'b2_list_unfinished_large_files') {
+      const from = json.startFileId === undefined ? 0 : started.findIndex((each) => each.fileId === json.startFileId);
+      const part = started.filter((each) => each.fileName.startsWith(json.namePrefix)).slice(from, from + 2);
+      const next = started.filter((each) => each.fileName.startsWith(json.namePrefix))[from + 2];
+      return { status: 200, text: JSON.stringify({ files: part, nextFileId: next?.fileId ?? null }) };
+    }
+    if (name === 'b2_list_file_names' && files.list !== undefined) {
+      const all = files.list().filter((each) => each.fileName.startsWith(json.prefix)).sort((left, right) => (left.fileName < right.fileName ? -1 : 1));
+      const from = json.startFileName === undefined ? 0 : all.findIndex((each) => each.fileName >= json.startFileName);
+      const size = Math.min(files.page ?? 2, json.maxFileCount);
+      return { status: 200, text: JSON.stringify({ files: all.slice(from, from + size), nextFileName: all[from + size]?.fileName ?? null }) };
+    }
+    if (name === 'b2_cancel_large_file') {
+      cancelled.push(json.fileId);
+      return { status: 200, text: '{}' };
+    }
     return { status: 400, text: JSON.stringify({ code: 'bad_request' }) };
   };
-  return { call, seen, keys };
+  return { call, seen, keys, started, cancelled, files };
 }
+
+test('parts of uploads that were broken off go by their numbers, below one folder and past an age; nothing else is asked for', async () => {
+  const fake = fakeB2();
+  const b2 = startB2({ dataDir: fresh(), env, call: fake.call });
+  await b2.save({ key_id: KEY_ID, key: KEY, bucket: 'labdata' });
+  const old = Date.now() - 3 * 3_600_000;
+  fake.started.push({ fileId: 'f1', fileName: 'TOP/90_ARCHIVE/backup/p/a_1/x.bin', uploadTimestamp: old }, { fileId: 'f2', fileName: 'TOP/90_ARCHIVE/backup/p/a_1/y.bin', uploadTimestamp: Date.now() }, { fileId: 'f3', fileName: 'TOP/90_ARCHIVE/backup/p/a_1/z.bin', uploadTimestamp: old }, { fileId: 'f4', fileName: 'TOP/90_ARCHIVE/backup/p/a_10/x.bin', uploadTimestamp: old });
+  assert.equal(await b2.cancelUnfinished('TOP/90_ARCHIVE/backup/p/a_1', 3_600_000), 2);
+  assert.deepEqual(fake.cancelled, ['f1', 'f3']);
+  // An age that is no number would take what is being sent just now.
+  for (const age of ['1h', undefined, NaN, -1]) await assert.rejects(b2.cancelUnfinished('TOP/90_ARCHIVE/backup/p/a_1', age), { code: 'INVALID_ARGUMENT' });
+  assert.deepEqual(fake.cancelled, ['f1', 'f3']);
+});
 
 const fresh = () => mkdtempSync(join(tmpdir(), 'acm-b2-'));
 const env = { ...process.env, ACM_B2_API: 'https://api.example.test', ACM_WAKE_PROXY: 'off' };
@@ -231,6 +267,199 @@ test('a key for reading only, the self-test of lending, and b2_call where and to
   }
 });
 
+test('the files of a folder are asked of B2 itself, page by page; what it cannot tell for certain is asked of rclone', async () => {
+  const dataDir = fresh();
+  const stand = join(dataDir, 'stand.cjs');
+  writeFileSync(stand, `require('fs').appendFileSync(process.env.STAND_LOG, process.argv.slice(1).join(' ') + '\\n'); console.log(JSON.stringify([{ Path: 'slow.txt', Size: 1, ModTime: '2027-01-01T00:00:00.000000000Z', IsDir: false, Hashes: {} }])); process.exit(0);`);
+  const started = join(dataDir, 'started.log');
+  writeFileSync(started, '');
+  // How often it was started for this folder; signing in counts the bucket by itself.
+  const slow = () => readFileSync(started, 'utf8').split('\n').filter((line) => line.includes('/runs/a')).length;
+  const fake = fakeB2();
+  const b2 = startB2({ dataDir, env: { ...env, STAND_LOG: started, NODE_OPTIONS: `--require ${stand.replaceAll('\\', '/')}` }, call: fake.call, rcloneExe: async () => process.execPath });
+  try {
+    await b2.save({ key_id: KEY_ID, key: KEY, bucket: 'labdata' });
+    const file = (fileName, more = {}) => ({ fileName, action: 'upload', contentLength: 5, contentSha1: 'A'.repeat(40), uploadTimestamp: 1_767_225_600_000, fileInfo: {}, ...more });
+    const ask = () => b2.list('runs/a', { recursive: true, only_files: true, max: 100 });
+    fake.files.list = () => [file('runs/a/1'), file('runs/a/sub/2', { contentSha1: 'none', fileInfo: { large_file_sha1: 'b'.repeat(40), src_last_modified_millis: '1767225601500' } }), file('runs/a/sub/3', { contentSha1: `unverified:${'c'.repeat(40)}` }), file('runs/a/4', { contentSha1: 'none' }), file('runs/ab/no')];
+    const got = await ask();
+    assert.deepEqual(got.items.map((each) => [each.path, each.size, each.sha1]), [['1', 5, 'a'.repeat(40)], ['4', 5, null], ['sub/2', 5, 'b'.repeat(40)], ['sub/3', 5, null]], 'what the sender said and B2 did not check is no check value');
+    assert.equal(got.items[2].at, '2026-01-01T00:00:01.500Z');
+    assert.deepEqual([got.count, got.more, slow()], [4, undefined, 0]);
+    assert.equal((await b2.list('runs/a', { recursive: true, only_files: true, max: 3 })).more, 1);
+    // None at all, a name that rclone writes in another way, an answer that is none: rclone says it.
+    let turn = 0;
+    for (const list of [() => [], () => [file('runs/a/x\\y')], () => [file('runs/a/dir/')], () => [file('runs/a//x')], undefined]) {
+      fake.files.list = list;
+      turn += 1;
+      assert.deepEqual((await ask()).items.map((each) => each.path), ['slow.txt']);
+      assert.equal(slow(), turn);
+    }
+    // With the folders, as it is shown to a reader: always rclone's.
+    fake.files.list = () => [file('runs/a/1')];
+    await b2.list('runs/a', { recursive: true, max: 10 });
+    assert.equal(slow(), turn + 1);
+  } finally {
+    b2.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('what goes is what was looked at: another bucket that was set meanwhile, or a file of that name that came since', async () => {
+  const dataDir = fresh();
+  const stand = join(dataDir, 'stand.cjs');
+  const started = join(dataDir, 'started.log');
+  writeFileSync(started, '');
+  writeFileSync(stand, `require('fs').appendFileSync(process.env.STAND_LOG, process.argv.slice(1).join(' ') + '\\n'); console.log(JSON.stringify({ count: 1, bytes: 5 })); process.exit(0);`);
+  const fake = fakeB2();
+  const held = {};
+  const file = (fileName) => ({ fileName, action: 'upload', contentLength: 5, contentSha1: 'a'.repeat(40), uploadTimestamp: 1_767_225_600_000, fileInfo: {} });
+  // A second bucket, and an answer that can be made to wait.
+  const call = async (url, given) => {
+    const name = new URL(url).pathname.split('/').pop();
+    const asked = given.body ? JSON.parse(given.body) : {};
+    if (name === 'b2_list_buckets') {
+      const answer = asked.bucketName === 'otherdata' ? { status: 200, text: JSON.stringify({ buckets: [{ bucketId: 'other1', bucketName: 'otherdata', bucketType: 'allPrivate' }] }) } : await fake.call(url, given);
+      if (held.at !== undefined && asked.bucketName === 'labdata') { const { at, come } = held; held.at = undefined; come(); await at; }
+      return answer;
+    }
+    if (name === 'b2_authorize_account' && held.sign !== undefined) { const { sign, signs } = held; held.sign = undefined; signs(); await sign; }
+    if (name === 'b2_list_file_names') held.listed = asked.bucketId;
+    return fake.call(url, given);
+  };
+  const b2 = startB2({ dataDir, env: { ...env, STAND_LOG: started, NODE_OPTIONS: `--require ${stand.replaceAll('\\', '/')}` }, call, rcloneExe: async () => process.execPath });
+  const purged = () => readFileSync(started, 'utf8').split('\n').filter((line) => line.includes('purge')).length;
+  try {
+    await b2.save({ key_id: KEY_ID, key: KEY, bucket: 'labdata' });
+    fake.files.list = () => [file('runs/a/x')];
+    // A check of the first bucket is still under way when the second is set: its answer is not written over that one.
+    let go; held.at = new Promise((done) => { go = done; });
+    const came = new Promise((done) => { held.come = done; });
+    const late = assert.rejects(b2.check(), { code: 'CHANGED' });
+    await came;
+    await b2.save({ bucket: 'otherdata' });
+    go();
+    await late;
+    await b2.list('runs/a', { recursive: true, only_files: true });
+    assert.equal(held.listed, 'other1');
+    // Nor one that began before another bucket was tried for a moment, and taken back.
+    held.sign = new Promise((done) => { go = done; });
+    const signed = new Promise((done) => { held.signs = done; });
+    const old = assert.rejects(b2.check(), { code: 'CHANGED' });
+    await signed;
+    await assert.rejects(b2.save({ bucket: 'nosuchbucket' }));
+    go();
+    await old;
+    await b2.list('runs/a', { recursive: true, only_files: true });
+    assert.deepEqual([held.listed, b2.bucket()], ['other1', 'otherdata']);
+    // Another one is not set while a folder of it is being looked at to go.
+    b2.beforeRemoving(async () => ({ count: 1, note: 'Compared.', same: async () => { await assert.rejects(b2.save({ bucket: 'labdata' }), { code: 'IN_USE' }); return false; } }));
+    await assert.rejects(b2.removeWaste('runs/a', { yes: true, files: 1 }), (error) => error.code === 'CHANGED' && error.unsent === true && /the folder changed/.test(error.message));
+    // Whether it is to go at all is asked as the very last thing, when everything else is ready.
+    b2.beforeRemoving(async () => ({ count: 1, note: 'Compared.', same: async () => true }));
+    await assert.rejects(b2.removeWaste('runs/a', { yes: true, files: 1, sure: () => { throw new Error('kept after all'); } }), (error) => error.unsent === true && /kept after all/.test(error.message));
+    assert.equal(purged(), 0);
+    assert.equal(purged(), 0);
+    // After it went: nothing below it any more, but a file of its name.
+    b2.beforeRemoving(async () => ({ count: 1, note: 'Compared.', same: async () => { fake.files.list = () => [file('runs/a')]; return true; } }));
+    await assert.rejects(b2.removeWaste('runs/a', { yes: true, files: 1 }), { code: 'B2_FAILED' });
+    fake.files.list = () => [file('runs/a/x')];
+    b2.beforeRemoving(async () => ({ count: 1, note: 'Compared.', same: async () => { fake.files.list = () => [file('runs/ab')]; return true; } }));
+    assert.equal((await b2.removeWaste('runs/a', { yes: true, files: 1 })).removed.files, 1);
+    assert.equal(purged(), 2);
+  } finally {
+    b2.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('a removal that takes long says how far it is, and ordered again is the same one', async () => {
+  const dataDir = fresh();
+  const stand = join(dataDir, 'stand.cjs');
+  const started = join(dataDir, 'started.log');
+  writeFileSync(started, '');
+  // It is over when the file is there.
+  writeFileSync(stand, `const fs = require('fs'); fs.appendFileSync(process.env.STAND_LOG, process.argv.slice(1).join(' ') + '\\n');
+if (/purge/.test(process.argv[1])) { while (!fs.existsSync(process.env.STAND_LOG + '.go')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); process.exit(0); }
+console.error('directory not found'); process.exit(3);`);
+  const fake = fakeB2();
+  const file = (fileName) => ({ fileName, action: 'upload', contentLength: 5, contentSha1: 'a'.repeat(40), uploadTimestamp: 1_767_225_600_000, fileInfo: {} });
+  let there = ['runs/a/1', 'runs/a/2', 'runs/a/3'];
+  fake.files.list = () => there.map(file);
+  let window_ = 'w-a';
+  const callCore = async () => ({ ok: true, result: { session_id: 'ses_a', window: window_ } });
+  const b2 = startB2({ dataDir, env: { ...env, ACM_B2_ANSWER_MS: '300', STAND_LOG: started, NODE_OPTIONS: `--require ${stand.replaceAll('\\', '/')}` }, call: fake.call, callCore, rcloneExe: async () => process.execPath });
+  const remove = (args) => b2.handle('t', 'b2_call', { op: 'remove', args });
+  const purges = () => readFileSync(started, 'utf8').split('\n').filter((line) => line.includes('purge'));
+  try {
+    await b2.save({ key_id: KEY_ID, key: KEY, bucket: 'labdata' });
+    b2.beforeRemoving(async () => ({ count: 3, note: 'Compared.', same: async () => true }));
+    // An order without a look at the folder is none.
+    assert.equal((await remove({ path: 'runs/a', yes: true, files: 3 })).error.code, 'LOOK_FIRST');
+    assert.equal((await remove({ path: 'runs/a' })).result.preview.files, 3);
+    const first = await remove({ path: 'runs/a', yes: true, files: 3 });
+    assert.match(first.result.removing.state, /^runs\/a is being removed since \d\d:\d\d UTC by w-a: 3 of 3 files are left$/, JSON.stringify(first));
+    there = ['runs/a/3'];
+    for (const again of [{ path: 'runs/a', yes: true, files: 3 }, { path: 'MyDrive/runs/a' }]) assert.match((await remove(again)).result.removing.state, /1 of 3 files are left/);
+    // Around it and in it nothing else is removed meanwhile.
+    for (const path of ['runs/a/3/x', 'runs/a/3']) assert.deepEqual(await remove({ path }).then((answer) => [answer.error.code, /is being removed since/.test(answer.error.message)]), ['IN_USE', true]);
+    there = [];
+    writeFileSync(`${started}.go`, '');
+    let last;
+    for (let turn = 0; turn < 100; turn += 1) { last = await remove({ path: 'runs/a' }); if (last.ok === false) break; await new Promise((done) => { setTimeout(done, 50); }); }
+    assert.deepEqual([last.error.code, /any more: w-a removed 3 files there at/.test(last.error.message)], ['NOT_ON_B2', true], JSON.stringify(last));
+    assert.equal(purges().length, 1);
+    assert.match(purges()[0], /--transfers 16/);
+    // Something new lies there by now, as many files as before: the same call is the question how it went, and no order.
+    there = ['runs/a/n1', 'runs/a/n2', 'runs/a/n3'];
+    // However often it is asked, and after a restart of the service.
+    for (let turn = 0; turn < 3; turn += 1) {
+      const how = await remove({ path: 'runs/a', yes: true, files: 3 });
+      assert.deepEqual([how.result.removed.files, /nothing more was removed for this call/.test(how.result.note), purges().length], [3, true, 1], JSON.stringify(how));
+    }
+    assert.match(readFileSync(join(dataDir, 'b2', 'ended.json'), 'utf8'), /labdata\/runs\/a/);
+    // As many files as were seen, and others: what goes is what was looked at, file by file.
+    const printed = (print) => b2.beforeRemoving(async () => ({ count: 3, print, note: 'Compared.', same: async () => true }));
+    printed('one'); await remove({ path: 'runs/a' });
+    printed('two');
+    const other = await remove({ path: 'runs/a', yes: true, files: 3 });
+    assert.deepEqual([other.error.code, /not what was looked at/.test(other.error.message), purges().length], ['CHANGED', true, 1]);
+    b2.beforeRemoving(async () => ({ count: 3, note: 'Compared.', same: async () => true }));
+    // Another window did not look either, and in another bucket nobody has: the same call begins nothing there.
+    window_ = 'w-b';
+    assert.match((await remove({ path: 'runs/a', yes: true, files: 3 })).result.note, /by w-a .* ended/);
+    window_ = 'w-a';
+    await b2.save({ bucket: 'otherone' });
+    assert.equal((await remove({ path: 'runs/a', yes: true, files: 3 })).error.code, 'LOOK_FIRST');
+    // Nor does a look that began in one bucket and ended in the other count for either.
+    let on; let begins; const wait = new Promise((done) => { on = done; }); const begun = new Promise((done) => { begins = done; });
+    b2.beforeRemoving(async () => { begins(); await wait; return { count: 3, note: 'Compared.', same: async () => true }; });
+    const across = remove({ path: 'runs/a' });
+    await begun;
+    await b2.save({ bucket: 'labdata' });
+    on();
+    assert.equal((await across).error.code, 'CHANGED');
+    b2.beforeRemoving(async () => ({ count: 3, note: 'Compared.', same: async () => true }));
+    assert.match((await remove({ path: 'runs/a', yes: true, files: 3 })).result.note, /nothing more was removed/);
+    assert.equal(purges().length, 1);
+    // One that fails after it was said to go on is told the same way; a look at the folder begins anew.
+    rmSync(`${started}.go`);
+    assert.equal((await remove({ path: 'runs/a' })).result.earlier.removed, 3);
+    assert.equal((await remove({ path: 'runs/a' })).result.earlier, undefined);
+    const second = await remove({ path: 'runs/a', yes: true, files: 3 });
+    assert.ok(second.result.removing !== undefined, JSON.stringify(second));
+    // Another bucket, or another key, is not set under it.
+    await assert.rejects(b2.save({ bucket: 'otherone' }), { code: 'IN_USE' });
+    writeFileSync(`${started}.go`, '');
+    for (let turn = 0; turn < 100; turn += 1) { last = await remove({ path: 'runs/a' }); if (last.result?.removing === undefined) break; await new Promise((done) => { setTimeout(done, 50); }); }
+    assert.deepEqual([/3 files were removed, 3 are still there|0 of 3 files were removed/.test(last.result?.earlier?.failed), purges().length], [true, 2], JSON.stringify(last));
+  } finally {
+    writeFileSync(`${started}.go`, '');
+    b2.stop();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('waste leaves the bucket when a session decides so: shown first, then with the number of files it saw, never a top folder, work under way or what waits for Drive, and written down', async () => {
   const dataDir = fresh();
   const bucket = mkdtempSync(join(tmpdir(), 'acm-b2-bucket-'));
@@ -247,15 +476,24 @@ process.exit(9);
 `);
   const fake = fakeB2();
   const asked = [];
-  const callCore = async (token, tool, args) => { asked.push(args); return { ok: true, result: { session_id: 'ses_a', window: 'w-a' } }; };
+  let window_ = 'w-a';
+  const callCore = async (token, tool, args) => { asked.push(args); return { ok: true, result: { session_id: 'ses_a', window: window_ } }; };
   const b2 = startB2({ dataDir, env: { ...env, STAND_BUCKET: bucket, NODE_OPTIONS: `--require ${stand.replaceAll('\\', '/')}` }, call: fake.call, callCore, rcloneExe: async () => process.execPath });
   const put = (rel, text) => { mkdirSync(join(bucket, rel, '..'), { recursive: true }); writeFileSync(join(bucket, rel), text); };
   const remove = (args) => b2.handle('t', 'b2_call', { op: 'remove', args });
+  // What is asked before each removal (place-cloud.mjs), as the gateway wires it.
+  const found = (at) => { const all = readdirSync(join(bucket, at), { recursive: true }).map((name) => statSync(join(bucket, at, name))).filter((each) => each.isFile()); return { files: all.length, bytes: all.reduce((sum, each) => sum + each.size, 0), same: async () => true, note: 'Compared.' }; };
+  let answer = found;
   try {
     await b2.save({ key_id: KEY_ID, key: KEY, bucket: 'labdata' });
     put('_agora_test/old/a.bin', 'aaaa');
     put('_agora_test/old/sub/b.bin', 'bb');
     put('WORK/final/paper.csv', 'x');
+    // Nobody to ask whether it may go: nothing goes, at the console neither.
+    for (const go of [remove, async (body) => b2.console({ method: 'POST', path: '/connectors/b2/waste', body }).then((result) => ({ result }), (error) => ({ error }))]) assert.equal((await go({ path: '_agora_test/old' })).error.code, 'NOT_READY');
+    await assert.rejects(b2.console({ method: 'POST', path: '/connectors/b2/waste', body: { path: '_agora_test/old', yes: true, files: 2 } }), { code: 'NOT_READY' });
+    assert.ok(existsSync(join(bucket, '_agora_test/old/a.bin')));
+    b2.beforeRemoving(async (at, asks) => answer(at, asks));
     // Never the bucket or a folder at its top; nothing that is not there.
     assert.equal((await remove({ path: '_agora_test', yes: true, files: 2 })).error.code, 'INVALID_ARGUMENT');
     assert.equal((await remove({ path: '', yes: true })).error.code, 'INVALID_ARGUMENT');
@@ -268,21 +506,46 @@ process.exit(9);
     assert.match(shown.note, /cannot be undone.*yes true and files 2/);
     assert.equal(asked.at(-1).changes, false);
     assert.ok(existsSync(join(bucket, '_agora_test/old/a.bin')));
+    // An order follows a look at it, as a session does.
+    const order = async (args) => { await remove({ path: args.path }); return remove(args); };
     // With yes it wants the number it showed: a folder that grew meanwhile is not what was looked at.
-    assert.equal((await remove({ path: '_agora_test/old', yes: true })).error.code, 'CHANGED');
+    assert.equal((await order({ path: '_agora_test/old', yes: true })).error.code, 'CHANGED');
     put('_agora_test/old/c.bin', 'c');
-    assert.equal((await remove({ path: '_agora_test/old', yes: true, files: 2 })).error.code, 'CHANGED');
+    assert.equal((await order({ path: '_agora_test/old', yes: true, files: 2 })).error.code, 'CHANGED');
     assert.ok(existsSync(join(bucket, '_agora_test/old/c.bin')));
     // Work that holds a key for the folder, above it or below it, is writing or reading there.
+    await remove({ path: '_agora_test/old' });
     const key = await b2.lend({ purpose: 'colab-run-1', hours: 2, prefix: '_agora_test/old/sub' });
     assert.equal((await remove({ path: '_agora_test/old', yes: true, files: 3 })).error.code, 'IN_USE');
     await b2.giveBack(key.id);
     // What still waits here to be copied to Drive is not waste.
     b2.others(async (path) => (path === 'WORK/final' ? [{ waits_for_drive: { id: 'h1' } }] : []));
-    assert.equal((await remove({ path: 'WORK/final', yes: true, files: 1 })).error.code, 'ONLY_COPY');
+    assert.equal((await remove({ path: 'WORK/final' })).error.code, 'ONLY_COPY');
     assert.ok(existsSync(join(bucket, 'WORK/final/paper.csv')));
+    // What was compared has to be what goes: one that came in meanwhile, or that was not listed, stops it.
+    for (const other of [(at) => ({ ...found(at), same: async () => false }), (at) => ({ ...found(at), same: undefined })]) {
+      answer = other;
+      assert.equal((await order({ path: '_agora_test/old', yes: true, files: 3 })).error.code, 'CHANGED');
+      assert.ok(existsSync(join(bucket, '_agora_test/old/a.bin')));
+    }
+    // One came in between the counting and the reading: it was in no preview.
+    answer = (at) => ({ ...found(at), count: 4 });
+    assert.equal((await order({ path: '_agora_test/old', yes: true, files: 3 })).error.code, 'CHANGED');
+    // Who the operator is says the entrance and never a name.
+    const rights = []; answer = (_, asks) => { rights.push(asks.operator); throw Object.assign(new Error('no'), { code: 'STAYS', status: 409 }); };
+    window_ = 'operator'; await order({ path: '_agora_test/old', yes: true, files: 3 }); window_ = 'w-a';
+    await b2.console({ method: 'POST', path: '/connectors/b2/waste', body: { path: '_agora_test/old', yes: true, files: 3 } }).catch(() => undefined);
+    assert.deepEqual(rights, [false, true]);
+    // A refusal is a refusal at the console as well, and what only the bucket holds is said before.
+    answer = () => { throw Object.assign(new Error('it is kept'), { code: 'STAYS', status: 409 }); };
+    await assert.rejects(b2.console({ method: 'POST', path: '/connectors/b2/waste', body: { path: '_agora_test/old', yes: true, files: 3 } }), { code: 'STAYS' });
+    answer = (at) => ({ ...found(at), only_copy: 2, note: '2 of 3 are not on Drive.' });
+    const only = (await b2.console({ method: 'POST', path: '/connectors/b2/waste', body: { path: '_agora_test/old' } })).preview;
+    assert.deepEqual([only.only_copy, /2 of 3 are not on Drive\. .*files 3, and only_copy 2$/.test(only.note)], [2, true], only.note);
+    answer = found;
+    assert.ok(existsSync(join(bucket, '_agora_test/old/a.bin')));
     // Decided: gone, asked of the core as a change, written down with who and why.
-    const done = await remove({ path: '_agora_test/old', yes: true, files: 3, note: 'left by a test' });
+    const done = await order({ path: '_agora_test/old', yes: true, files: 3, note: 'left by a test' });
     assert.deepEqual(done.result.removed, { path: 'labdata/_agora_test/old', files: 3, bytes: 7 });
     assert.match(done.result.record, /code_version \{kind: "remove", target: "b2:labdata\/_agora_test\/old"/);
     assert.equal(asked.at(-1).changes, true);
@@ -291,13 +554,27 @@ process.exit(9);
     assert.deepEqual(written.map((one) => [one.path, one.by, one.files, one.bytes, one.note]), [['_agora_test/old', 'w-a', 3, 7, 'left by a test']]);
     // A removal that leaves files behind says so, and is written down as it went.
     put('_agora_test/stuck/stays', 's');
-    const stuck = await remove({ path: '_agora_test/stuck', yes: true, files: 1 });
+    const stuck = await order({ path: '_agora_test/stuck', yes: true, files: 1 });
     assert.equal(stuck.error.code, 'B2_FAILED');
     assert.match(stuck.error.message, /0 of 1 files were removed, 1 are still there/);
     assert.equal(JSON.parse(readFileSync(join(dataDir, 'b2', 'removed.json'), 'utf8')).at(-1).left, 1);
     // The console shows what was removed lately, newest first.
     const lately = (await b2.console({ method: 'GET', path: '/connectors/b2' })).removed;
     assert.deepEqual(lately.map((one) => [one.path, one.files, one.left]), [['_agora_test/stuck', 1, 1], ['_agora_test/old', 3, undefined]]);
+    // Counted by B2 itself when it answers; what is there after is no surprise to it either.
+    fake.files.list = () => readdirSync(bucket, { recursive: true }).map((name) => name.replaceAll('\\', '/')).filter((name) => statSync(join(bucket, name)).isFile()).map((fileName) => ({ fileName, action: 'upload', contentLength: statSync(join(bucket, fileName)).size, contentSha1: 'none', uploadTimestamp: 1, fileInfo: {} }));
+    put('_agora_test/quick/a', 'aa'); put('_agora_test/quick/b/c', 'ccc'); put('_agora_test/quick/b/d', 'd');
+    assert.deepEqual((await b2.removeWaste('_agora_test/quick', { yes: true, files: 3, looked: async () => true })).removed, { path: 'labdata/_agora_test/quick', files: 3, bytes: 6 });
+    assert.ok(!existsSync(join(bucket, '_agora_test/quick')));
+    put('_agora_test/half/stays', 's');
+    await assert.rejects(b2.removeWaste('_agora_test/half', { yes: true, files: 1, looked: async () => true }), { code: 'B2_FAILED' });
+    delete fake.files.list;
+    // A folder written beside the top by mistake: not by this call, but with a plan of the register, which asked how low it lies.
+    put('stray_run/run.log', 'x');
+    assert.match((await remove({ path: 'stray_run', yes: true, files: 1 })).error.message, /goes by place plan/);
+    await assert.rejects(b2.removeWaste('', { yes: true, files: 1, looked: async () => true }), { code: 'INVALID_ARGUMENT', unsent: true });
+    await assert.rejects(b2.removeWaste('stray_run', { yes: true, files: 1, looked: async () => false }), { code: 'CHANGED', unsent: true });
+    assert.equal((await b2.removeWaste('stray_run', { yes: true, files: 1, looked: async () => true })).removed.files, 1); assert.ok(!existsSync(join(bucket, 'stray_run')));
   } finally {
     b2.stop();
     rmSync(dataDir, { recursive: true, force: true });

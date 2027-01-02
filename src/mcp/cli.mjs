@@ -8,10 +8,14 @@
 //
 //   node src/mcp/cli.mjs --client grok tools
 //   node src/mcp/cli.mjs --client grok call <tool> [arguments]
+//   node src/mcp/cli.mjs --client grok place <op> [arguments] [--lines bash|powershell]
 //   node src/mcp/cli.mjs --client grok listen [--timeout 50] [--interval 2]
 //   node src/mcp/cli.mjs --client grok respond <request_id> [--failed | --progress] (--text TEXT | --file PATH)
 //   node src/mcp/cli.mjs --client grok wake set --url URL (--key KEY | --key-file PATH) [--with-text]
 //   node src/mcp/cli.mjs --client grok wake test [--wait 150] | status | remove
+//
+// `place` is the tool of that name with its args given directly: place open --str project=X
+// --str task=fig2. --lines prints only the line that puts a shell to work in the folder.
 //
 // `wake` is for a client that is triggered from outside (Grok Bot: a routine with
 // a webhook trigger): it registers the address and key of that trigger for its
@@ -36,6 +40,7 @@
 //
 // Shared options (see bridge.mjs): --client --label --project --identity-file
 // --data-dir --core-port --mcp-port --no-autostart
+import './loopback.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createBridge, takeBridgeOptions } from './bridge.mjs';
@@ -45,7 +50,7 @@ const argv = process.argv.slice(2);
 
 function usage(message) {
   console.error(`[acm] ${message}`);
-  console.error('usage: cli.mjs [--client NAME] [--pretty] [--ascii] tools | call <tool> [--json J | --json-file F | --json-b64 B] [--arg k=v] [--str k=v] [--file k=PATH] | listen [--timeout S] | respond <request_id> [--failed] (--text T | --file PATH) | wake set --url URL (--key K | --key-file PATH) [--with-text] | wake test [--wait S] | wake status | wake remove');
+  console.error('usage: cli.mjs [--client NAME] [--pretty] [--ascii] tools | call <tool> | place <op> [--json J | --json-file F | --json-b64 B] [--arg k=v] [--str k=v] [--file k=PATH] | listen [--timeout S] | respond <request_id> [--failed] (--text T | --file PATH) | wake set --url URL (--key K | --key-file PATH) [--with-text] | wake test [--wait S] | wake status | wake remove');
   process.exit(2);
 }
 
@@ -140,12 +145,12 @@ if (command === 'tools') {
   });
   process.exit(0);
 }
-if (!['call', 'listen', 'respond', 'wake'].includes(command)) {
+if (!['call', 'place', 'listen', 'respond', 'wake'].includes(command)) {
   usage(command === undefined ? 'a command is required' : `unknown command ${command}`);
 }
 
 const bridge = createBridge(options, (line) => console.error(`[acm] ${line}`));
-const hostOperation = command === 'call' ? rest[0] : command;
+const hostOperation = command === 'call' ? rest[0] : command === 'place' ? 'place' : command;
 const startupRefusal = bridge.hostRefusal(hostOperation);
 if (startupRefusal !== undefined) {
   print({ ok: false, error: startupRefusal });
@@ -185,6 +190,18 @@ if (command === 'call') {
     usage(tool === undefined ? 'call needs a tool name; see: cli.mjs tools' : `unknown tool ${tool}; see: cli.mjs tools`);
   }
   print({ ok: true, result: await run(tool, callArguments(list)) });
+} else if (command === 'place') {
+  const [op, ...list] = rest;
+  const [lines] = take(list, '--lines');
+  if (op === undefined || (lines !== undefined && !['bash', 'powershell'].includes(lines))) {
+    usage('place needs an operation (open, child, close, list, plan, clean, …); --lines takes bash or powershell');
+  }
+  const done = await run('place', { op, args: callArguments(list) });
+  if (lines !== undefined && typeof done[lines] === 'string') {
+    process.stdout.write(`${done[lines]}\n`);
+  } else {
+    print({ ok: true, result: done });
+  }
 } else if (command === 'respond') {
   const [requestId, ...list] = rest;
   if (requestId === undefined || requestId.startsWith('--')) {
@@ -345,7 +362,7 @@ if (command === 'call') {
       with: entry.with,
       new_messages: listed(entry).map((message) => ({
         message_id: message.message_id,
-        from: `${message.sender.display_name ?? 'operator'}${message.sender.label ? ` (${message.sender.label})` : ''}`,
+        from: `${message.sender.display_name ?? (message.sender.kind === 'service' ? 'AGORA (automatic notice)' : 'operator')}${message.sender.label ? ` (${message.sender.label})` : ''}`,
         sender_session_id: message.sender.session_id,
         addressed_to_you_only: message.directed,
         ...(message.instant && { instant: message.instant }),

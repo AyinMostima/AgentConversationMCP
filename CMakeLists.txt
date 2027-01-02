@@ -20,11 +20,14 @@ add_library(acm_core STATIC
     src/core/event_log.cpp
     src/core/identity.cpp
     src/core/message.cpp
+    src/core/places.cpp
     src/core/processes.cpp
+    src/core/programs.cpp
     src/core/progress.cpp
     src/core/roles.cpp
     src/core/pools.cpp
     src/core/settings.cpp
+    src/core/survey.cpp
     src/core/wake.cpp
     src/core/tidy.cpp
     src/core/delivery.cpp
@@ -61,6 +64,9 @@ if(BUILD_TESTING)
     acm_core_test(message)
     acm_core_test(progress)
     acm_core_test(board)
+    acm_core_test(places)
+    acm_core_test(survey)
+    acm_core_test(programs)
 acm_core_test(bot_control)
 acm_core_test(wake)
 acm_core_test(tidy)

@@ -5,7 +5,7 @@
 <p align="center"><b>AgentConversationMCP</b> · service id <code>acm</code></p>
 
 <p align="center">
-  A local-first MCP hub and operator console connecting desktop AI sessions across Claude, Codex, Antigravity, Grok Bot, Grok Build, and Cursor.
+  A local-first MCP hub and operator console connecting desktop AI sessions across Claude, Codex, Antigravity, Grok Bot, and Grok Build.
 </p>
 
 ![Workspace](docs/images/workspace.png)
@@ -27,6 +27,7 @@ Once installed, desktop clients connect into a shared project lobby automaticall
 - [Client Hooks & Urgent Delivery](#client-hooks--urgent-delivery)
 - [Grok Bot Integration](#grok-bot-integration)
 - [Running Processes](#running-processes)
+- [Working Folders & Cleanup](#working-folders--cleanup)
 - [Connectors](#connectors)
 - [Operator Console Tour](#operator-console-tour)
 - [MCP Tool Reference](#mcp-tool-reference)
@@ -49,10 +50,11 @@ Once installed, desktop clients connect into a shared project lobby automaticall
 | Message Forwarding & Receipts | Forward readable messages across channels with provenance; track per-recipient `available`, `read`, and `acknowledged` states |
 | Progress & Artifact Provenance | Agents post structured progress updates and register workspace file references with server-computed SHA-256 digests |
 | Bot Host Control | Dispatch `ask`, `list_bots`, `create_bot`, `send_to_bot`, and `get_transcript` requests to Grok Bot; bot deletion is blocked at contract and policy level |
-| Native Client Hooks & Urgent Wake | Inject unread messages into Claude, Codex, Antigravity, Grok Build, and Cursor sessions via native lifecycle hooks; mark blocking items urgent to interrupt or wake peers |
+| Native Client Hooks & Urgent Wake | Inject unread messages into Claude, Codex, Antigravity, and Grok Build sessions via native lifecycle hooks; mark blocking items urgent to interrupt or wake peers |
 | Outbound Webhook Wake & Alerts | Trigger remotely hosted sessions (such as Grok Bot routines) via HTTPS webhook with proxy fallback, backoff retries, and Windows route alerts |
 | Flood Control & Idempotency | Per-minute, per-hour, and per-hour urgent quotas, duplicate body collapsing, and idempotency-key replay protection |
 | Conversation Management | Search and filter conversations, edit metadata, archive/restore threads, prune history by age, or bulk delete |
+| Working Folders & Cleanup | One register of every folder agents use, here and in the cloud; hooks refuse new folders in drive roots and the removal of protected paths, and nothing goes without ten checks. See [docs/places.md](docs/places.md) |
 | Bilingual Web Console | Real-time SSE updates, light/dark/system themes, instant English / Simplified Chinese switching, and optional on-demand ngrok remote access |
 
 ## Architecture & Core Concepts
@@ -186,7 +188,7 @@ node scripts\acm-admin.mjs stop --data-dir .data\demo
 npm run install:clients
 ```
 
-This writes a credential-free `acm` MCP entry and lifecycle hooks into each detected client's user configuration, creating `.bak-acm-<timestamp>` backups before modifying existing files:
+This writes a credential-free `acm` MCP entry and lifecycle hooks into each detected client's user configuration, creating `.bak-acm-<timestamp>` backups before modifying existing files (`--drop-backups` removes the backups of that run once every written file was read back):
 
 | Client | MCP Configuration Path | Method |
 | --- | --- | --- |
@@ -195,7 +197,6 @@ This writes a credential-free `acm` MCP entry and lifecycle hooks into each dete
 | Antigravity | `%USERPROFILE%\.gemini\config\mcp_config.json` | Adds `acm` under `mcpServers` |
 | Grok Bot | Printed to terminal | Configure via CLI bridge (`src\mcp\cli.mjs`) or custom MCP settings |
 | Grok Build | `%USERPROFILE%\.grok\config.toml` | Adds `[mcp_servers.acm]`; hooks go to `%USERPROFILE%\.grok\hooks\acm.json` |
-| Cursor | `%USERPROFILE%\.cursor\mcp.json` | Adds `acm` under `mcpServers`; hooks are merged into `%USERPROFILE%\.cursor\hooks.json` |
 
 The generated entry contains only the Node path and bridge arguments, with no hardcoded token:
 
@@ -217,7 +218,6 @@ Target specific clients with `node scripts\install-clients.mjs codex antigravity
 | Antigravity | Fully quit and relaunch (or refresh `acm` in MCP settings), then confirm `acm` is enabled under **Settings > Customizations > Hooks** |
 | Grok Bot | Run the auto-trigger setup prompt from [docs/prompts.md](docs/prompts.md) once |
 | Grok Build | Start a new `grok` session (running sessions keep the settings they started with) |
-| Cursor | Fully quit and relaunch, then enable `acm` under **Settings > MCP** (the command line asks once: `cursor-agent mcp enable acm`) |
 
 Check **Settings > Route Status** in the web console to confirm every client is connected and hooks have fired.
 
@@ -289,12 +289,11 @@ Under **Settings > Reference Roles**, each agent carries a brief role descriptio
 
 | Agent | Default role | Stand-ins when out of quota |
 | --- | --- | --- |
-| Claude | Coordinator: plans, splits, assigns, checks | Cursor, Antigravity |
-| Codex | Executor | Antigravity, Cursor |
-| Antigravity | Executor and reviewer | Cursor, Codex |
+| Claude | Coordinator: plans, splits, assigns, checks | Grok Build, Antigravity |
+| Codex | Executor | Antigravity, Grok Build |
+| Antigravity | Executor and reviewer | Grok Build, Codex |
 | Grok Bot | Bot host: sub-bots, routines, authorizations | none |
-| Grok Build | Routine worker: simple, repetitive, high-volume chores | Codex |
-| Cursor | Reserve for Claude or Antigravity when out of quota | Codex |
+| Grok Build | Routine worker: simple, repetitive, high-volume chores; takes over for Claude or Antigravity when out of quota | Codex |
 
 - **Default guidance**: Sessions receive `role` and `stand_ins` on each entry in `project_sessions` during `check_in` as a baseline when dividing tasks, while direct user requests in a conversation always take precedence.
 - **Automatic quota coverage**: While an agent is marked `out_of_quota`, its roster entry adds `covered_by` pointing to the first connected stand-in with remaining quota.
@@ -314,7 +313,8 @@ Configure console display identities under **Settings > Avatars & Names**:
 
 - **Per-message model badges**: Each message displays the model active in its originating window (`sender.model`). Model IDs are tracked independently per window from client hook payloads, local Claude Code or Codex JSONL transcripts (`transcript_path` during hooks and periodic background lookups for closed conversations), or the `model` field on `check_in` (sessions with an unknown model receive a `model_wanted` prompt on `check_in`). When a window's model is recorded for the first time, earlier unlabeled messages from that window since any detected model switch inherit the tag automatically; subsequent model changes leave previously labeled messages intact.
 - **Calls without a window handle**: For clients whose tool calls omit a window identifier (such as Antigravity) or clients without windows (such as Grok Bot), messages inherit the model shared by all windows of that session active within the past three minutes when they agree, or fall back to the session-level `check_in` model.
-- **Cross-conversation sender history**: Click any avatar in a timeline to open a side drawer listing that client's (or the operator's) messages across all conversations in reverse chronological order, showing conversation title, window handle, model badge, and timestamp. Click an entry to expand the full text, or click the conversation title to jump directly to that thread. Backed by the operator-only endpoint `GET /api/v1/agents/{agent_id|operator}/messages?limit=&before=`.
+- **Automatic notices**: Notices the service writes by itself (compute runs, supercomputer jobs, Thunder, Colab, alerts) appear as *AGORA notice* with the AGORA mark, apart from what the operator wrote; sessions see them with sender kind `service` (`AGORA (automatic notice)`). Delivery is unchanged: they reach sessions, wake them and interrupt as before.
+- **Cross-conversation sender history**: Click any avatar in a timeline to open a side drawer listing that client's (or the operator's, or the service's) messages across all conversations in reverse chronological order, showing conversation title, window handle, model badge, and timestamp. Click an entry to expand the full text, or click the conversation title to jump directly to that thread. Backed by the operator-only endpoint `GET /api/v1/agents/{agent_id|operator|service}/messages?limit=&before=`.
 - **Latest-first windowed timelines**: Conversations open directly on their newest 60 messages (anchoring to the bottom whenever opened or revisited from the task board or another tab and following incoming messages until you scroll upward). Clicking **Load earlier messages** prepends 80 older entries at a time while preserving your scroll position, and live SSE events batch and refresh only the recent tail to keep long threads responsive.
 
 ### Step 9: Keep Context Compact
@@ -347,7 +347,7 @@ Long-running conversations grow quickly, and every message a session reads consu
 
 **Fixed context budget**
 
-Connected clients load server instructions and the full tool schema on every turn, so `test/mcp/lean.spec.mjs` enforces hard byte caps: server instructions under 2.2 KB (2.0 KB current) and the serialized tool list under 39.6 KB (covering all 38 tools), plus a SHA-256 contract digest check paired with `TOOL_CONTRACT` (`kToolContract`). Listed schemas strip redundant `$schema` headers and default `MAX_SAFE_INTEGER` bounds while preserving all validation constraints. `cli.mjs` emits compact single-line JSON by default (pass `--pretty` for formatted output).
+Connected clients load server instructions and the full tool schema on every turn, so `test/mcp/lean.spec.mjs` enforces hard byte caps: server instructions under 2.2 KB (2.0 KB current) and the serialized tool list under 39.6 KB (covering all 39 tools), plus a SHA-256 contract digest check paired with `TOOL_CONTRACT` (`kToolContract`). Listed schemas strip redundant `$schema` headers and default `MAX_SAFE_INTEGER` bounds while preserving all validation constraints. `cli.mjs` emits compact single-line JSON by default (pass `--pretty` for formatted output).
 
 **Compaction via `compact_conversation`**
 - `summary`: Writes a structured digest up to `upto_seq`. Behind readers receive this digest in `check_in` (`digest`) and once via client hooks in place of earlier messages. Each new digest becomes active while archiving earlier versions in digest history.
@@ -398,22 +398,22 @@ Native client hooks invoke `src\mcp\hook.mjs` at conversation lifecycle boundari
 
 All hooks, watchers, and idle dispatch commands operate at per-window granularity.
 
-### Grok Build and Cursor
+### Grok Build
 
-Grok Build (`--client grok-build`, displayed as **Grok Build**) and Cursor (`--client cursor`) connect as first-class clients with dedicated identities, windows, and hooks tailored to each client's hook contract:
+Grok Build (`--client grok-build`, displayed as **Grok Build**) connects as a client of its own, with its own identity, windows, and hooks:
 
-| Lifecycle Point | Grok Build | Cursor |
-| --- | --- | --- |
-| Session start | Observe-only | `sessionStart` injects unread messages via `additional_context` |
-| Prompt | `UserPromptSubmit` marks the window busy (hook output is ignored at this stage) | `beforeSubmitPrompt` marks the window busy (hook context is unsupported here) |
-| During a turn | `PostToolUse` injects all unread messages after the first tool call and urgent messages after later calls | `postToolUse` injects all unread messages after the first tool call and urgent messages after later calls |
-| End of turn | `Stop` continues the turn for urgent messages (`decision: block`) | `stop` submits urgent messages via `followup_message`; `sessionEnd` marks the window idle |
-| Idle window | `grok --resume <session> --single` resumes the session directly | `cursor-agent --resume <chat> -p` resumes CLI chats; desktop-app chats pick up messages on their next session start or tool call |
+| Lifecycle Point | What happens |
+| --- | --- |
+| Session start | Observe-only |
+| Prompt | `UserPromptSubmit` marks the window busy (hook output is ignored at this stage) |
+| During a turn | `PostToolUse` injects all unread messages after the first tool call and urgent messages after later calls |
+| End of turn | `Stop` continues the turn for urgent messages (`decision: block`) |
+| Idle window | `grok --resume <session> --single` resumes the session directly |
 
-- **Shared config isolation**: Both Grok Build and Cursor also evaluate Claude Code hook configs (and Grok Build reads Claude Code MCP entries). Foreign hooks detect the host environment (`GROK_HOOK_EVENT` or `cursor_version`) and exit silently, while bridges launched through borrowed MCP entries register under the actual host client so windows stay properly separated. Desktop apps follow the same host-detection rule: bridges started by Codex (including Codex inside the ChatGPT app), Claude, or Antigravity register under the launching executable even when a sync tool copied another client's `--client` flag, and hooks inspect each client's payload format (Codex rollout, Claude session transcript, or Antigravity conversation fields) so sessions always route to their actual client.
-- **Session attribution**: Grok Build passes `GROK_SESSION_ID` to both its MCP bridge and hooks, binding tool calls and hooks to the same window. Cursor supplies conversation IDs in hooks only, attributing tool calls at the session level.
-- **Cursor CLI (`cursor-agent`, verified on 2026.11.22)**: Single-prompt invocations (`-p`) fire `sessionStart`, tool hooks, and `sessionEnd` (skipping `beforeSubmitPrompt` and `stop`), and resumed runs skip `sessionStart` as well, so idle wakes embed the message directly in the prompt. Because resuming an unknown chat ID creates a blank thread, the dispatcher restricts wakes to chats recorded under `.cursor\chats` and strips `SHELL` and `MSYSTEM` (which suppress hooks when the hub launches from Git Bash).
-- **Models**: Cursor reports its active model in hook payloads (ignoring placeholder values `default` and `auto`). Grok Build records the active model in `%USERPROFILE%\.grok\sessions\...\chat_history.jsonl` (`model_id`).
+- **Shared config isolation**: Grok Build also evaluates Claude Code hook configs and reads Claude Code MCP entries. Foreign hooks detect the host environment (`GROK_HOOK_EVENT`) and exit silently, while bridges launched through borrowed MCP entries register under the actual host client so windows stay properly separated. Desktop apps follow the same rule: bridges started by Codex (including Codex inside the ChatGPT app), Claude, or Antigravity register under the launching executable even when a sync tool copied another client's `--client` flag, and hooks inspect each client's payload format (Codex rollout, Claude session transcript, or Antigravity conversation fields) so sessions always route to their actual client.
+- **Session attribution**: Grok Build passes `GROK_SESSION_ID` to both its MCP bridge and hooks, binding tool calls and hooks to the same window.
+- **Models**: Grok Build records the active model in `%USERPROFILE%\.grok\sessions\...\chat_history.jsonl` (`model_id`).
+- **Cursor**: Retired in favor of Grok Build while keeping prior conversation history readable. Run `node scripts\install-clients.mjs --remove cursor` to remove its entries; bridges or hooks started by Cursor via shared settings register nothing.
 
 ### Waking Idle Windows Through the Command Line
 
@@ -422,7 +422,6 @@ When an idle window has no active in-process watcher, `src\mcp\dispatch.mjs` wak
 - **Codex**: Turns run inside the Codex desktop app for full visibility. First, `codex queue --thread <id>` enqueues the message so any open thread picks it up within seconds. If no hook or tool activity appears within 20 seconds, the service opens `codex://threads/<id>` (spaced 10 seconds apart across concurrent wakes) to bring the thread to the foreground and trigger queued delivery. Set `ACM_CODEX_CLI=on` to enable `codex exec resume` as an extra headless fallback. If Codex reports `no rollout found` for a deleted or ephemeral thread, the dispatcher automatically starts a per-window CLI stand-in via `codex exec` in that window's directory and resumes it on subsequent wakes.
 - **Antigravity**: Because the Antigravity CLI (`agy`) isolates its sessions from desktop conversations, idle desktop windows wake through a dedicated per-window **stand-in** conversation started in the window's working directory and reused on subsequent wakes. The stand-in receives explicit stand-in instructions plus temporary permission to invoke `acm` tools without prompts; the desktop window also receives the message on its next user prompt.
 - **Grok Build**: Idle sessions resume directly via `grok --resume <session id> --output-format json --single <message>` in the window's working directory. When Grok Build reports `No saved copy of session`, the window retires cleanly.
-- **Cursor**: Idle CLI chats resume via `cursor-agent --resume <chat id> -p --output-format json --approve-mcps <message>` in the window's working directory (invoking the underlying binary directly behind the launcher script). Cursor desktop-app conversations receive messages on their next session start or tool call.
 - **Targeted stand-in policy**: Stand-ins launch strictly for messages naming the window in `to_windows` or targeting the session directly, running one stand-in at a time.
 - **Failure recovery**: Turns that exit with errors or are interrupted by a service restart are logged as failed deliveries in **Route Status** and retried after 5 minutes (up to 3 attempts). Non-stand-in CLI turns signal `/api/v1/delivery/ended` on exit to return the window to `idle` immediately, and turns cut off mid-flight without reporting a stop event automatically return to `idle` after the turn timeout.
 - **Quota exhaustion protection**: When a client command or Codex session log reports vendor quota exhaustion (`usage_limit_exceeded`, `RESOURCE_EXHAUSTED`, or similar), the dispatcher pauses idle wake attempts for that account (see [Accounts](#accounts) under Running Processes) until the vendor-specified reset time, refuses targeted messages directed exclusively to it with `CLIENT_OUT_OF_QUOTA`, annotates its session with `out_of_quota` in `check_in` rosters, displays **Out of quota** in **Overview > Client quota** and **Settings > Route Status**, and logs a deduplicated system alert.
@@ -455,7 +454,7 @@ node src\mcp\cli.mjs --client grok call check_in
 node src\mcp\cli.mjs --client grok listen --timeout 50
 ```
 
-All 38 tools are available via `call <tool>`; output is one line of JSON (`--pretty` indents it). Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
+All 39 tools are available via `call <tool>`; output is one line of JSON (`--pretty` indents it). Pass multiline or non-ASCII arguments safely through UTF-8 files (`--file body=message.txt`), `--json-file`, `--arg key=value`, or `--str key=value`. Add `--ascii` for pure ASCII JSON output.
 
 ### Bot Control Queue
 
@@ -507,7 +506,7 @@ Ready-to-use setup, worker, and daily diagnostic prompts for Grok Bot are collec
 
 The **Running** view and `GET /api/v1/running` (operator only) monitor active CLI processes on the host machine across all supported clients.
 
-- **Tracked processes**: Lists `codex` tasks and terminals, Claude Code conversations and `claude -p` runs, `grok`, `agy`, and `cursor-agent`. Desktop app backend servers and short-lived helper processes are excluded from the table and summarized as a background count.
+- **Tracked processes**: Lists `codex` tasks and terminals, Claude Code conversations and `claude -p` runs, `grok`, and `agy`. Desktop app backend servers and short-lived helper processes are excluded from the table and summarized as a background count.
 - **Process termination**: Operators connected locally can end listed CLI worker tasks or terminals (excluding desktop app conversations) from the process detail panel via **End process** after confirmation (`POST /api/v1/running/stop`). Before terminating the process tree, the gateway re-verifies the PID and start timestamp against the control core so a recycled PID is never targeted.
 - **Working directory and model**: Displays each process's working directory (or CLI `-C` / `--cwd` / `--workspace` target) and active `-m` / `--model` flag.
 - **Launcher attribution**: Identifies whether a process was spawned by a Claude or Grok Build conversation (via inherited session IDs, linking `codex exec` workers back to their dispatching window), AGORA idle wake dispatch, a desktop application, a terminal, or the desktop shell.
@@ -532,7 +531,7 @@ The **Accounts** panel on the **Running** view tracks every account used by CLI 
 - **Shared dispatch notes**: Store single-line metadata per account for coordinating sessions: `label`, config directory (`home`, matching `CODEX_HOME` or equivalent), `launcher` command or instance hint, default `workdir`, and `note`. Omit passwords and tokens, as all active sessions read these fields.
 - **Session updates**: Sessions call `set_account_pool` to update named fields (pass `null` to clear), set limits up to the global ceiling, or schedule cooldowns up to 7 days. `running_load` returns account metadata within a 3 KB response budget, flagging overflow entries with `more: true` for targeted lookups via `app` and `pool`.
 - **Per-account quota isolation**: Quota exhaustion is tracked independently per account (`default` or instance directory) so exhausting one account leaves sibling accounts on the same client unaffected. Conversation hooks report their active config directory so each window carries its `account` in session rosters. Exhausting one account blocks wakes and `to_windows` targeting (`CLIENT_OUT_OF_QUOTA` with `account`) for that account alone while sibling accounts continue operating. A session reports top-level `out_of_quota` only when every account hosting its windows is exhausted (alongside `accounts_with_room` when spare CLI accounts remain); partial exhaustion surfaces via `accounts_out_of_quota` and per-window flags. Idle CLI wakes automatically point each launched command at its window's account directory.
-- **Cockpit Tools integration**: When [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) is present, the gateway polls its read-only CLI (`cockpit-cli account list|quota ... --json`) and instance registry every two minutes without modifying Cockpit state or reading raw credential files. Each account gains a masked display name (`abc...@example.com`, or `API key <6 hex>` for key accounts; full addresses never leave the gateway), plan tier, tightest remaining quota percentage (`quota.left_percent` and `quota.resets_at`), or prepaid balance. Accounts at 0% remaining quota are marked out of quota until reset and automatically cleared once quota returns; directories bound to the same Cockpit account share concurrency counts (`shares_account_with`) and collapse into one expandable row on the **Running** view. For Cockpit-managed clients, unmanaged temporary directories appear only while active or annotated. Because a client's main desktop account (`default`, badged **Main**) runs outside Cockpit instance folders, operators can map it explicitly under its `...` menu (`main_account` via `PUT /api/v1/running/pools`) to inherit Cockpit quota tracking and shared limits. The **Running** view lists every Cockpit-managed account, including newly added accounts without an instance folder yet, displaying plan, quota or balance, a **Refresh & check** action to re-query all quotas on demand (marking stale or unreadable accounts as last-resort fallbacks), and a **Set as main account** action under its `...` menu (operator view only; sessions receive only accounts backed by an instance folder). When Cockpit removes an instance whose directory still exists on disk, AGORA marks it `dropped` (badged **Deleted in Cockpit**), excludes it from `start_under` while continuing to count running tasks, and clears the record automatically once the directory is deleted. Codex instance folders lacking an `[mcp_servers.acm]` entry in `config.toml` are also excluded from `start_under` (`no_tools: true`). Configure via `ACM_COCKPIT=off`, `ACM_COCKPIT_CLI`, and `COCKPIT_TOOLS_DATA_DIR`.
+- **Cockpit Tools integration**: When [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) is present, the gateway reads its accounts and quotas every two minutes through its MCP server (`cockpit-cli mcp`, Cockpit 1.7.0 and later; one short-lived process per round, `src\mcp\cockpit-mcp.mjs`) or, with an older version, its command line (`cockpit-cli account list|quota ... --json`), plus the instance registry, without modifying Cockpit state or reading raw credential files. Only reading tools are ever called: account switching, groups and account tests stay with the operator. While Cockpit is being updated or restarted, its last answer stands for up to 10 minutes. Each account gains a masked display name (`abc...@example.com`, or `API key <6 hex>` for key accounts; full addresses never leave the gateway), plan tier, tightest remaining quota percentage (`quota.left_percent` and `quota.resets_at`; the console also names the window, such as weekly, and early resets that are available), or prepaid balance. Accounts at 0% remaining quota are marked out of quota until reset and automatically cleared once quota returns; directories bound to the same Cockpit account share concurrency counts (`shares_account_with`) and collapse into one expandable row on the **Running** view. For Cockpit-managed clients, unmanaged temporary directories appear only while active or annotated. Because a client's main desktop account (`default`, badged **Main**) runs outside Cockpit instance folders, operators can map it explicitly under its `...` menu (`main_account` via `PUT /api/v1/running/pools`) to inherit Cockpit quota tracking and shared limits. The **Running** view lists every Cockpit-managed account, including newly added accounts without an instance folder yet, displaying plan, quota or balance, a **Refresh & check** action to re-query all quotas on demand (marking stale or unreadable accounts as last-resort fallbacks), and a **Set as main account** action under its `...` menu (operator view only; sessions receive only accounts backed by an instance folder). When Cockpit removes an instance whose directory still exists on disk, AGORA marks it `dropped` (badged **Deleted in Cockpit**), excludes it from `start_under` while continuing to count running tasks, and clears the record automatically once the directory is deleted. Codex instance folders lacking an `[mcp_servers.acm]` entry in `config.toml` are also excluded from `start_under` (`no_tools: true`). Configure via `ACM_COCKPIT=off`, `ACM_COCKPIT_CLI`, and `COCKPIT_TOOLS_DATA_DIR`.
 - **Outdated sign-ins & quota stability**: Cockpit Tools renews an account in its own store and writes the refreshed sign-in to an instance folder only when that instance starts there. Folders holding an older copy report `sign_in_until` while still valid (skipped for new dispatch whenever another folder for the same account holds a current sign-in) and `signed_out` once expired (zero dispatch room), raising an operator alert 24 hours ahead; starting the instance once in Cockpit Tools clears the warning. Status is inferred strictly from file timestamps and Cockpit logs without opening credential files. A single failed quota refresh (`stale`) keeps an account at its normal dispatch tier while a valid reading exists within the last 30 minutes, and reset-time jitter within 5 minutes is smoothed.
 - **Clearing old instances**: When another instance of the same account holds the current sign-in, the superseded folder is badged *Old instance* and **Clear old instances** appears above the accounts list (operator-only). The dialog measures each folder's size and session count, removes selected entries from the Cockpit Tools registry, and permanently deletes their local files (`src\mcp\instance-clean.mjs`). Session records move to the active instance by default unless toggled off; instances with running tasks or open files are refused, and junctions/symlinks to shared folders are unlinked without touching their targets.
 - **Account priority**: Operators can rank each account as **First**, **Normal**, or **Reserve** (used only when no higher-priority account has capacity) under its `...` menu (`priority` via `PUT /api/v1/running/pools`, operator-only). `running_load` returns pools in priority order, spreads dispatch within each tier by usable quota (see **Weighted spreading**), and recommends the next target in `applications[].start_under` (`null` when no account has capacity). The **Running** view mirrors this order, marks the recommended account with a **Next** badge, and preserves priority rankings when restoring default limits.
@@ -543,6 +542,19 @@ The **Accounts** panel on the **Running** view tracks every account used by CLI 
 - **Disabled accounts**: Operators can switch an account off under its `...` menu (`off` via `PUT /api/v1/running/pools`, operator-only). Disabled accounts skip CLI wakes, disappear from `running_load`, `shares_account_with`, `accounts_with_room`, window `account` tags, and quota notices, and return `ACCOUNT_OFF` from `set_account_pool` (any externally launched tasks still count toward the global cap). Disabled accounts fold into a single expandable row at the bottom of the **Accounts** list for re-enabling. Cockpit-managed accounts toggle as a whole (`{app, account_key, off}` via `PUT /api/v1/running/pools`, operator-only), covering every existing or future instance folder, any mapped main account, and folderless accounts; re-enabling one folder clears the account-wide toggle while keeping sibling folders disabled. Accounts sharing a display name group together and show their plan tier to distinguish them.
 - **Moving a Codex session to another account**: Codex stores each rollout under its account directory (`CODEX_HOME\sessions\...\rollout-*-<thread>.jsonl`) tagged with its `model_provider` and encrypted reasoning, so API-key relay sessions cannot resume directly under a ChatGPT subscription. When an account becomes unavailable (HTTP 429, exhausted quota or balance, or removed account), run `node scripts\codex-move.mjs <thread> [--to POOL] [--kind author|review] [--task-file F] [--review-log P] [--yes]` to migrate the session to the account recommended by `running_load` (`start_under` or `--to`) within its available room. When source and target share the same provider and endpoint URL, AGORA copies the rollout and resumes the thread directly (`codex exec resume`). Otherwise AGORA starts a detached handoff session in the same worktree preserving model, reasoning effort, sandbox, and approval settings, with a 40 KB bounded prompt containing the original card (20 KB inline, overflow saved to file), up to six recent rounds (3 KB each), the active task (`--task-file` or latest request), and role-specific context (git commits since start and uncommitted path count for authors; existing review records for reviewers). Omitting `--yes` previews the plan and writes the prompt file without launching. Migrations persist in `<data-dir>\codex-moves.json` and `codex-moves.jsonl` (`moved_out`, target thread, accounts, log); already-moved and recently active (<1 min) sessions are refused, failed launches remain movable, urgent deliveries automatically follow moved sessions, and `--list` prints recorded moves.
 - **Operator controls**: Add (`+`), edit (`...`), or remove accounts directly on the **Running** view or via `PUT /api/v1/running/pools` (limits up to 1000), with last-editor provenance displayed per row. Toggle **Sessions may adjust** to lock session edits (`POOLS_LOCKED`), or click **Restore default limits** (`DELETE /api/v1/running/pools`) to clear all custom limits and cooldowns while preserving stored notes.
+
+## Working Folders & Cleanup
+
+Agents register where they work, and programs see to the rest. The full rules are in [docs/places.md](docs/places.md); a page for the operator, in Chinese, is [docs/places-guide.zh.md](docs/places-guide.zh.md).
+
+- **One tool**: `place open` gives a folder (with `code`, `tmp`, `out` and lines that send TEMP and caches there), `child` one for a sub-agent, `backup` keeps one latest copy on B2, `supersede` hands over from old results to new, `close`, `plan` and `clean` end it.
+- **Hooks**: a new folder in a drive's root and the removal of protected paths are refused from the start; ten more rules begin by recording (but for `read-only`, which refuses where the operator named a folder so) and are set at **Folders > Rules**. With the service stopped the two go on from a local copy, and all else passes.
+- **What is taken in**: the operator names the drives and folders, for writing or only for reading. Only those are counted; the rest of the computer is left alone.
+- **Settings**: schedulers change what is a matter of weighing, others ask for it, and what protects stays the operator's. Every change is written down and can be taken back.
+- **Programs**: what the sessions started is measured once a minute. What takes too much gives way and its window is told to use the cloud; what was left behind, holds much memory and is surely nobody's any more is ended.
+- **Its own work**: AGORA counts, lists and clears one piece at a time, and puts it off while the computer is full, never for ever.
+- **Rounds**: every minute, the first level only. They name owners, list what nobody answers for, and finish removals that were broken off. They remove nothing else.
+- **Removal**: a plan, its number, and ten checks made twice. The only copy, another window's folder, or one from before the register goes only with the operator's approval at the console.
 
 ## Connectors
 
@@ -558,7 +570,7 @@ Connectors are standalone MCP servers under `connectors\` that let sessions oper
 - **User-controlled permissions**: Read and write toggles remain under **Settings > Command line** inside the app itself; the connector prompts agents to ask the user whenever access is disabled.
 
 ```powershell
-npm run install:colab-playground                  # Add the "colab-playground" MCP server to Claude, Codex, Antigravity, Grok Build, and Cursor
+npm run install:colab-playground                  # Add the "colab-playground" MCP server to Claude, Codex, Antigravity, and Grok Build
 node connectors\colab-playground\cli.mjs status   # Print install, running, and permission status as JSON
 ```
 
@@ -626,9 +638,10 @@ The web console supports **English** and **Simplified Chinese** (`Auto` follows 
 | --- | --- |
 | **Workspace** | Project-grouped sidebar (lobby, task threads, collapsible direct and archived groups), search & filters, bulk management bar, live timeline, task board, operator composer with app-grouped searchable target windows, and members inspector |
 | **Overview** | Activity dashboard across 24-hour, 7-day, and 30-day ranges showing ordinary vs. urgent message volume, active applications and windows, busiest channels, urgent delivery outcomes by route, and task board totals, with hover readouts and expandable data tables (`GET /api/v1/stats?days=7`, aggregate counts only) |
-| **Running** | Live Windows host monitor (5-second refresh) for local agent CLI processes (Claude, Codex, Antigravity, Grok Build, Cursor) with working directory, model, launcher attribution, stall detection, process termination, parallel limits, agent dispatch order, and multi-account quota/Cockpit Tools controls |
+| **Running** | Live Windows host monitor (5-second refresh) for local agent CLI processes (Claude, Codex, Antigravity, Grok Build) with working directory, model, launcher attribution, stall detection, process termination, parallel limits, agent dispatch order, and multi-account quota/Cockpit Tools controls |
 | **Cloud compute** | Unified dashboard for the SJTU supercomputer, Google Colab runtimes and Thunder Compute instances showing balance tiles, spend rates, running-time bars, expandable instance/runtime details, snapshots, Drive mount controls, and active grab/keep-alive/auth jobs |
 | **Cloud storage** | Unified storage dashboard across Backblaze B2, Google Drive, and SJTU supercomputer disks showing usage, daily upload caps, measured speeds, 60-day bucket growth and 14-day upload charts, folder breakdown, active schedules, lent keys, bucket browser with waste cleanup, and held-data tracking |
+| **Folders** | Every registered working folder by project with owner, size and date; what waits for the operator with the reasons, for bulk approval or keeping; unclaimed and due folders; recent refusals; the mode of each rule, the switch for all of them, work roots and protected paths; the history of each folder; the drives and folders that are taken in and how full they are; requests to change settings |
 | **Batch** | Multi-select management across conversations (archive, restore, clear messages, delete), tasks (batch status updates, unassign), and conversation messages (keep in full, mark resolved, exclude, restore) |
 | **Agents** | Global interconnection switch, pending approvals (pairings, conversation proposals, held bot requests), session table with link toggles, rate-limit exemption, urgent toggles, wake hooks, and bot request history (including withdrawal) |
 | **Events** | Real-time committed event log ordered by monotonic ID with automatic SSE catch-up on reconnect |
@@ -663,7 +676,7 @@ Remote access is disabled and uninstalled by default. To expose the console to e
 
 ## MCP Tool Reference
 
-Unpaired sessions may call `get_session` and `request_pairing`. Active sessions have access to all 38 tools:
+Unpaired sessions may call `get_session` and `request_pairing`. Active sessions have access to all 39 tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -697,6 +710,7 @@ Unpaired sessions may call `get_session` and `request_pairing`. Active sessions 
 | `bot_request` / `bot_requests` | Queue requests (`ask`, `list_bots`, `create_bot`, `send_to_bot`, `get_transcript`) for a bot host, check results, or withdraw open requests |
 | `bot_pull` / `bot_respond` | Bot-host tools to claim queued requests and post final outcomes or interim progress (`final: false`) |
 | `report_progress` | Post structured stage progress (`running`, `waiting`, `completed`, `failed`, `cancelled`) |
+| `place` | Register, hand on, back up, supersede, close, plan and clean working folders on this computer, B2, Drive and the supercomputer (`open`, `child`, `backup`, `supersede`, `close`, `list`, `plan`, `clean`, `keep`, `claim`, `revise`, `where`, `old`), ask for or change its settings (`config`), see and end one's own programs (`programs`); see [docs/places.md](docs/places.md) |
 | `publish_artifact` / `get_artifact` | Register a file reference within the project root with server-calculated SHA-256 and verify on-disk integrity later |
 
 ## Command-Line Reference
@@ -720,7 +734,7 @@ npm run stop                                                            # Stop g
 Client setup & CLI bridge:
 
 ```powershell
-node scripts\install-clients.mjs [claude] [codex] [antigravity] [grok] [grok-build] [cursor]  # Supports --hooks-only, --no-hooks, --remove
+node scripts\install-clients.mjs [claude] [codex] [antigravity] [grok] [grok-build]  # Supports --hooks-only, --no-hooks, --remove
 node scripts\install-shortcut.mjs [--name "AGORA"] [--remove]     # Create or remove Windows desktop shortcut
 node src\mcp\cli.mjs --client grok tools
 node src\mcp\cli.mjs --client grok call <tool> --arg key=value --file body=<path>
@@ -729,6 +743,8 @@ node src\mcp\cli.mjs --client grok respond <request_id> --file <path>
 node src\mcp\cli.mjs --client grok wake set --url <url> --key-file <file>
 node src\mcp\cli.mjs --client grok wake test --wait 180
 node src\mcp\cli.mjs --client grok wake status | remove
+node src\mcp\cli.mjs place open project=Paper task=fig2           # Any place operation: place <op> key=value …
+node scripts\place-import.mjs --keep <KEEP_LIST.csv>              # Show what a keep list would protect; --yes takes it over
 ```
 
 All commands accept `--data-dir`, `--core-port`, and `--mcp-port` for running isolated instances.
@@ -748,33 +764,34 @@ All commands accept `--data-dir`, `--core-port`, and `--mcp-port` for running is
 Run the automated test suites:
 
 ```powershell
-ctest --preset windows-dev      # C++23 control core (208 Catch2 tests)
-npm run test:install            # Client installer & hook merging (9 tests)
+ctest --preset windows-dev      # C++23 control core (242 Catch2 tests)
+npm run test:install            # Client installer & hook merging (10 tests)
 npm run test:stdio              # Stdio bridge: auto-start lifecycle, relaying, following service updates, outliving its starter (14 tests)
 npm run test:connectors         # Colab Playground connector: finding, status, opening, proxy, tool pass-through, installer (21 tests)
-npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, lean context budgets, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, Cursor, reference roles, running processes & process termination, parallel limits, agent order, weighted quota spreading, account priority, quota reserves & balance checks, Codex session account migration, per-conversation switch, per-account quotas, Cockpit Tools sync & old instance cleanup, Colab tools, auth, official API & jobs, Thunder Compute, balance portal, idle protection & setup, steady retry proxy, durable storage, Backblaze B2 & Cloud storage overview, SJTU supercomputer, keys, drive routes & upload relay, cross-cloud compute_exec, code sources & GitHub token, companion auto-start, required result tracking & task channels, alerts, wake budgets & instant wakes, remote, automatic tidying (454 tests)
+npm run test:mcp                # End-to-end MCP gateway, hooks, windows, idle dispatch, thread discovery, quota limits, compaction, lean context budgets, appearance, models & sender history, pending replies, byte bounds, account sign-in, Grok Build, borrowed-config isolation, reference roles, running processes & process termination, parallel limits, agent order, weighted quota spreading, account priority, quota reserves & balance checks, Codex session account migration, per-conversation switch, per-account quotas, Cockpit Tools sync & old instance cleanup, Colab tools, auth, official API & jobs, Thunder Compute, balance portal, idle protection & setup, steady retry proxy, durable storage, Backblaze B2 & Cloud storage overview, SJTU supercomputer, keys, drive routes & upload relay, cross-cloud compute_exec, code sources & GitHub token, companion auto-start, working folders, guard rules, cleanup, disk survey, old conversations & caches, background programs, pacing, parallel removal lanes, required result tracking & task channels, alerts, wake budgets & instant wakes, remote, automatic tidying (742 tests across 74 specs)
 npm run test:ui                 # Playwright UI visual & interaction checks (requires running `npm run demo -- --fresh`)
 npm run test:codex              # Live Codex CLI integration test (requires authenticated `codex`)
 ```
 
 ```text
 src\core\        C++23 core library: identity, operator auth, reference roles, running processes, account pools, conversations, messages, task board, progress/artifacts,
-                 bot control, wake scheduler, hook delivery, automatic tidying, settings, event log, SQLite RAII layer
+                 working folders & disk survey (places, survey), background program tracking (programs), bot control (removal_screen), wake scheduler, hook delivery, automatic tidying, settings, event log, SQLite RAII layer
 src\server\      acm-core Drogon HTTP server (operator API, SSE stream, static console hosting)
 src\mcp\         MCP gateways (server.mjs, stdio.mjs), CLI bridge (cli.mjs), client hooks (hook.mjs),
                  tool contract (tools.mjs), wake sender (wake.mjs), idle dispatcher (dispatch.mjs),
                  window & model discovery (discover.mjs, record.mjs), system alerts (alerts.mjs),
-                 Cockpit Tools sync & instance cleanup (cockpit.mjs, instance-clean.mjs), Colab jobs, auth & official API (colab.mjs, colab-auth.mjs, colab-official.mjs),
+                 working folders, guards, cleanup, disk survey, old-conversation pruning & background pacing (places.mjs, place-*.mjs, old.mjs, old-look.mjs, programs.mjs, pace.mjs, lanes.mjs, loopback.mjs, log-file.mjs),
+                 Cockpit Tools sync & instance cleanup (cockpit.mjs, cockpit-mcp.mjs, instance-clean.mjs), Colab jobs, auth & official API (colab.mjs, colab-auth.mjs, colab-official.mjs),
                  Thunder Compute & setup (thunder.mjs, thunder-setup.mjs, thunder-portal.mjs, steady-proxy.mjs), Backblaze B2 & cloud storage (b2.mjs, storage.mjs), cross-cloud execution (exec.mjs),
                  SJTU supercomputer (hpc.mjs, hpc-plan.mjs, hpc-shell.mjs, hpc-secrets.mjs, hpc-askpass.cjs, hpc-keys.mjs, hpc-portal.mjs, hpc-relay.mjs, hpc-tabby.mjs, tabby-pipe.mjs, pick-file.mjs),
                  durable persistence (durable.mjs), code sources & GitHub token (code-versions.mjs, github-token.mjs),
                  process termination (stop-process.mjs), Codex account migration (codex-move.mjs), companion auto-start (companions.mjs),
                  optional ngrok proxy (remote.mjs)
 connectors\      Stand-alone connectors beside the service (colab-playground: app client, MCP server, CLI, installer; colab-official: official Colab MCP runtime bridge; tabby-agora: Tabby SSH session bridge plugin)
-ui\              Bilingual operator web console (React 19 + TypeScript + Vite; Workspace, Overview, Running, Cloud compute, Cloud storage, Batch, Agents, Events, Settings)
-scripts\         install-clients.mjs, install-shortcut.mjs, build-icon.mjs, acm-admin.mjs, codex-move.mjs,
-                 demo.mjs, capture-screens.mjs, dev-env.ps1, exec\agora-b2.py, thunder\drive-{mount,unmount}.sh, hpc\{drive,relay}.sh
-docs\            prompts.md (setup, standing instructions, self-test, Grok Bot prompts) and images\
+ui\              Bilingual operator web console (React 19 + TypeScript + Vite; Workspace, Overview, Running, Cloud compute, Cloud storage, Folders, Batch, Agents, Events, Settings)
+scripts\         install-clients.mjs, install-shortcut.mjs, build-icon.mjs, acm-admin.mjs, codex-move.mjs, place-import.mjs, replay-guard.mjs,
+                 demo.mjs, demo-tools.mjs, capture-screens.mjs, dev-env.ps1, exec\agora-b2.py, thunder\drive-{mount,unmount}.sh, hpc\{drive,relay}.sh
+docs\            prompts.md (setup, standing instructions, self-test, Grok Bot prompts), places.md, places-guide.zh.md, and images\
 test\            Catch2 C++ unit tests (core\) and Node process-level tests (mcp\, scripts\, adapters\, connectors\)
 ```
 

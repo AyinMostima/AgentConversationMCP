@@ -1,6 +1,6 @@
 // What is running on this computer for the applications the service knows: the
-// command lines that are at work (Codex, Grok Build, Antigravity's agy, Cursor's
-// agent, Claude Code), where each works, and who started it.
+// command lines that are at work (Codex, Grok Build, Antigravity's agy, Claude
+// Code), where each works, and who started it.
 //
 // A process is told by its program and its command line (classify_process), and
 // who started it by what it inherited and by the programs above it (opener_of):
@@ -21,13 +21,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace acm {
 
 // What a running program is to the applications this service knows.
 struct ProcessKind {
-    std::string app;             // "claude", "codex", "antigravity", "grok-build", "cursor"; empty: none of them
+    std::string app;             // "claude", "codex", "antigravity", "grok-build"; empty: none of them
     std::string role;            // "job" (one task, no window), "terminal" (someone types into it),
                                  // "session" (a conversation of a desktop app), "backend", "helper"
     std::string model;           // named on the command line, or empty
@@ -54,11 +55,11 @@ struct ProcessRecord {
     bool readable = false;
 };
 
-// The variables that are read of a process: which conversation started it, and which
-// account it runs under. An application keeps an account's settings and sign-in in a folder,
+// The variables that are read of a process: which conversation started it, which registered
+// folder it was started for, and which account it runs under. An application keeps an account's settings and sign-in in a folder,
 // and a tool that runs several accounts side by side points each copy at a folder of its own.
 inline constexpr const char* kMarks[] = {"CLAUDE_CODE_SESSION_ID", "GROK_SESSION_ID", "CODEX_HOME",
-                                         "CLAUDE_CONFIG_DIR",      "GROK_HOME",       "CURSOR_CONFIG_DIR"};
+                                         "CLAUDE_CONFIG_DIR",      "GROK_HOME",       "AGORA_PLACE"};
 
 // The account a process of `app` runs under: empty for the application's own default
 // account, else the name of the folder that account is kept in (an instance of a tool that
@@ -145,10 +146,32 @@ private:
     std::map<std::int64_t, Seen> seen_;
 };
 
+// A process as the system lists it: all of them come in one call, and none is opened for it.
+struct Measured {
+    std::int64_t pid = 0;
+    std::int64_t parent = 0;
+    std::string name;
+    std::int64_t created = 0;  // file time
+    std::uint64_t ticks = 0;   // processor time, 100 ns
+    std::uint64_t io = 0;      // bytes read, written and otherwise moved
+    std::uint64_t memory = 0;  // what it holds for itself
+    unsigned long session = 0;
+    long priority = 8;
+};
+using Everything = std::unordered_map<std::int64_t, Measured>;
+
 // Whether this build can look at other processes at all (Windows only).
 bool process_scan_supported();
 // One process by its id; `readable` is false when it is gone or may not be read.
 ProcessRecord read_process(std::int64_t pid);
+// All processes there are; throws NOT_READ.
+Everything everything();
+// What started it, when that is still running and is what started it: numbers are given out again.
+const Measured* parent_of(const Everything& all, const Measured& one);
+// What a process of the list says of itself, read once and remembered while it runs.
+ProcessRecord known_process(const Measured& one);
+// What is not in the list any more is forgotten. Who looks again and again calls it at each look.
+void forget_gone_processes(const Everything& all);
 // Every process that belongs to one of the known applications (listed or not), with who started it.
 std::vector<RunningProcess> scan_processes();
 

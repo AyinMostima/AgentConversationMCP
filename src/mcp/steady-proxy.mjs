@@ -16,13 +16,14 @@ function dial(host, port, proxy, ms) {
       const timer = setTimeout(() => socket.destroy(new Error('timeout')), ms);
       socket.once('connect', () => {
         clearTimeout(timer);
-        socket.removeListener('error', fail);
+        socket.removeListener('error', lost);
         done(socket);
       });
-      socket.once('error', (error) => {
+      const lost = (error) => {
         clearTimeout(timer);
         fail(error);
-      });
+      };
+      socket.once('error', lost);
       return;
     }
     const name = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
@@ -92,15 +93,17 @@ export async function steadyProxy({ env = process.env, answerMs = 5000, routes }
           clearTimeout(timer);
           timer = true;
           client.removeListener('data', arm);
+          client.removeListener('close', gone);
           go(value);
         };
+        const gone = () => end(undefined);
         socket.once('data', (chunk) => {
           // What follows waits until it has somewhere to go.
           socket.pause();
           end(chunk);
         });
         socket.once('close', () => end(undefined));
-        client.once('close', () => end(undefined));
+        client.once('close', gone);
       });
       if (answer === undefined) {
         up = undefined;

@@ -2,6 +2,7 @@
 // prefill target, optional ngrok remote access, and service restart control.
 import { useContext, useEffect, useRef, useState } from 'react';
 import type { ClientHook, Companions as CompanionsState, RoleEntry } from './api';
+import { inService } from './Agents';
 import { ConfirmDialog, useConsole } from './App';
 import { CloudSettings } from './CloudSettings';
 import { ActionButton, AvatarContext, CLIENT_OF_PROVIDER, CopyButton, Icon, MoreButton, Pill, ProviderMark, Segmented, SubmitButton, Switch, avatarSlot, formatTime, useBusy } from './format';
@@ -91,7 +92,7 @@ function Identities() {
   const replaced = Object.keys(data.avatars ?? {}).length;
   // One row per provider: its agents share a face.
   const seen = new Set<string>();
-  const agents = data.agents.filter((agent) => !seen.has(agent.provider) && seen.add(agent.provider));
+  const agents = data.agents.filter((agent) => inService(agent, data.sessions) && !seen.has(agent.provider) && seen.add(agent.provider));
   return (
     <section className="setting setting-stack">
       <div className="setting-row">

@@ -8,6 +8,8 @@
 //                                    stream when Accept is text/event-stream
 #include "core/control_service.hpp"
 #include "core/crypto.hpp"
+#include "core/programs.hpp"
+#include "core/survey.hpp"
 
 #include <drogon/drogon.h>
 
@@ -491,6 +493,10 @@ private:
         if (path.size() == 4 && resource == "running" && is(3, "thunder") && method == drogon::Post) {
             return ok(service_.admin("thunder_state", "", parse_body(request)));
         }
+        // Gateway: the register of working places (see places.hpp).
+        if (path.size() == 4 && resource == "places" && method == drogon::Post) {
+            return ok(service_.admin("place", path[3], parse_body(request)));
+        }
         if (path.size() == 3) {
             if (resource == "bootstrap" && method == drogon::Get) {
                 json state = service_.admin("bootstrap", "", json::object());
@@ -555,6 +561,9 @@ private:
                     }
                 }
             }
+        }
+        if (path.size() == 4 && resource == "bot-requests" && method == drogon::Get) {
+            return ok(service_.admin("bot_request", path[3], json::object()));
         }
         if (path.size() == 5 && method == drogon::Post) {
             if (resource == "pairings" && is(4, "approve")) {
@@ -738,6 +747,13 @@ private:
 
 int wmain(int argc, wchar_t** argv) {
     try {
+        // A look over a disk or over what runs, in a process of its own: no data directory, no service.
+        if (argc > 1 && std::wstring_view(argv[1]) == L"survey") {
+            return acm::survey::main(argc, argv);
+        }
+        if (argc > 1 && std::wstring_view(argv[1]) == L"programs") {
+            return acm::programs::main(argc, argv);
+        }
         const Options options = parse_options(argc, argv);
         std::filesystem::create_directories(options.data_dir);
         acm::ControlService service(options.data_dir);

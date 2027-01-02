@@ -29,7 +29,8 @@
 import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { recordPath, recordedModel } from './record.mjs';
+import { noPace } from './pace.mjs';
+import { recordPath, recordedModelSoon } from './record.mjs';
 
 const DAY_MS = 24 * 3600 * 1000;
 const FIRST_LINE_LIMIT = 4 * 1024 * 1024;
@@ -232,17 +233,19 @@ export async function labelModels({ coreUrl, adminToken, env = process.env, stat
   }
   const models = [];
   let looked = 0;
+  let read = 0;
+  for (const [id, at] of state.tried) if (now - at > 2 * 3600 * 1000) state.tried.delete(id);
   for (const window of asked.result.windows) {
     if (now - (state.tried.get(window.window_id) ?? 0) < 3600 * 1000) {
       continue;
     }
-    if (looked === 12) {
+    if (looked === 12 || read > 128 * 1024 * 1024) {
       // The rest in the next round: reading must not hold up everything else here.
       break;
     }
     looked += 1;
-    await new Promise((done) => setImmediate(done));
-    const { model, since } = recordedModel(recordPath(window.client, window.client_session, { env, index: state.index }), { maxBytes: 512 * 1024 * 1024 });
+    const { model, since, bytes } = await recordedModelSoon(recordPath(window.client, window.client_session, { env, index: state.index }), { maxBytes: 512 * 1024 * 1024 });
+    read += bytes;
     if (model === undefined) {
       state.tried.set(window.window_id, now);
       continue;
@@ -259,7 +262,7 @@ export async function labelModels({ coreUrl, adminToken, env = process.env, stat
   return told.result.labelled;
 }
 
-export function startDiscovery({ coreUrl, adminToken, intervalMs = 60000, say, env = process.env }) {
+export function startDiscovery({ coreUrl, adminToken, intervalMs = 60000, say, pace = noPace, env = process.env }) {
   const known = new Map();
   const labelling = { index: new Map(), tried: new Map() };
   let busy = false;
@@ -292,7 +295,7 @@ export function startDiscovery({ coreUrl, adminToken, intervalMs = 60000, say, e
           say(`${envelope.result.retired} ${client} sub-agent conversation(s) are no longer listed as windows`);
         }
       }
-      const labelled = await labelModels({ coreUrl, adminToken, env, state: labelling });
+      const labelled = (await pace.begin('models', 'upkeep', () => labelModels({ coreUrl, adminToken, env, state: labelling }))) ?? 0;
       if (labelled > 0) {
         say(`${labelled} conversation(s) got their model name from the clients' records`);
       }
@@ -307,6 +310,7 @@ export function startDiscovery({ coreUrl, adminToken, intervalMs = 60000, say, e
     }
   }
 
+  // Half a round away from what else is done each minute.
   const first = setTimeout(() => void round(), Math.min(5000, intervalMs));
   first.unref();
   const timer = setInterval(() => void round(), intervalMs);

@@ -7,6 +7,7 @@
 // serves the operator console and its API on its own port.
 //
 //   node src/mcp/server.mjs [--data-dir DIR] [--mcp-port 8765] [--core-port 8766] [--core-exe PATH] [--ui-dir DIR]
+import './loopback.mjs';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -25,6 +26,17 @@ import { driveUsable, thunderSetup, SetupError } from './thunder-setup.mjs';
 import { codeVersions, LedgerError } from './code-versions.mjs';
 import { githubToken, TokenError } from './github-token.mjs';
 import { startExec } from './exec.mjs';
+import { startPlaces } from './places.mjs';
+import { startPatrol } from './place-patrol.mjs';
+import { startCloud } from './place-cloud.mjs';
+import { sumOf } from './place-disk.mjs';
+import { placeConsole } from './place-console.mjs';
+import { startLedger } from './place-ledger.mjs';
+import { startConfig } from './place-config.mjs';
+import { runCore, startSurvey } from './place-survey.mjs';
+import { startFollow } from './place-follow.mjs';
+import { startPrograms, watchPrograms } from './programs.mjs';
+import { startOld } from './old.mjs';
 import { startHpc } from './hpc.mjs';
 import { startB2 } from './b2.mjs';
 import { startStorage } from './storage.mjs';
@@ -33,6 +45,8 @@ import { stopProcess } from './stop-process.mjs';
 import { companionsState, startCompanions } from './companions.mjs';
 import { startDiscovery } from './discover.mjs';
 import { startDispatcher } from './dispatch.mjs';
+import { turnLog } from './log-file.mjs';
+import { noPace, startPace } from './pace.mjs';
 import { startWakeDispatcher } from './wake.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -79,6 +93,15 @@ let hpc;
 // compute_exec: run code and jobs on any of them, recorded against the code ledger.
 let exec;
 let storage;
+// The register of working folders, and what removes them.
+let places;
+// What the sessions' programs take of this computer.
+let programs;
+let patrol;
+let cloudPlaces;
+let placesForConsole;
+let old;
+const placesOff = { status: 503, ok: false, error: { code: 'PLACES_UNAVAILABLE', message: 'the register of working folders is still starting', details: {} } };
 const execOff = { status: 503, ok: false, error: { code: 'EXEC_UNAVAILABLE', message: 'compute_exec is not served by this service (Colab, Thunder and the supercomputer are off, or the service is still starting)', details: {} } };
 const colabOff = { status: 503, ok: false, error: { code: 'COLAB_UNAVAILABLE', message: 'Colab is not served by this service (ACM_COLAB is off, or the service is still starting)', details: {} } };
 const thunderOff = { status: 503, ok: false, error: { code: 'THUNDER_UNAVAILABLE', message: 'Thunder is not served by this service (ACM_THUNDER is off, or the service is still starting)', details: {} } };
@@ -105,25 +128,40 @@ const codeTool = async (token, args, origin) => {
   }
 };
 const callCore = createCoreClient(coreUrl, {
-  gateway: (token, tool, args, origin) => {
+  // Whoever asks what runs is about to start something: what the computer has left belongs to it.
+  more: (tool, result) => (tool === 'running_load' && programs?.brief() !== undefined ? { ...result, computer: programs.brief() } : result),
+  gateway: async (token, tool, args, origin) => {
     if (tool === 'code_version') {
       return codeTool(token, args, origin);
     }
-    if (tool === 'compute_exec') {
-      return exec === undefined ? execOff : exec.handle(token, tool, args, origin);
+    if (tool === 'place') {
+      return places === undefined ? placesOff : places.handle(token, tool, args, origin);
     }
-    if (tool === 'b2_call') {
-      return b2.handle(token, tool, args, origin);
+    let note;
+    if (cloudPlaces !== undefined && ['compute_exec', 'b2_call', 'hpc_call', 'colab_call'].includes(tool)) {
+      const against = await cloudPlaces.before(tool, args, { client: origin?.client, session: origin?.clientSession }).catch(() => undefined);
+      note = against?.note;
+      if (against !== undefined && note === undefined) return { status: 409, ok: false, error: { ...against, details: {} } };
     }
-    if (tool === 'hpc_call') {
-      return hpc === undefined ? hpcOff : hpc.handle(token, tool, args, origin);
-    }
-    if (tool.startsWith('thunder_')) {
-      return thunder === undefined ? thunderOff : thunder.handle(token, tool, args, origin);
-    }
-    return colab === undefined ? colabOff : colab.handle(token, tool, args, origin);
+    const answer = await carriedOut(token, tool, args, origin);
+    return note === undefined || answer?.ok !== true || answer.result === null || typeof answer.result !== 'object' ? answer : { ...answer, result: { ...answer.result, path_note: note } };
   },
 });
+function carriedOut(token, tool, args, origin) {
+  if (tool === 'compute_exec') {
+    return exec === undefined ? execOff : exec.handle(token, tool, args, origin);
+  }
+  if (tool === 'b2_call') {
+    return b2.handle(token, tool, args, origin);
+  }
+  if (tool === 'hpc_call') {
+    return hpc === undefined ? hpcOff : hpc.handle(token, tool, args, origin);
+  }
+  if (tool.startsWith('thunder_')) {
+    return thunder === undefined ? thunderOff : thunder.handle(token, tool, args, origin);
+  }
+  return colab === undefined ? colabOff : colab.handle(token, tool, args, origin);
+}
 const consoleBuilt = existsSync(join(options.uiDir, 'index.html'));
 
 function sendJson(response, status, body, headers = {}) {
@@ -227,6 +265,7 @@ if (takeover) {
 let stopping = false;
 let stopWake = () => undefined;
 let stopDispatch = () => undefined;
+let pace = noPace;
 let stopDiscovery = () => undefined;
 let stopAlerts = () => undefined;
 let stopCockpit = () => undefined;
@@ -502,6 +541,27 @@ const http = createServer((request, response) => {
         }
       })
       .catch(fail);
+  } else if (/^\/connectors\/places(\/|$)/.test(path) && (request.method === 'GET' || request.method === 'POST')) {
+    // The register of working folders: what each project holds, what waits for the operator, the rules.
+    void operator(request)
+      .then(async (yes) => {
+        if (!yes) {
+          sendJson(response, 401, { ok: false, error: { code: 'ADMIN_REQUIRED', message: 'sign in first' } }, consoleCors);
+          return;
+        }
+        if (placesForConsole === undefined) {
+          sendJson(response, 503, { ok: false, error: placesOff.error }, consoleCors);
+          return;
+        }
+        try {
+          const query = Object.fromEntries(new URL(request.url ?? '/', `http://${HOST}`).searchParams);
+          const body = request.method === 'POST' ? ((await readJsonBody(request)) ?? {}) : {};
+          sendJson(response, 200, { ok: true, result: await placesForConsole.handle({ method: request.method, path, query, body }) }, consoleCors);
+        } catch (error) {
+          sendJson(response, error.status ?? 500, { ok: false, error: { code: error.code ?? 'INTERNAL', message: String(error.message).slice(0, 300), details: error.details ?? {} } }, consoleCors);
+        }
+      })
+      .catch(fail);
   } else if (/^\/connectors\/b2(\/|$)/.test(path) && (request.method === 'GET' || request.method === 'POST')) {
     // Backblaze B2: the key goes in once and never comes out; answers carry states and names.
     void operator(request)
@@ -664,7 +724,7 @@ function operator(request) {
 async function restart() {
   const logDir = join(options.dataDir, 'logs');
   mkdirSync(logDir, { recursive: true });
-  const log = openSync(join(logDir, 'service.log'), 'a');
+  const log = openSync(turnLog(join(logDir, 'service.log')), 'a');
   spawn(process.execPath, [fileURLToPath(import.meta.url), ...launchArgs, '--takeover'], { detached: true, stdio: ['ignore', log, log], windowsHide: true }).unref();
   console.log('[OK] acm-mcp restarting');
   await stop(0);
@@ -679,6 +739,9 @@ async function stop(exitCode) {
   stopWake();
   // Before the control service goes: turns started from here are reported as cut short.
   await stopDispatch();
+  await patrol?.stop();
+  programs?.stop();
+  pace.stop();
   stopDiscovery();
   stopAlerts();
   stopCockpit();
@@ -743,6 +806,8 @@ try {
     ? `[OK] operator console: ${coreUrl}/  (open it signed in with: npm run console)`
     : '[WARN] operator console is not built; run: npm run build:ui');
   // Outgoing wake signals for sessions that have to be told from outside that work waits.
+  // When AGORA's own heavy work is done: the sessions and the operator come first. In tests (no rounds) all begins at once.
+  pace = process.env.ACM_PACE === 'on' || (process.env.ACM_PACE !== 'off' && process.env.ACM_DISCOVER !== 'off') ? startPace({ limits: () => places?.policy().programs ?? {}, say: (line) => console.log(line) }) : noPace;
   stopWake = startWakeDispatcher({
     coreUrl,
     adminToken,
@@ -756,6 +821,7 @@ try {
     dataDir: options.dataDir,
     intervalMs: Number(process.env.ACM_DISPATCH_INTERVAL_MS ?? 5000),
     graceMs: Number(process.env.ACM_DISPATCH_GRACE_MS ?? 10000),
+    patience: () => pace.patience('turn'),
     say: (line) => console.log(`[OK] ${line}`),
   });
   // Conversations a client has on record become windows without having to act first.
@@ -765,6 +831,7 @@ try {
       coreUrl,
       adminToken,
       intervalMs: Number(process.env.ACM_DISCOVER_INTERVAL_MS ?? 60000),
+      pace,
       say: (line) => console.log(`[OK] ${line}`),
     });
   }
@@ -831,6 +898,47 @@ try {
       say: (line) => console.log(`[OK] ${line}`),
     });
   }
+  // Working folders: who made them, what they are for, and their removal once they are over.
+  places = startPlaces({
+    dataDir: options.dataDir,
+    callCore,
+    coreUrl,
+    adminToken,
+    jobs: async (key) => exec?.touching?.(key) ?? [],
+    cloud: () => cloudPlaces,
+    trace: () => trace,
+    old: () => old,
+    config: () => config,
+    programs: () => programs,
+    pace,
+    tell: async (owner, text, about) => (await patrol?.tell(owner, text, about)) ?? false,
+    say: (line) => console.log(line),
+  });
+  const trace = startLedger({ dataDir: options.dataDir, places, say: (line) => console.log(line) });
+  old = startOld({ dataDir: options.dataDir, places, pace, ...(process.env.ACM_OLD_HOME === undefined ? {} : { home: process.env.ACM_OLD_HOME }), say: (line) => console.log(line) });
+  cloudPlaces = startCloud({
+    dataDir: options.dataDir, places: () => places, b2, exec: () => exec, sha1Of: (path) => sumOf(path, 'sha1'),
+    hpc: () => (hpc === undefined ? undefined : { homeOf: hpc.homeOf, homeNames: hpc.homeNames, quotas: async () => (await hpc.stores()).accounts.filter((one) => one.scope === 'account' && one.limit_gb > 0).map((one) => ({ name: one.place, percent: Math.round((one.used_gb / one.limit_gb) * 100) })) }),
+    tell: async (owner, text, about) => (await patrol?.tell(owner, text, about)) ?? false,
+    say: (line) => console.log(line),
+  });
+  b2.beforeRemoving((path, asked) => cloudPlaces.removing(path, asked));
+  hpc?.beforeRemoving((asked) => cloudPlaces.removingThere(asked));
+  const byWindow = async (owner, text, about) => (await patrol?.tell(owner, text, about)) ?? false;
+  // The demo shows drives and programs of its own instead of this computer's.
+  const run = process.env.ACM_DEMO_TOOLS === undefined ? runCore(options.coreExe) : runCore(process.execPath, [process.env.ACM_DEMO_TOOLS]);
+  const config = startConfig({ dataDir: options.dataDir, places, tell: byWindow });
+  const survey = startSurvey({ dataDir: options.dataDir, run, places, pace, trace: () => trace, say: (line) => console.log(line) });
+  const follow = startFollow({ dataDir: options.dataDir, run, places, pace, survey, trace: () => trace, programs: () => programs, say: (line) => console.log(line) });
+  programs = startPrograms({ dataDir: options.dataDir, run, ...(process.env.ACM_DEMO_TOOLS === undefined ? { watch: watchPrograms(options.coreExe) } : {}), pace, places, trace: () => trace, tell: byWindow, spare: () => [process.pid, core?.pid], intervalMs: Number(process.env.ACM_PROGRAMS_INTERVAL_MS ?? 60_000), say: (line) => console.log(line) });
+  await places.readPolicy().catch(() => undefined);
+  // The rounds look at this computer's drives: not in tests, unless they ask for it.
+  if (process.env.ACM_PLACES === 'on' || (process.env.ACM_PLACES !== 'off' && process.env.ACM_DISCOVER !== 'off')) {
+    patrol = startPatrol({ places, trace, old, survey, follow, pace, dataDir: options.dataDir, coreUrl, adminToken, cloud: () => cloudPlaces, intervalMs: Number(process.env.ACM_PLACES_INTERVAL_MS ?? 60_000), say: (line) => console.log(line) });
+    patrol.start();
+    if (process.env.ACM_PROGRAMS !== 'off') programs.start();
+  }
+  placesForConsole = placeConsole({ places, patrol, trace, old, config, survey, follow, programs, cloud: () => cloudPlaces, jobs: () => exec?.folders?.() ?? [], dataDir: options.dataDir });
   // Every place data is kept, in one view: for the Storage page and for b2_call stores.
   storage = startStorage({ b2, hpc: () => hpc, driveSetUp: async () => driveUsable((await thunderSetupLayer.state()).drive) });
   b2.storesWith(() => storage.brief());
@@ -839,7 +947,7 @@ try {
   // What is on B2 goes to Drive through the supercomputer's upload server; what waits for Drive is said with it.
   if (hpc !== undefined) {
     b2.toDriveWith(hpc.promote);
-    b2.others(async (path) => hpc.whereHeld(path).map((one) => ({ waits_for_drive: one })));
+    b2.others(async (path) => hpc.whereHeld(path).map((one) => ({ waits_for_drive: one })), (path) => hpc.waitsIn(path));
   }
   // Files a Thunder instance could not send to Drive can wait on the supercomputer.
   if (thunder !== undefined && hpc !== undefined) thunder.parkWith(hpc.park);
@@ -860,17 +968,14 @@ try {
       pollMs: Number(process.env.ACM_EXEC_POLL_MS ?? 60000),
       say: (line) => console.log(`[OK] ${line}`),
     });
+    exec.registerWith(cloudPlaces);
   }
   // The control service tells work from standstill by what moved between two looks at the
   // running command lines. A look once a minute keeps that judgement current also while
   // nobody has the console open; the answer itself is not needed here.
   if (process.env.ACM_DISCOVER !== 'off') {
-    setInterval(() => {
-      // Reading the answer can time out as well: that must not end the gateway.
-      fetch(`${coreUrl}/api/v1/running`, { headers: { 'x-acm-admin-token': adminToken() }, signal: AbortSignal.timeout(10000) })
-        .then((answer) => answer.arrayBuffer())
-        .catch(() => undefined);
-    }, 60000).unref();
+    // The rounds over the folders ask as well: then that look does, and there is none beside it.
+    setInterval(() => void places.running(50_000).catch(() => undefined), 60_000).unref();
   }
   // A system notification when a route stopped working. ACM_ALERTS=off is for tests.
   if (process.env.ACM_ALERTS !== 'off') {

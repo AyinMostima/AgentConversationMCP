@@ -1,11 +1,15 @@
 #include "delivery.hpp"
 
 #include "conversation.hpp"
-
+#include "message.hpp"
+#include "processes.hpp"
 #include "settings.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <format>
+#include <map>
+#include <optional>
 #include <set>
 
 namespace acm {
@@ -99,22 +103,26 @@ std::vector<Delivery::Pending> Delivery::pending(std::string_view session_id, st
         // handed over count as shown. Older deliveries recorded just the range.
         "AND NOT (m.urgent = 1 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.window_id = ?2 "
         " AND d.route IN ('stop', 'watch', 'command', 'tool') AND d.status IN ('running', 'ok') AND d.stand_in = 0 "
-        " AND d.from_rowid IS NOT NULL AND m.rowid > d.from_rowid AND m.rowid <= d.upto_rowid "
-        " AND (d.message_ids IS NULL OR EXISTS (SELECT 1 FROM json_each(d.message_ids) j WHERE j.value = m.message_id)))) ";
+        " AND d.from_rowid IS NOT NULL AND m.rowid > d.from_rowid "
+        // By their numbers, wherever the range ends: a second try may end it before one that was handed over.
+        " AND (CASE WHEN d.message_ids IS NULL THEN m.rowid <= d.upto_rowid "
+        "      ELSE EXISTS (SELECT 1 FROM json_each(d.message_ids) j WHERE j.value = m.message_id) END))) ";
     const bool quiet = text_setting(database_, "quiet_lobby").value_or("0") == "1";
     // Interruptions work forward. A prompt skips to the newest messages before applying the limit.
     const auto sql = std::format(
-        "SELECT m.rowid, m.message_id, m.body, m.urgent, m.created_at, m.sender_kind, a.display_name, s.label, "
+        "SELECT m.rowid, m.message_id, m.body, m.urgent, m.created_at, {}, a.display_name, s.label, "
         "c.kind, c.title, aw.name, "
         "EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id AND t.window_id = ?2), "
         "m.directed, EXISTS (SELECT 1 FROM message_windows t WHERE t.message_id = m.message_id), "
         "COALESCE(m.sender_session_id, '') = ?1, m.conversation_id "
-        "{}ORDER BY m.rowid {} LIMIT ?5", unread, urgent_only ? "ASC" : "DESC");
+        "{}ORDER BY m.rowid {} LIMIT ?5", kSenderKindSql, unread, urgent_only ? "ASC" : "DESC");
     Statement rows = database_.query(sql, session_id, window_id, floor, urgent_only, limit, quiet);
     while (rows.step()) {
         std::string from;
         if (rows.text(5) == "operator") {
             from = "the operator (console)";
+        } else if (rows.text(5) == "service") {
+            from = kServiceName;
         } else if (const auto author = rows.optional_text(10)) {
             // The application and which of its windows.
             from = std::format("{} window \"{}\"", rows.optional_text(6).value_or("unknown"), *author);
@@ -130,7 +138,7 @@ std::vector<Delivery::Pending> Delivery::pending(std::string_view session_id, st
                          // Without target windows, and either directed at this session or in its direct
                          // conversation, or the operator's urgent call to every session.
                          rows.integer(13) == 0 && (rows.integer(12) != 0 || kind == "direct" ||
-                                                   (rows.text(5) == "operator" && rows.integer(3) != 0)),
+                                                   (rows.text(5) != "agent" && rows.integer(3) != 0)),
                          rows.integer(14) != 0, rows.text(15)});
     }
     if (!urgent_only) {
@@ -146,6 +154,22 @@ std::vector<Delivery::Pending> Delivery::pending(std::string_view session_id, st
     return found;
 }
 
+std::set<std::string> Delivery::running_programs() {
+    std::set<std::string> names;
+    if (process_scan_supported()) {
+        try {
+            for (const auto& [pid, one] : everything()) {
+                std::string name = one.name;
+                std::ranges::transform(name, name.begin(), [](unsigned char letter) { return static_cast<char>(std::tolower(letter)); });
+                names.insert(std::move(name));
+            }
+        } catch (const std::exception&) {
+            // Not known: nothing is held back for it.
+        }
+    }
+    return names;
+}
+
 std::vector<Delivery::Pending> Delivery::interrupting(std::string_view session_id, std::string_view window_id,
                                                       std::int64_t floor) {
     std::vector<Pending> found = pending(session_id, window_id, floor, true, 500);
@@ -155,16 +179,7 @@ std::vector<Delivery::Pending> Delivery::interrupting(std::string_view session_i
     Statement self = database_.query("SELECT imported FROM windows WHERE window_id = ?", window_id);
     // A window that is only known from its client's record stands for no session: it is started when named.
     const bool recorded = self.step() && self.integer(0) != 0;
-    // For the session as such, the window that can take it now: the last used of those at rest
-    // with a watcher running (it wakes at once), else the last used one (it is told at its next
-    // hook). A window deep in a long turn would otherwise hold it until that turn ends.
-    const std::string watching_since = to_rfc3339(clock_() - std::chrono::seconds(kWatchAliveSeconds));
-    Statement front = database_.query(
-        "SELECT window_id FROM windows WHERE session_id = ? AND addressable = 1 AND imported = 0 AND off_at IS NULL "
-        "ORDER BY CASE WHEN event = 'stop' AND watch_seen_at IS NOT NULL AND watch_seen_at >= ? THEN 0 ELSE 1 END, "
-        "seen_at DESC, window_id LIMIT 1",
-        session_id, watching_since);
-    const bool latest = !recorded && front.step() && front.text(0) == window_id;
+    const bool latest = !recorded && front_window(session_id) == window_id;
     std::erase_if(found, [&](const Pending& entry) {
         if (entry.to_you) {
             return false;
@@ -182,6 +197,19 @@ std::vector<Delivery::Pending> Delivery::interrupting(std::string_view session_i
             .step();
     });
     return found;
+}
+
+std::string Delivery::front_window(std::string_view session_id) {
+    // For the session as such, the window that can take it now: the last used of those at rest
+    // with a watcher running (it wakes at once), else the last used one (it is told at its next
+    // hook). A window deep in a long turn would otherwise hold it until that turn ends.
+    const std::string watching_since = to_rfc3339(clock_() - std::chrono::seconds(kWatchAliveSeconds));
+    Statement front = database_.query(
+        "SELECT window_id FROM windows WHERE session_id = ? AND addressable = 1 AND imported = 0 AND off_at IS NULL "
+        "ORDER BY CASE WHEN event = 'stop' AND watch_seen_at IS NOT NULL AND watch_seen_at >= ? THEN 0 ELSE 1 END, "
+        "seen_at DESC, window_id LIMIT 1",
+        session_id, watching_since);
+    return front.step() ? front.text(0) : std::string();
 }
 
 std::int64_t Delivery::last_rowid() {
@@ -413,16 +441,17 @@ json Delivery::hook(const Session& session, const json& args) {
                 // Oldest first.
                 for (auto id = waiting.rbegin(); id != waiting.rend(); ++id) {
                     Statement row = database_.query(
-                        "SELECT m.body, m.created_at, m.sender_kind, a.display_name, aw.name, c.kind, c.title "
+                        std::format("SELECT m.body, m.created_at, {}, a.display_name, aw.name, c.kind, c.title "
                         "FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
                         "LEFT JOIN agent_sessions s ON s.session_id = m.sender_session_id "
                         "LEFT JOIN agents a ON a.agent_id = s.agent_id "
-                        "LEFT JOIN windows aw ON aw.window_id = m.author_window_id WHERE m.message_id = ?",
+                        "LEFT JOIN windows aw ON aw.window_id = m.author_window_id WHERE m.message_id = ?", kSenderKindSql),
                         *id);
                     if (!row.step()) {
                         continue;
                     }
                     const std::string from = row.text(2) == "operator" ? std::string("the operator (console)")
+                                             : row.text(2) == "service" ? std::string(kServiceName)
                                              : row.optional_text(4)
                                                    ? std::format("{} window \"{}\"", row.optional_text(3).value_or("unknown"), *row.optional_text(4))
                                                    : row.optional_text(3).value_or("unknown");
@@ -723,6 +752,21 @@ json Delivery::claim(const json& args, const std::set<std::string>& unused) {
     };
     // Clients for which nothing is started this moment (a stand-in of theirs is at work).
     const std::vector<std::string> held = listed_in("busy_clients");
+    // While the computer is full: only messages that have waited this long are worth another program.
+    const auto patience = optional_integer(args, "patience_seconds", 0, 3600).value_or(0);
+    // {client: program}: nothing is started for the client while that program is at work here. The
+    // programs are looked at only when there is something to start.
+    const json alone = args.is_object() && args.contains("busy_programs") ? args.at("busy_programs") : json::object();
+    std::optional<std::set<std::string>> at_work;
+    const auto works = [&](const std::string& client) {
+        if (!alone.is_object() || !alone.contains(client) || !alone.at(client).is_string()) {
+            return false;
+        }
+        if (!at_work) {
+            at_work = programs_();
+        }
+        return at_work->contains(alone.at(client).get<std::string>());
+    };
     const auto moment = clock_();
     const auto now = to_rfc3339(moment);
     const auto ago = [&](std::int64_t seconds) { return to_rfc3339(moment - std::chrono::seconds(seconds)); };
@@ -754,8 +798,9 @@ json Delivery::claim(const json& args, const std::set<std::string>& unused) {
         std::vector<Candidate> candidates;
         Statement rows = database_.query(
             "SELECT w.window_id, w.session_id, w.client, w.client_session, w.cwd, w.seen_at, "
-            "MAX(w.shown_rowid, w.urgent_rowid), w.name, w.imported, COALESCE(w.pool, '') FROM windows w "
-            "JOIN agent_sessions s ON s.session_id = w.session_id "
+            "MAX(w.shown_rowid, w.urgent_rowid), w.name, w.imported, COALESCE(w.pool, '') FROM agent_sessions s "
+            // From the few sessions to their windows of this day: this is asked every few seconds.
+            "CROSS JOIN windows w ON w.session_id = s.session_id "
             "WHERE s.status = 'active' AND s.linked = 1 AND s.urgent_dispatch = 1 "
             "AND w.addressable = 1 AND w.off_at IS NULL AND w.client <> '' AND w.client_session <> '-' AND w.seen_at > ? "
             // Idle: its client last reported the start of the conversation or the end of a
@@ -779,6 +824,35 @@ json Delivery::claim(const json& args, const std::set<std::string>& unused) {
         // conversations until the time its vendor named. The messages stay unread meanwhile.
         // Conversations of the same application under another account go on.
         const json out_of_quota = limits();
+        // Of hundreds of windows at rest hardly one has something to be told. What waits is looked up
+        // only for a window that an urgent message names, or that stands for its session; interrupting()
+        // would leave out everything for the others. Both are found once, when first needed.
+        const std::int64_t lowest = candidates.empty() ? 0 : std::ranges::min(candidates, {}, &Candidate::mark).mark;
+        std::optional<std::map<std::string, std::int64_t>> named;
+        std::map<std::string, std::string> fronts;
+        const auto concerned = [&](const Candidate& candidate) {
+            if (candidate.mark < lowest) {
+                return true;
+            }
+            if (!named) {
+                named.emplace();
+                Statement urgent = database_.query(
+                    "SELECT t.window_id, MAX(m.rowid) FROM messages m CROSS JOIN message_windows t ON t.message_id = m.message_id "
+                    "WHERE m.rowid > ? AND m.urgent = 1 GROUP BY t.window_id",
+                    lowest);
+                while (urgent.step()) {
+                    named->emplace(urgent.text(0), urgent.integer(1));
+                }
+            }
+            if (const auto newest = named->find(candidate.window_id); newest != named->end() && newest->second > candidate.mark) {
+                return true;
+            }
+            auto front = fronts.find(candidate.session_id);
+            if (front == fronts.end()) {
+                front = fronts.emplace(candidate.session_id, front_window(candidate.session_id)).first;
+            }
+            return front->second == candidate.window_id;
+        };
         for (auto& candidate : candidates) {
             if (limited && std::ranges::find(clients, candidate.client) == clients.end()) {
                 continue;
@@ -799,15 +873,31 @@ json Delivery::claim(const json& args, const std::set<std::string>& unused) {
             // that step allowed. The delivery is taken back and the next step is tried
             // (the gateway knows which that is; see dispatch.mjs).
             Statement silent = database_.query(
-                "SELECT delivery_id, from_rowid, attempt FROM deliveries WHERE window_id = ? AND route = 'command' "
+                "SELECT delivery_id, from_rowid, attempt, upto_rowid, message_ids FROM deliveries WHERE window_id = ? AND route = 'command' "
                 "AND status = 'ok' AND unconfirmed > 0 AND from_rowid IS NOT NULL "
                 "AND (julianday(?) - julianday(created_at)) * 86400.0 >= unconfirmed "
                 "AND created_at > ? AND created_at > ? ORDER BY delivery_id DESC LIMIT 1",
                 candidate.window_id, now, ago(kConfirmWindowSeconds), candidate.seen_at);
+            // Which messages were handed over: the next step may only open the conversation, and no
+            // other one is in the queue of its application, whether it came since or was another
+            // window's to deal with.
+            std::optional<std::int64_t> handed_upto;
+            std::vector<std::string> handed_ids;
             if (silent.step()) {
+                if (works(candidate.client)) {
+                    continue;
+                }
                 const std::int64_t stale = silent.integer(0);
                 const std::int64_t from = silent.integer(1);
                 candidate.attempt = silent.integer(2) + 1;
+                handed_upto = silent.integer(3);
+                if (const auto ids = json::parse(silent.optional_text(4).value_or("[]"), nullptr, false); ids.is_array()) {
+                    for (const auto& id : ids) {
+                        if (id.is_string()) {
+                            handed_ids.push_back(id.get<std::string>());
+                        }
+                    }
+                }
                 database_.execute(
                     "UPDATE deliveries SET status = 'skipped', unconfirmed = 0, "
                     "detail = COALESCE(detail || '; ', '') || 'no turn started, trying the next step' "
@@ -842,15 +932,44 @@ json Delivery::claim(const json& args, const std::set<std::string>& unused) {
             }
             // A window is started for what names it, or for the operator's urgent call to every
             // session, never because another session wrote to everybody.
+            if (!concerned(candidate)) {
+                continue;
+            }
             std::vector<Pending> listed = interrupting(candidate.session_id, candidate.window_id, candidate.mark);
-            if (listed.empty()) {
+            if (handed_upto) {
+                const auto was_handed = [&](const Pending& entry) { return std::ranges::find(handed_ids, entry.message_id) != handed_ids.end(); };
+                std::vector<Pending> handed;
+                std::ranges::copy_if(listed, std::back_inserter(handed), was_handed);
+                if (!handed.empty()) {
+                    // The same messages again; the others are handed over by themselves afterwards,
+                    // from the first of them on.
+                    for (const auto& entry : listed) {
+                        if (!was_handed(entry)) {
+                            handed_upto = std::min(*handed_upto, entry.rowid - 1);
+                        }
+                    }
+                    listed = std::move(handed);
+                } else {
+                    // What was handed over has been read by now: the rest begins at the first step.
+                    handed_upto.reset();
+                    candidate.attempt = 0;
+                    if (history.integer(1) > 0) {
+                        continue;
+                    }
+                }
+            }
+            if (listed.empty() || works(candidate.client)) {
+                continue;
+            }
+            // The next step of a handing over that began is not held up.
+            if (patience > 0 && candidate.attempt == 0 && std::ranges::none_of(listed, [&](const Pending& entry) { return entry.created_at <= ago(patience); })) {
                 continue;
             }
             const bool cut = static_cast<std::int64_t>(listed.size()) > kMaxListed;
             if (cut) {
                 listed.resize(static_cast<std::size_t>(kMaxListed));
             }
-            const std::int64_t upto = cut ? listed.back().rowid : last_rowid();
+            const std::int64_t upto = cut ? listed.back().rowid : handed_upto ? *handed_upto : last_rowid();
             json ids = json::array();
             for (const auto& entry : listed) {
                 ids.push_back(entry.message_id);
@@ -873,6 +992,10 @@ json Delivery::claim(const json& args, const std::set<std::string>& unused) {
                             {"attempt", candidate.attempt},
                             {"retry", candidate.attempt > 0},
                             {"text", compose(listed, cut ? 1 : 0, "command", candidate.name)}});
+            // The program it is started with is at work from here on: no second one beside it.
+            if (at_work && alone.is_object() && alone.contains(candidate.client) && alone.at(candidate.client).is_string()) {
+                at_work->insert(alone.at(candidate.client).get<std::string>());
+            }
         }
         return json{{"jobs", jobs}};
     });
@@ -1022,7 +1145,8 @@ json Delivery::view(std::string_view session_id) {
             std::format("SELECT d.created_at, d.route, d.status, d.messages, d.urgent, d.detail, w.name FROM deliveries d "
                         "LEFT JOIN windows w ON w.window_id = d.window_id "
                         // A start that was skipped (its conversation was gone) delivered nothing and broke nothing.
-                        "WHERE d.session_id = ? AND d.status <> 'skipped' {} ORDER BY d.delivery_id DESC LIMIT 1",
+                        // By the time first, as the index has them: the newest is the first one looked at.
+                        "WHERE d.session_id = ? AND d.status <> 'skipped' {} ORDER BY d.created_at DESC, d.delivery_id DESC LIMIT 1",
                         filter),
             session_id);
         if (!found.step()) {

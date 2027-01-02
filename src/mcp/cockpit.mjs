@@ -4,8 +4,9 @@
 //
 // The control service tells accounts apart by that folder. What it cannot know
 // by itself is who is behind a folder and how much of the vendor's quota that
-// account has left. Cockpit knows both, and says so through its own command
-// line (cockpit-cli ... --json), which talks to the running desktop program.
+// account has left. Cockpit knows both, and says so through its own MCP server
+// (cockpit-mcp.mjs) or, where it has none, its command line (cockpit-cli ... --json);
+// both talk to the running desktop program.
 // Which folder belongs to which account is in its register of instances.
 //
 // Every few minutes this module asks and tells the control service: the accounts
@@ -26,6 +27,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { open, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { openCockpitMcp } from './cockpit-mcp.mjs';
 import { replacedInstances } from './instance-clean.mjs';
 
 // Cockpit's name of a platform, and the application it is here.
@@ -45,6 +47,8 @@ const QUOTA_READ = new Set(['codex']);
 // A reading older than this says nothing about now.
 const QUOTA_MAX_AGE_MS = 6 * 3600_000;
 const MAX_ACCOUNTS = 24;
+// Cockpit does not answer while it is updated or restarted: what it said last stands this long.
+const KEEP_LAST_MS = 10 * 60_000;
 // A Codex sign-in serves this long after it was written. Cockpit renews the ones it keeps
 // about two days before that, which ends every older copy: a copy cannot be renewed again.
 const SIGN_IN_MS = 10 * 86_400_000;
@@ -106,7 +110,8 @@ export function wantsRefresh(answer, now = Date.now()) {
 
 /**
  * What matters of one answer of "account quota": the window that is tightest
- * ({left, resets_at}), or what is left on a prepaid key ({balance}). Cockpit
+ * ({left, resets_at, window_minutes}, and reset_credits: how often the account may have its
+ * quota reset at once), or what is left on a prepaid key ({balance}). Cockpit
  * names the windows differently per platform, so every object that carries a
  * remaining percentage counts as one. {} when the answer says nothing usable.
  */
@@ -126,7 +131,8 @@ export function quotaOf(answer, now = Date.now()) {
     }
     const left = value.remainingPercent ?? value.remaining_percent ?? (typeof (value.usedPercent ?? value.used_percent) === 'number' ? 100 - (value.usedPercent ?? value.used_percent) : undefined);
     if (typeof left === 'number' && Number.isFinite(left)) {
-      windows.push({ left: Math.max(0, Math.min(100, Math.round(left))), resets_at: timeOf(value.resetAt ?? value.reset_at ?? value.resetTime ?? value.reset_time) });
+      const minutes = value.windowMinutes ?? value.window_minutes;
+      windows.push({ left: Math.max(0, Math.min(100, Math.round(left))), resets_at: timeOf(value.resetAt ?? value.reset_at ?? value.resetTime ?? value.reset_time), ...(Number.isInteger(minutes) && minutes > 0 ? { window_minutes: minutes } : {}) });
       return;
     }
     for (const [name, inner] of Object.entries(value)) {
@@ -139,7 +145,8 @@ export function quotaOf(answer, now = Date.now()) {
   if (windows.length > 0) {
     // The tightest window decides; of two equally tight ones, the one that comes back later.
     windows.sort((a, b) => a.left - b.left || (b.resets_at ?? '').localeCompare(a.resets_at ?? ''));
-    return windows[0];
+    const credits = quota.data?.resetCreditsAvailable;
+    return { ...windows[0], ...(Number.isInteger(credits) && credits > 0 ? { reset_credits: credits } : {}) };
   }
   const usage = quota.data?.providerUsage ?? quota.data?.provider_usage;
   const money = usage?.remaining ?? usage?.balance;
@@ -152,6 +159,8 @@ export function steadyReset(before, resets) {
 }
 
 const RENEWAL_BEGINS = /^(\S+)\s.*Codex Token Authority 开始刷新: account_id=([\w-]+),.*reason=(.*)$/;
+// The sign-in was past its time, or OpenAI already turned it away (quota API returned 401).
+const SIGN_IN_WAS_OVER = /过期|\b401\b/;
 const RENEWAL_DONE = /^(\S+)\s.*Codex Token Authority 刷新成功: account_id=([\w-]+)/;
 
 /**
@@ -166,7 +175,7 @@ export function renewalLog(dataDir) {
   const line = (text) => {
     const [, begins, starting, reason] = RENEWAL_BEGINS.exec(text) ?? [];
     if (starting !== undefined) {
-      begun.set(starting, { at: begins, expired: /过期/.test(reason) });
+      begun.set(starting, { at: begins, expired: SIGN_IN_WAS_OVER.test(reason) });
       return;
     }
     const [, done, account] = RENEWAL_DONE.exec(text) ?? [];
@@ -324,7 +333,8 @@ function execute(file, args, timeoutMs = CALL_TIMEOUT_MS) {
 
 /**
  * Cockpit's command line as [program, ...arguments], or undefined: the one named
- * in ACM_COCKPIT_CLI, one on the PATH, or the one beside the running desktop program.
+ * in ACM_COCKPIT_CLI, one on the PATH, the one Cockpit installs for other programs, or
+ * the one beside the running desktop program.
  */
 export async function findCli(env = process.env) {
   const named = env.ACM_COCKPIT_CLI;
@@ -347,6 +357,10 @@ export async function findCli(env = process.env) {
     }
   }
   if (process.platform === 'win32') {
+    const installed = env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'Cockpit Tools', 'bin', CLI_NAMES[0]) : '';
+    if (installed !== '' && existsSync(installed)) {
+      return [installed];
+    }
     try {
       const path = (await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '(Get-Process cockpit-tools -ErrorAction SilentlyContinue | Select-Object -First 1).Path'], 10_000)).trim();
       for (const name of CLI_NAMES) {
@@ -359,6 +373,28 @@ export async function findCli(env = process.env) {
     }
   }
   return undefined;
+}
+
+/** What is asked of Cockpit in one round, whichever way it answers: {way, list, selected, quota, close}. */
+async function askCockpit(command) {
+  const mcp = await openCockpitMcp(command);
+  if (mcp !== undefined) {
+    return {
+      way: 'mcp',
+      list: async (platform) => (await mcp.ask('list_accounts', { platform }, CALL_TIMEOUT_MS)).accounts,
+      selected: async () => (await mcp.ask('get_codex_default_status', {}, CALL_TIMEOUT_MS)).boundAccountId,
+      quota: (platform, accountId, refresh) => mcp.ask(refresh ? 'refresh_account_quota' : 'get_account_quota', { platform, accountId }, refresh ? REFRESH_TIMEOUT_MS : CALL_TIMEOUT_MS),
+      close: mcp.close,
+    };
+  }
+  const ask = async (args, timeoutMs = CALL_TIMEOUT_MS) => JSON.parse(await execute(command[0], [...command.slice(1), ...args, '--json'], timeoutMs));
+  return {
+    way: 'cli',
+    list: (platform) => ask(['account', 'list', platform]),
+    selected: async () => (await ask(['account', 'codex-status'])).boundAccountId,
+    quota: (platform, id, refresh) => (refresh ? ask(['account', 'quota', platform, id, '--refresh'], REFRESH_TIMEOUT_MS) : ask(['account', 'quota', platform, id])),
+    close: () => undefined,
+  };
 }
 
 /**
@@ -390,77 +426,83 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
     return app !== undefined && entry.folder !== '' && entry.instance !== '__default__' && poolOf(entry.folder) !== USUAL_FOLDER[app];
   });
   const command = cli ?? (await findCli(env));
-  const ask = async (...args) => JSON.parse(await execute(command[0], [...command.slice(1), ...args, '--json'], args.includes('--refresh') ? REFRESH_TIMEOUT_MS : CALL_TIMEOUT_MS));
   const checked = [];
   const keyOf = (platform, id) => createHash('sha256').update(`${platform}/${id}`).digest('hex').slice(0, 6);
   let problem;
+  let way;
   const told = new Map();
   if (command === undefined) {
     problem = 'the command line of Cockpit Tools was not found (set ACM_COCKPIT_CLI, or start Cockpit Tools)';
   } else {
-    for (const platform of Object.keys(APP_OF_PLATFORM)) {
-      const named = CLI_PLATFORM[platform] ?? platform;
-      let listed;
-      try {
-        listed = await ask('account', 'list', named);
-      } catch (error) {
-        // An application nobody runs through Cockpit is no problem.
-        if (instances.some((entry) => entry.platform === platform)) {
-          problem = `Cockpit Tools did not answer for ${platform}: ${String(error.message).split('\n')[0].slice(0, 120)}`;
-        }
-        continue;
-      }
-      // The account Cockpit itself has selected for the application, where it says so.
-      let selected;
-      if (platform === 'codex') {
+    const tool = await askCockpit(command);
+    way = tool.way;
+    try {
+      for (const platform of Object.keys(APP_OF_PLATFORM)) {
+        const named = CLI_PLATFORM[platform] ?? platform;
+        let listed;
         try {
-          selected = (await ask('account', 'codex-status')).boundAccountId;
-        } catch {
-          selected = undefined;
-        }
-      }
-      for (const account of (Array.isArray(listed) ? listed : []).slice(0, MAX_ACCOUNTS)) {
-        if (typeof account?.id !== 'string' || told.size >= 2 * MAX_ACCOUNTS) {
+          listed = await tool.list(named);
+        } catch (error) {
+          // An application nobody runs through Cockpit is no problem.
+          if (instances.some((entry) => entry.platform === platform)) {
+            problem = `Cockpit Tools did not answer for ${platform}: ${String(error.message).split('\n')[0].slice(0, 120)}`;
+          }
           continue;
         }
-        const key = keyOf(platform, account.id);
-        const keyed = keyedAccount(account.id, account.plan);
-        const entry = { app: APP_OF_PLATFORM[platform], key, account: keyed ? `API key ${key}` : shortName(account.email ?? account.name), plan: String(account.plan ?? '').toLowerCase().slice(0, 24) };
-        const id = `${platform}/${account.id}`;
-        let answer;
-        let refreshed = false;
-        try {
-          answer = await ask('account', 'quota', named, account.id);
-        } catch {
-          answer = undefined;
-        }
-        // A prepaid key is read by Cockpit itself; its command line refuses to read one anew (quota_unsupported).
-        if (QUOTA_READ.has(platform) && !keyed && (refresh === 'all' || (refresh === 'stale' && wantsRefresh(answer, now) && now - (refreshedAt.get(id) ?? 0) > REFRESH_AFTER_MS))) {
-          refreshedAt.set(id, now);
+        // The account Cockpit itself has selected for the application, where it says so.
+        let selected;
+        if (platform === 'codex') {
           try {
-            answer = await ask('account', 'quota', named, account.id, '--refresh');
-            refreshed = true;
+            selected = await tool.selected();
           } catch {
-            // What Cockpit had before stands.
+            selected = undefined;
           }
         }
-        const reading = answer === undefined ? {} : quotaOf(answer, now);
-        if (reading.resets_at !== undefined) {
-          reading.resets_at = steadyReset(resets.get(id), reading.resets_at);
-          resets.set(id, reading.resets_at);
+        for (const account of (Array.isArray(listed) ? listed : []).slice(0, MAX_ACCOUNTS)) {
+          if (typeof account?.id !== 'string' || told.size >= 2 * MAX_ACCOUNTS) {
+            continue;
+          }
+          const key = keyOf(platform, account.id);
+          const keyed = keyedAccount(account.id, account.plan);
+          const entry = { app: APP_OF_PLATFORM[platform], key, account: keyed ? `API key ${key}` : shortName(account.email ?? account.name), plan: String(account.plan ?? '').toLowerCase().slice(0, 24) };
+          const id = `${platform}/${account.id}`;
+          let answer;
+          let refreshed = false;
+          try {
+            answer = await tool.quota(named, account.id, false);
+          } catch {
+            answer = undefined;
+          }
+          // A prepaid key is read by Cockpit itself; its command line refuses to read one anew (quota_unsupported).
+          if (QUOTA_READ.has(platform) && !keyed && (refresh === 'all' || (refresh === 'stale' && wantsRefresh(answer, now) && now - (refreshedAt.get(id) ?? 0) > REFRESH_AFTER_MS))) {
+            refreshedAt.set(id, now);
+            try {
+              answer = await tool.quota(named, account.id, true);
+              refreshed = true;
+            } catch {
+              // What Cockpit had before stands.
+            }
+          }
+          const reading = answer === undefined ? {} : quotaOf(answer, now);
+          if (reading.resets_at !== undefined) {
+            reading.resets_at = steadyReset(resets.get(id), reading.resets_at);
+            resets.set(id, reading.resets_at);
+          }
+          // A stale percentage must not clear a limit reported by the client.
+          const problem = QUOTA_READ.has(platform) ? quotaProblem(answer, now) : {};
+          // A sound reading says when it was taken too: a client's older word that the quota was
+          // used up does not stand against it.
+          const readAt = Object.keys(reading).length > 0 ? timeOf(answer?.quota?.updatedAt ?? answer?.quota?.updated_at) : undefined;
+          Object.assign(entry, reading, problem, readAt === undefined ? {} : { read_at: readAt });
+          checked.push({ app: entry.app, account: entry.account, ok: problem.problem === undefined, ...(problem.problem ? { problem: problem.problem } : {}), ...(refreshed ? { refreshed: true } : {}), ...(QUOTA_READ.has(platform) ? {} : { untested: true }) });
+          if (account.id === selected) {
+            entry.current = true;
+          }
+          told.set(`${platform}/${account.id}`, entry);
         }
-        // A stale percentage must not clear a limit reported by the client.
-        const problem = QUOTA_READ.has(platform) ? quotaProblem(answer, now) : {};
-        // A sound reading says when it was taken too: a client's older word that the quota was
-        // used up does not stand against it.
-        const readAt = Object.keys(reading).length > 0 ? timeOf(answer?.quota?.updatedAt ?? answer?.quota?.updated_at) : undefined;
-        Object.assign(entry, reading, problem, readAt === undefined ? {} : { read_at: readAt });
-        checked.push({ app: entry.app, account: entry.account, ok: problem.problem === undefined, ...(problem.problem ? { problem: problem.problem } : {}), ...(refreshed ? { refreshed: true } : {}), ...(QUOTA_READ.has(platform) ? {} : { untested: true }) });
-        if (account.id === selected) {
-          entry.current = true;
-        }
-        told.set(`${platform}/${account.id}`, entry);
       }
+    } finally {
+      tool.close();
     }
   }
   const accounts = [];
@@ -479,7 +521,7 @@ export async function readAccounts({ env = process.env, cli, dataDir = dataDirOf
     }
     accounts.push(folder);
   }
-  return { accounts, known: [...told.values()], problem, checked, complete: listed.complete === true && instances.length <= MAX_ACCOUNTS };
+  return { accounts, known: [...told.values()], problem, way, checked, complete: listed.complete === true && instances.length <= MAX_ACCOUNTS };
 }
 
 /** Whether a Codex folder's config.toml has no [mcp_servers.acm] table (a missing file counts as none). */
@@ -500,6 +542,8 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
   let running = false;
   let last = '';
   let told = false;
+  // When Cockpit last answered in full, and whether its silence since was said.
+  let answered = 0;
   let log;
   let signIns = [];
   let folders = [];
@@ -521,7 +565,18 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
         return { checked: [], problem: 'Cockpit Tools has no data on this computer' };
       }
       log ??= dataDir === undefined ? undefined : renewalLog(dataDir);
-      const { accounts, known, problem, checked, complete } = await readAccounts({ env, dataDir, refresh, renewals: await log?.read() });
+      const { accounts, known, problem, way, checked, complete } = await readAccounts({ env, dataDir, refresh, renewals: await log?.read() });
+      if (problem !== undefined && dataDir !== undefined && refresh === 'stale' && Date.now() - answered < KEEP_LAST_MS) {
+        // Updating or restarting, most likely: the accounts told last stay until it has been silent for longer.
+        if (last !== problem) {
+          last = problem;
+          say(`Cockpit Tools does not answer, what it said last stands for now: ${problem}`);
+        }
+        return undefined;
+      }
+      if (problem === undefined) {
+        answered = Date.now();
+      }
       folders = accounts;
       // One whose account has another folder with the current sign-in is an old instance, no trouble.
       const replaced = new Set(replacedInstances(accounts).map((entry) => entry.pool));
@@ -539,7 +594,7 @@ export function startCockpitLink({ coreUrl, adminToken, intervalMs = 120_000, sa
         throw new Error(`${envelope.error.code}: ${envelope.error.message}`);
       }
       told = dataDir !== undefined;
-      const state = `${known.length} account(s) and ${accounts.length} account folder(s) of Cockpit Tools${problem === undefined ? '' : `; ${problem}`}`;
+      const state = `${known.length} account(s) and ${accounts.length} account folder(s) of Cockpit Tools${way === 'mcp' ? ', read through its MCP server' : ''}${problem === undefined ? '' : `; ${problem}`}`;
       if (state !== last) {
         last = state;
         say(state);

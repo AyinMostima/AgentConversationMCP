@@ -21,6 +21,7 @@ const keys = new Map([['rw', { secret: 'rw-secret', prefix: 'WORK/runs/', write:
 const tokens = new Map();
 const seen = [];
 const large = new Map();
+let meanwhile;
 let fail = [];
 let server;
 let base;
@@ -92,6 +93,7 @@ async function handle(request, response) {
   }
   if (!key.write) return answer(response, 401, { code: 'unauthorized', message: 'this key may only read' });
   if (name === 'b2_get_upload_url') return answer(response, 200, { uploadUrl: `${base}/up/b2_upload_file`, authorizationToken: request.headers.authorization });
+  if (name === 'b2_start_large_file') meanwhile?.();
   if (name === 'b2_start_large_file') {
     const id = `big${large.size + 1}`;
     large.set(id, { name: asked.fileName, info: asked.fileInfo, parts: [] });
@@ -190,6 +192,16 @@ test('a large file goes up in parts, with the SHA-1 of the whole kept beside it;
   assert.match(refused.err, /ERROR : upload WORK\/runs\/large\/other\.bin, part \d of 3: 403 cap_exceeded/);
   assert.equal([...large.values()].at(-1).cancelled, true);
   assert.ok(!store.has('WORK/runs/large/other.bin'));
+  // Written to once its SHA-1 was taken, and as long as before: it is not there under the SHA-1 of what it was.
+  meanwhile = () => { meanwhile = undefined; writeFileSync(join(results, 'other.bin'), Buffer.alloc(150_000, 7)); };
+  const changed = await run('copy', results, 'AGORAB2:labdata/WORK/runs/large', ...sized);
+  assert.equal(changed.code, 1);
+  assert.match(changed.err, /other\.bin.*: the file was changed while it went up/);
+  assert.deepEqual([[...large.values()].at(-1).cancelled, store.has('WORK/runs/large/other.bin')], [true, false]);
+  // Nor when the other content has the length and the time of the first.
+  meanwhile = () => { meanwhile = undefined; const at = join(results, 'other.bin'); const was = statSync(at); writeFileSync(at, Buffer.alloc(150_000, 8)); utimesSync(at, was.atime, was.mtime); };
+  assert.match((await run('copy', results, 'AGORAB2:labdata/WORK/runs/large', ...sized)).err, /other\.bin.*: the file was changed while it went up/);
+  assert.deepEqual([[...large.values()].at(-1).cancelled, store.has('WORK/runs/large/other.bin')], [true, false]);
 });
 
 test('a busy server is asked again and an old token renewed; a refusal is said at once', { skip }, async () => {

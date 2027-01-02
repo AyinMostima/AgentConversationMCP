@@ -22,6 +22,7 @@
 // the bridge never has to be restarted for that.
 //
 // stdout carries the MCP protocol; every diagnostic goes to stderr.
+import './loopback.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';

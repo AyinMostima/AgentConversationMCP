@@ -12,12 +12,14 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { instancesOf, lacksAgora, poolOf, quotaOf, quotaProblem, readAccounts, renewalLog, shortName, signInOf, steadyReset, wantsRefresh } from '../../src/mcp/cockpit.mjs';
+import { findCli, instancesOf, lacksAgora, poolOf, quotaOf, quotaProblem, readAccounts, renewalLog, shortName, signInOf, startCockpitLink, steadyReset, wantsRefresh } from '../../src/mcp/cockpit.mjs';
+import { openCockpitMcp } from '../../src/mcp/cockpit-mcp.mjs';
 import { findSignInProblems } from '../../src/mcp/alerts.mjs';
 import { accountOf } from '../../src/mcp/hook.mjs';
 import { freePort, repoRoot, startService } from '../support/service.mjs';
@@ -238,6 +240,10 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.notEqual(first.account_key, second.account_key);
     // The operator is told where this comes from; nobody is told an address in full, or a key's provider.
     const view = await service.admin('GET', '/api/v1/running');
+    // The kind of window is for the operator's page, not for whoever hands out work.
+    const shown = view.load.applications.find((entry) => entry.app === 'codex').pools.find((entry) => entry.pool === 'cli-aaa');
+    assert.equal(shown.quota.window_minutes, 10080);
+    assert.equal('reset_credits' in shown.quota, false);
     assert.deepEqual([view.load.link.source, view.load.link.accounts, view.load.link.folders, view.load.link.fresh, view.load.link.problem], ['cockpit', 4, 4, true, null]);
     const application = view.load.applications.find((entry) => entry.app === 'codex');
     // What the operator can choose the usual account from: the three accounts the tool manages.
@@ -254,7 +260,7 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     }
     // The tool was only asked to list, to tell quotas and to say which account it has selected.
     const asked = new Set(readFileSync(join(state, 'calls.log'), 'utf8').trim().split('\n'));
-    assert.deepEqual([...asked].sort(), ['account codex-status --json', 'account list claude_manager --json', 'account list codex --json', 'account quota codex codex_a --json', 'account quota codex codex_b --json', 'account quota codex codex_key --json', 'account quota codex codex_new --json']);
+    assert.deepEqual([...asked].sort(), ['account codex-status --json', 'account list claude_manager --json', 'account list codex --json', 'account quota codex codex_a --json', 'account quota codex codex_b --json', 'account quota codex codex_key --json', 'account quota codex codex_new --json', 'mcp']);
     // An account the tool reads as empty is marked like one whose client said so.
     const marks = (await service.admin('GET', '/api/v1/bootstrap')).client_limits;
     assert.deepEqual([marks['codex/cli-aaa'].until, marks['codex/cli-aaa'].source], [first.out_of_quota_until, 'cockpit']);
@@ -654,6 +660,87 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     await service.admin('PUT', '/api/v1/settings', { parallel_limit_per_pool: 6, parallel_limit_total: 12 });
   });
 
+  it("reads a whole round through Cockpit's MCP server, one process for all, and asks it for nothing but readings", async () => {
+    const server = join(base, 'cockpit-with-mcp.mjs');
+    const log = join(base, 'mcp-calls.log');
+    writeFileSync(server, `import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const log = (text) => appendFileSync(${JSON.stringify(log)}, text + '\\n');
+log('start ' + process.argv.slice(2).join(' '));
+if (process.argv[2] !== 'mcp') process.exit(2);
+const now = Math.floor(Date.now() / 1000);
+const answers = {
+  list_accounts: ({ platform }) => (platform === 'codex' ? { accounts: [{ id: 'codex_a', email: 'firstperson@example.com', plan: 'promax', tags: [] }] } : undefined),
+  get_codex_default_status: () => ({ boundAccountId: 'codex_a' }),
+  get_account_quota: () => ({ quota: { status: 'failed', data: null, updatedAt: now - 9000 } }),
+  refresh_account_quota: () => ({ quota: { status: 'available', updatedAt: now, data: { hourly: { remainingPercent: 63, resetAt: now + 600, windowMinutes: 10080 }, resetCreditsAvailable: 2 } } }),
+};
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === 'initialize') return void console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'x', version: '1' } } }));
+  log(params.name);
+  const answer = answers[params.name]?.(params.arguments);
+  console.log('not a message');
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result: answer ? { structuredContent: answer, isError: false } : { structuredContent: { code: 'account_not_found', message: 'none' }, isError: true } }));
+});
+`);
+    const cli = [process.execPath, server];
+    const plain = join(base, 'cockpit-mcp');
+    mkdirSync(plain, { recursive: true });
+    writeFileSync(join(plain, 'codex_instances.json'), JSON.stringify({ instances: [{ id: 'i-1', userDataDir: folder('cli-aaa'), bindAccountId: 'codex_a' }] }));
+    const seen = await readAccounts({ env: {}, dataDir: plain, cli, refresh: 'all' });
+    assert.equal(seen.way, 'mcp');
+    assert.equal(seen.problem, undefined);
+    assert.equal(seen.known.length, 1);
+    const { left, window_minutes, reset_credits, current, account } = seen.known[0];
+    assert.deepEqual({ left, window_minutes, reset_credits, current, account }, { left: 63, window_minutes: 10080, reset_credits: 2, current: true, account: 'fir...@example.com' });
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['start mcp', 'list_accounts', 'get_codex_default_status', 'get_account_quota', 'refresh_account_quota', 'list_accounts']);
+    const mcp = await openCockpitMcp(cli);
+    await assert.rejects(mcp.ask('switch_account', { platform: 'codex', accountId: 'codex_a' }), /not asked from here/);
+    await assert.rejects(mcp.ask('list_accounts', { platform: 'claude_manager' }), (error) => error.code === 'account_not_found');
+    mcp.close();
+    await assert.rejects(mcp.ask('list_accounts', { platform: 'codex' }), /ended/);
+    // An older Cockpit without the server, and a program that is not there.
+    assert.equal(await openCockpitMcp([process.execPath, fakeCli, state]), undefined);
+    assert.equal(await openCockpitMcp([join(base, 'nowhere.exe')]), undefined);
+  });
+
+  it('finds the command line Cockpit installs for other programs, and keeps the last answer while Cockpit is silent', async (t) => {
+    if (process.platform === 'win32') {
+      const local = join(base, 'local');
+      mkdirSync(join(local, 'Cockpit Tools', 'bin'), { recursive: true });
+      writeFileSync(join(local, 'Cockpit Tools', 'bin', 'cockpit-cli.exe'), '');
+      assert.deepEqual(await findCli({ LOCALAPPDATA: local, PATH: '' }), [join(local, 'Cockpit Tools', 'bin', 'cockpit-cli.exe')]);
+    }
+    const bodies = [];
+    const core = createServer((request, response) => {
+      let text = '';
+      request.on('data', (chunk) => (text += chunk)).on('end', () => {
+        bodies.push(JSON.parse(text));
+        response.end(JSON.stringify({ ok: true, result: {} }));
+      });
+    });
+    await new Promise((done) => core.listen(0, '127.0.0.1', done));
+    t.after(() => core.close());
+    const plain = join(base, 'cockpit-silent');
+    mkdirSync(plain, { recursive: true });
+    writeFileSync(join(plain, 'codex_instances.json'), JSON.stringify({ instances: [{ id: 'i-1', userDataDir: folder('cli-aaa'), bindAccountId: 'codex_a' }] }));
+    const env = { COCKPIT_TOOLS_DATA_DIR: plain, PATH: '', ACM_COCKPIT_CLI: JSON.stringify([process.execPath, fakeCli, state]) };
+    const said = [];
+    const link = startCockpitLink({ coreUrl: `http://127.0.0.1:${core.address().port}`, adminToken: () => 'x', intervalMs: 250, say: (text) => said.push(text), env });
+    t.after(() => link());
+    await waitFor(() => bodies.length > 0, 10_000, 'the first reading');
+    assert.equal(bodies.at(-1).known.length, 4);
+    env.ACM_COCKPIT_CLI = join(base, 'nowhere.exe');
+    await waitFor(() => said.some((text) => /stands for now/.test(text)), 10_000, 'the silence to be noticed');
+    await sleep(600);
+    assert.ok(bodies.every((body) => body.known.length === 4), 'the accounts stay');
+    // Asked for by the operator: told as it is.
+    assert.match((await link.refreshNow()).problem, /not found/);
+    assert.equal(bodies.at(-1).known.length, 0);
+  });
+
   it('does not treat a truncated registry as complete after filtering out other platforms', async (t) => {
     const dir = join(base, 'large-registry');
     mkdirSync(dir);
@@ -693,6 +780,12 @@ describe('accounts of one application, told apart', { concurrency: false }, () =
     assert.equal((await log.read()).size, 0, 'half a line is not a line');
     appendFileSync(file, 'ration=2\n');
     assert.deepEqual((await log.read()).get('codex_x'), { at: Date.parse('2026-12-24T08:20:56.034Z'), expired: true });
+    const renewal = async (reason) => {
+      appendFileSync(file, `2026-12-24T06:10:30.528214500-08:00  INFO Codex Token Authority 开始刷新: account_id=codex_x, email=x, reason=${reason}\n2026-12-24T06:10:32.099364500-08:00  INFO Codex Token Authority 刷新成功: account_id=codex_x, generation=3\n`);
+      return (await log.read()).get('codex_x').expired;
+    };
+    assert.equal(await renewal('配额接口返回 401'), true, 'turned away: every older copy is over too');
+    assert.equal(await renewal('TokenKeeper 授权保活'), false, 'renewed ahead of time: older copies still serve');
   });
 
   it('keeps to one reset time while the vendor tells it a second off', () => {

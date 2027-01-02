@@ -29,6 +29,8 @@ const NGROK_PACKAGE = '@ngrok/ngrok@1.8.0';
 const NOT_FORWARDED = ['/api/v1/remote-access/config', '/api/v1/remote-access/report', '/api/v1/wake/claim', '/api/v1/wake/report', '/api/v1/delivery/claim', '/api/v1/delivery/report', '/api/v1/running/accounts'];
 const MAX_FAILURES = 20;
 const LOCKOUT_MS = 10 * 60 * 1000;
+const FORGET_MS = 24 * 60 * 60 * 1000;
+const MAX_CALLERS = 5000;
 
 function deny(response, status, code, message) {
   response.writeHead(status, { 'content-type': 'application/json' });
@@ -56,11 +58,18 @@ export async function startConsoleProxy({ coreUrl, adminToken, onRestart }) {
     return true;
   };
   const countFailure = (caller) => {
+    const now = Date.now();
+    // Who tried and never again is forgotten after a day. The one that tried longest ago is the first of them.
+    for (const [name, each] of failures) { if (now - each.at <= FORGET_MS) break; failures.delete(name); }
+    // However many try from however many addresses: the one that tried longest ago makes room.
+    while (failures.size >= MAX_CALLERS && !failures.has(caller)) failures.delete(failures.keys().next().value);
     const entry = failures.get(caller) ?? { count: 0 };
     entry.count += 1;
+    entry.at = now;
     if (entry.count >= MAX_FAILURES) {
       entry.until = Date.now() + LOCKOUT_MS;
     }
+    failures.delete(caller);
     failures.set(caller, entry);
   };
 

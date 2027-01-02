@@ -18,10 +18,11 @@
 // it ends. Copying through this computer is a switch of the operator's, off unless turned on; and
 // where the platform lets nothing but text out, uploads can go through a server of the operator's
 // (hpc-relay), which never falls back on this computer.
+import { within } from './place-paths.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, dirname } from 'node:path';
+import { isAbsolute, join, dirname, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { systemNotification } from './alerts.mjs';
 import { createUploadRelay, DRIVE_CAP, NOT_LET_IN, UPLOAD_CAP } from './hpc-relay.mjs';
@@ -1257,6 +1258,7 @@ ${args.hold === undefined ? '' : `scontrol ${args.hold === true ? 'hold' : 'rele
 
   // ---- files ----------------------------------------------------------------------------------
 
+  let removing;
   /**
    * List and read anywhere the account may; change under <home>/agora, and with `any` true (the
    * operator always) in the whole home folder except .ssh. The path is resolved there first, links included.
@@ -1355,6 +1357,14 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       return { size_gb: round(Number(/SIZE=(\d+)/.exec(result.stdout)?.[1] ?? 0) / 1048576, 3), files: Number(/FILES=(\d+)/.exec(result.stdout)?.[1] ?? 0) };
     };
     if (action === 'size') return { path, ...(await measure()) };
+    // What is registered, kept or protected there, and the copy something else went for, by the path that was given and the one the machine makes of it.
+    let over = () => undefined;
+    if (removing !== undefined && (action === 'delete' || action === 'move')) {
+      const at = await done('echo "AT=$P"', { retry: true });
+      const real = /^AT=(\/.*)$/m.exec(at.stdout)?.[1];
+      if (real === undefined) throw failed(at);
+      ({ over } = await removing({ target: cluster, paths: [...new Set([posix.normalize(path).replace(/(.)\/+$/, '$1'), real])], action, yes: args.yes === true }));
+    }
     if (args.yes !== true) return { preview: { cluster, action, path, ...(to ? { to } : {}), ...(action === 'delete' ? { ...(await measure()), note: 'cannot be undone' } : {}), ...(onlyCopies.length > 0 ? { only_copy: onlyCopies.map(({ one, at }) => ({ id: one.id, at, what: one.source ?? one.kind, state: one.state })), only_copy_note: action === 'delete' ? 'held here and nowhere else: send it to Drive first (hpc_call drive copy); with only_copy true the only copy is removed' : 'held here and nowhere else: the record follows the move' } : {}) } };
     const script = {
       mkdir: 'mkdir -p "$P"',
@@ -1364,7 +1374,12 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
       delete: '[ -e "$P" ] || [ -L "$P" ] || { echo "No such file: $P" >&2; exit 1; }\nif awk -v p="$P" \'$2 == p || index($2, p "/") == 1 || ($3 ~ /^fuse/ && index(p "/", $2 "/") == 1) { found = 1 } END { exit !found }\' /proc/mounts; then echo "Drive is mounted there: unmount it first" >&2; exit 1; fi\nrm -rf --one-file-system -- "$P"',
     }[action];
     // Moving much data is what the platform keeps its data nodes for.
-    const result = await done(script, { data: action === 'copy' ? 'only' : action === 'delete', timeoutMs: 30 * 60_000 });
+    let ended = false;
+    let result;
+    try {
+      result = await done(script, { data: action === 'copy' ? 'only' : action === 'delete', timeoutMs: 30 * 60_000 });
+      ended = result.code === 0;
+    } catch (error) { ended = ['JOB_RUNNING', 'DRIVE_MOUNTED', 'OUTSIDE'].includes(error.code); throw error; } finally { over(ended); }
     if (result.code !== 0) throw failed(result);
     remember(`${action} ${cluster}:${path}`, who === 'operator' ? 'operator' : who.window ?? who.label);
     // The record of what was held follows: gone with a delete, at its new place after a move.
@@ -3360,6 +3375,26 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     handle,
     console: consoleCall,
     stores,
+    /** Asked before files there are deleted or moved, whoever orders it; it throws a refusal (place-cloud.mjs, `removingThere`). */
+    beforeRemoving: (work) => { removing = work; },
+    /** The home folder of `pi` or `pi@account`, when it is known, and the names in it. */
+    homeOf: (target) => { try { return of(placeOf(target)).seen?.home; } catch { return undefined; } },
+    /**
+     * Asked beside the work: only where a login stands, and what comes of it changes nothing that is
+     * known of the login. Of `any` it is what one of the accounts has: which it will be is not decided yet.
+     */
+    homeNames: async (target) => {
+      const any = /^any(@|$)/.test(target);
+      const inner = String(target).split('@')[1];
+      const all = any ? places().filter((each) => inner === undefined || each.endsWith(`@${inner}`)) : [placeOf(target)];
+      const asked = all.filter((each) => of(each).login.state === 'ok'
+        // A login with a password asks the user for a yes on their phone: not for this.
+        && (accountOf(each)?.via !== 'password' || pool.open(`${each}|${site(each).login}`) > 0));
+      // Any of them may be where the job goes: one that cannot be asked may be the one that has it.
+      if (asked.length === 0 || asked.length < all.length) return undefined;
+      const lists = await Promise.all(asked.map(async (place) => { const there = await pool.run(`${place}|${site(place).login}`, 'ls -A "$HOME"', { timeoutMs: 12_000, retry: false }); return there.code === 0 ? String(there.stdout).split('\n').map((line) => line.trim()).filter(Boolean) : undefined; }));
+      return lists.includes(undefined) ? undefined : lists.flat();
+    },
     keysBack,
     park: parkFrom,
     /** Drive refused an upload elsewhere (a Thunder mount): what status says until it takes them again. */
@@ -3381,6 +3416,12 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
     },
     /** For b2_call: what is on B2 to Drive as well, and what waits for Drive at a path. */
     promote: startFromB2,
+    /** What still waits to go to Drive and lies in a folder of the store, or around it: by where it lies, not by what its name holds. Not what was fetched from there, nor what is gone. */
+    waitsIn: (path) => {
+      const plain = (at) => String(at ?? '').replaceAll('\\', '/').replace(/^\/?MyDrive\//, '').replace(/^\/+|\/+$/g, '');
+      const here = plain(path);
+      return kept.filter((one) => !['sent', 'removed'].includes(one.state) && one.kind !== 'from_b2' && [one.for_drive, one.b2].map(plain).some((at) => at !== '' && (within(at, here) || within(here, at))));
+    },
     whereHeld: (path) => kept.filter((one) => one.state !== 'sent' && String(one.for_drive ?? '').includes(path)).slice(-10).map(({ session_id, ...one }) => one),
     // What compute_exec needs of a cluster.
     exec: {
@@ -3479,6 +3520,10 @@ stat -c 'SIZE=%s' "$P"; echo ---TEXT---; ${args.from === 'start' ? 'head' : 'tai
           heavy: shell(true),
           // For commands that move much data (downloads, tar, rsync): the platform's data node.
           mover: shell('only'),
+          // A folder of a run that went, by its owner's decision: what was written down as held in it is no more.
+          wentWith: (path, by) => {
+            for (const one of kept) if (!['sent', 'removed'].includes(one.state) && typeof one.held_at === 'string' && `${one.held_at}/`.startsWith(`${cluster}:${path}/`)) noteHeld(one.id, { state: 'removed', removed_at: iso(), removed_by: by, note: 'went with the folder of its run' });
+          },
           // While the operator's server carries uploads, it brings the code as well: nothing of it passes this computer.
           // While it is on, code never goes from this computer: an account it cannot use is refused.
           shipCode: () => (uploadRelay.on() ? async (args) => { if (!relayFits(cluster)) throw relayUnfit(); return uploadRelay.code({ place: cluster, ...args }); } : undefined),

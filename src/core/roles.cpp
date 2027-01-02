@@ -21,18 +21,16 @@ const std::vector<Default>& defaults() {
     static const std::vector<Default> table = {
         {"agt_claude",
          "Coordinator: plans the work, splits it into tasks, assigns them and checks the result.",
-         {"agt_cursor", "agt_antigravity"}},
+         {"agt_grok_build", "agt_antigravity"}},
         {"agt_codex", "Executor: carries out assigned tasks and reports what was done.",
-         {"agt_antigravity", "agt_cursor"}},
+         {"agt_antigravity", "agt_grok_build"}},
         {"agt_antigravity",
          "Executor and reviewer: carries out tasks and reviews the work of others.",
-         {"agt_cursor", "agt_codex"}},
+         {"agt_grok_build", "agt_codex"}},
         {"agt_grok", "Bot host: runs its sub-bots, routines and authorizations on request.", {}},
         {"agt_grok_build",
-         "Routine worker: simple, repetitive, high-volume chores and narrow checks.",
-         {"agt_codex"}},
-        {"agt_cursor",
-         "Reserve: takes over for Claude or Antigravity when one of them is out of quota; extra hands otherwise.",
+         "Routine worker and reserve: simple, repetitive, high-volume chores and narrow checks; takes over for "
+         "Claude or Antigravity when one of them is out of quota.",
          {"agt_codex"}},
     };
     return table;
@@ -51,12 +49,19 @@ std::string key_of(std::string_view agent_id) {
     return std::format("role.{}", agent_id);
 }
 
-// Only agents that are on the register: a default names applications that may never
-// have connected here, and one that was named by the operator may have been removed.
+// An application that was taken out of service: its access was revoked and nothing was given
+// to it since. What it wrote keeps it on the register, but it has no part in the work.
+constexpr std::string_view kInService =
+    "(NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.agent_id AND s.status = 'revoked') "
+    "OR EXISTS (SELECT 1 FROM agent_sessions s WHERE s.agent_id = a.agent_id AND s.status IN ('pending', 'requested', 'active')))";
+
+// Only agents that are in service: a default names applications that may never have
+// connected here, and one that was named by the operator may have been removed.
 std::vector<std::string> known(Database& database, const std::vector<std::string>& agents) {
+    const std::string sql = std::format("SELECT 1 FROM agents a WHERE a.agent_id = ? AND {}", kInService);
     std::vector<std::string> kept;
     for (const auto& agent_id : agents) {
-        if (database.query("SELECT 1 FROM agents WHERE agent_id = ?", agent_id).step()) {
+        if (database.query(sql, agent_id).step()) {
             kept.push_back(agent_id);
         }
     }
@@ -96,7 +101,9 @@ Roles::Role Roles::of(std::string_view agent_id) {
 json Roles::view() {
     json agents = json::array();
     bool customized = false;
-    Statement rows = database_.query("SELECT agent_id, display_name, provider FROM agents ORDER BY created_at, agent_id");
+    const std::string sql = std::format(
+        "SELECT a.agent_id, a.display_name, a.provider FROM agents a WHERE {} ORDER BY a.created_at, a.agent_id", kInService);
+    Statement rows = database_.query(sql);
     while (rows.step()) {
         const std::string agent_id = rows.text(0);
         const Role role = of(agent_id);

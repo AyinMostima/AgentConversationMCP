@@ -328,6 +328,50 @@ test('a job is previewed with its cost, waits, runs at the commit and its result
   }
 });
 
+test('a trial that said its folder goes leaves nothing behind, and no record says it is still held', { skip }, async () => {
+  const drops = [];
+  exec.registerWith({
+    lifeOf: (args) => ({ keep: args.keep ?? 'trial', said: args.keep !== undefined, ...(args.clean_when_done ? { clean: true } : {}) }),
+    started: async () => undefined,
+    ended: async (entry, { drop }) => {
+      if (!entry.life.clean) return '';
+      drops.push(await drop({ by: 'claude-test' }));
+      return drops.at(-1).removed ? 'Its work folder was removed.' : `It stays: ${drops.at(-1).why}.`;
+    },
+    againstSending: () => undefined,
+  });
+  try {
+    const held = async () => ok(await call('drive', { action: 'status' })).held.items;
+    const asked = { command: 'echo small > "$RESULTS_DIR/out.txt"', queue: 'cpu', cpus: 1, hours: 1, keep: 'trial' };
+    const stays = ok(await run('job', { ...asked, name: 'trial-stays', results: 'runs/trial-stays', yes: true }));
+    assert.equal((await settled(stays.run_id)).check.kept, true);
+    assert.equal((await held()).find((one) => one.id === `run_${stays.run_id}`).state, 'kept');
+    const goes = ok(await run('job', { ...asked, name: 'trial-goes', results: 'runs/trial-goes', clean_when_done: true, yes: true }));
+    const seen = await settled(goes.run_id);
+    for (let n = 0; n < 40 && !told.some((one) => one.body.includes(goes.run_id)); n += 1) await pause(250);
+    const now = ok(await run('poll', { run_id: goes.run_id }));
+    assert.deepEqual([seen.exit, now.cleanup.removed, now.check.kept, now.check.kept_at], [0, true, false, undefined], JSON.stringify([drops, now]));
+    assert.equal(wsl(`[ -e ${goes.run_dir} ] && echo there || echo gone`).trim(), 'gone');
+    assert.equal(wsl(`[ -e ${stays.run_dir} ] && echo there || echo gone`).trim(), 'there', 'another run keeps its own');
+    assert.equal((await held()).find((one) => one.id === `run_${goes.run_id}`).state, 'removed');
+    assert.equal((await held()).find((one) => one.id === `run_${stays.run_id}`).state, 'kept');
+    const body = told.find((one) => one.body.includes(goes.run_id)).body;
+    assert.match(body, /they went with it. Its work folder was removed/);
+    assert.doesNotMatch(body, /listed under held/);
+    // A disk that is not there for a moment is not a folder that went: nothing is said to be gone.
+    const work = stays.run_dir.slice(0, stays.run_dir.lastIndexOf('/'));
+    wsl(`mv ${work} ${work}.away`);
+    try {
+      const unseen = await exec.dropRun(stays.run_id, { by: 'claude-test' });
+      assert.deepEqual([unseen.removed, unseen.why], [false, 'its folder could not be read']);
+    } finally { wsl(`mv ${work}.away ${work}`); }
+    assert.equal((await held()).find((one) => one.id === `run_${stays.run_id}`).state, 'kept');
+    // With a plan, later: the same.
+    assert.equal((await exec.dropRun(stays.run_id, { by: 'claude-test' })).removed, true);
+    assert.equal((await held()).find((one) => one.id === `run_${stays.run_id}`).state, 'removed');
+  } finally { exec.registerWith(undefined); }
+});
+
 test('both platforms are read once each: queues, quotas, the account, sizes, and a look by hand', { skip }, async () => {
   const seen = ok(await ui('POST', '/refresh'));
   const [pi, siyuan] = seen.platforms;
@@ -764,12 +808,24 @@ test('files: sessions change only their folder, whatever a link says, and a dele
   const list = ok(await call('files', { action: 'list', path: 'agora/x' }));
   assert.deepEqual(list.items.map((item) => [item.name, item.bytes]), [['a.txt', 8]]);
   assert.equal(ok(await call('files', { action: 'read', path: 'agora/x/a.txt', bytes: 4 })).text, 'two\n');
+  // What is in the home folder, for the rule of the first level; `any` is whichever account there is.
+  for (const target of ['pi', 'any']) { const names = await hpc.homeNames(target); assert.ok(names.includes('agora') && names.includes('mine') && names.includes('.ssh'), `${target}: ${names}`); }
   for (const path of ['mine/k', 'agora/link/k', 'agora', 'agora/../mine', '.ssh']) {
     assert.equal((await call('files', { action: 'delete', path, yes: true })).error?.code, 'OUTSIDE', path);
   }
   assert.equal((await ui('POST', '/files', { action: 'delete', path: '.ssh', yes: true })).body.error.code, 'OUTSIDE');
   assert.equal((await call('files', { action: 'copy', path: 'agora/x', to: 'mine/x', yes: true })).error.code, 'OUTSIDE');
   assert.equal(ok(await call('files', { action: 'delete', path: 'agora/x' })).preview.files, 1);
+  // Asked before it goes, whoever orders it: by the path that was given and by the one it has behind a link.
+  const asked = []; const ends = []; let refuse = true;
+  hpc.beforeRemoving(async (what) => { asked.push(what); if (refuse) throw Object.assign(new Error('it is kept'), { code: 'STAYS', status: 409 }); return { over: (ended) => ends.push(ended) }; });
+  wsl(`mkdir -p ${root}/home/agora/real; cp ${root}/home/agora/x/a.txt ${root}/home/agora/real/; ln -s ${root}/home/agora/real ${root}/home/agora/way`);
+  for (const go of [() => call('files', { action: 'delete', path: 'agora/way/a.txt', yes: true }), async () => (await ui('POST', '/files', { action: 'delete', path: 'agora/way/a.txt', yes: true })).body, () => call('files', { action: 'delete', path: 'agora/way/a.txt' })]) assert.equal((await go()).error.code, 'STAYS');
+  assert.deepEqual(asked[0].paths.map((path) => path.split('/').slice(-3).join('/')), ['agora/way/a.txt', 'agora/real/a.txt']);
+  assert.deepEqual(asked.map((each) => each.yes), [true, true, false]);
+  refuse = false;
+  ok(await call('files', { action: 'delete', path: 'agora/way/a.txt', yes: true })); assert.deepEqual(ends, [true]);
+  hpc.beforeRemoving(undefined);
   ok(await call('files', { action: 'move', path: 'agora/x', to: 'agora/y', yes: true }));
   ok(await call('files', { action: 'delete', path: 'agora/y', yes: true }));
   assert.equal((await call('files', { action: 'list', path: 'agora/y' })).error.code, 'NOT_FOUND');
